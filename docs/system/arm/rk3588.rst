@@ -70,6 +70,7 @@ The ``rock-5b`` machine supports the following devices:
   input voltage property
 * I2C0 through I2C8 using the reusable ``rk3x-i2c`` controller, with
   stable child buses named ``i2c0-bus`` through ``i2c8-bus``
+* RK3588 IOC windows with HIWORD writes and GPIO/PWM pin multiplexing
 * Clock and reset unit (CRU); clock, soft-reset and vendor reset-status
   registers are modeled as storage registers with the Rockchip high-word
   write mask, including the reset read-back used by real firmware
@@ -224,9 +225,47 @@ From an ``aarch64-softmmu`` build directory, the bank-level test is run with::
   ninja tests/qtest/rk3588-gpio-test
   QTEST_QEMU_BINARY=./qemu-system-aarch64 ./tests/qtest/rk3588-gpio-test
 
-The IOC windows are mapped as generic syscon storage; their writes do not
-change pin muxing, so a guest cannot switch a pin between GPIO and a
-peripheral function through the IOC registers.
+Pin muxing is modeled by the ``rk3588-ioc`` child below ``/machine/soc``.  One
+device maps the PMU1, PMU2, BUS, VCCIO and eMMC IOC windows.  Writes use the
+Rockchip HIWORD convention; zero write-enable has no effect.
+``PMU1_IOC_XIN_CON`` is the exception and accepts ordinary writes masked by
+``0x000d``.
+
+The model covers all 160 GPIO indexes, excluding eleven reserved pads.  Every
+valid pad has a primary four-bit IOMUX selector.  GPIO0 primary value 8 selects
+the BUS_IOC secondary selector.  IOMUX, pull, drive, input-enable and Schmitt
+fields use pin-specific write masks.  Weak pull determines an undriven input;
+PDIS suppresses it while output enable is active.
+
+The QOM GPIO arrays are ``gpio-out``/``gpio-oe``, ``gpio-in``, ``pwm-out``,
+controller-specific alternate-function inputs, and
+``pin-in``/``pin-out``/``pin-oe``.  Pad indexes use
+``bank * 32 + port * 8 + index``.
+
+Supported routing includes:
+
+* GPIO output, output-enable and pad input through the selected function.
+* ROCK 5B 40-pin PWM functions and the board fan ``GPIO0_C0/PWM1_M0``.
+* UART2/3/4/7 logical TX/RX endpoints.  TX provides an idle-high activity
+  signal; RX exposes the routed pad level without decoding bytes.  UART byte
+  I/O remains a chardev operation, and an unrouted RX endpoint is idle high.
+* SPI0/SPI1/SPI3 SCLK, MOSI, MISO and chip selects.  Pad MISO can be sampled
+  when no SSI peripheral is attached.
+* Active-low I2C0/1/3/7/8 open-drain activity.  Transaction protocol remains on
+  the ``I2CBus``; clock stretching and arbitration are not modeled.
+
+The ROCK 5B machine adds ``rock-5b-pinmux`` below ``/machine/pinmux``.  It maps
+the connected 40-pin positions and the separate fan to SoC pads, resolves
+external drivers and board I2C pull-ups, and exposes line state and output
+enable.  Power, ground, SAR ADC and unconnected positions are omitted.
+
+Electrical drive strength and Schmitt thresholds are register-visible only;
+the model does not simulate analog impedance or thresholds.
+
+The IOC/board routing test can be run with::
+
+  ninja tests/qtest/rk3588-pinmux-test
+  QTEST_QEMU_BINARY=./qemu-system-aarch64 ./tests/qtest/rk3588-pinmux-test
 
 .. list-table:: I2C
    :header-rows: 1
@@ -241,14 +280,14 @@ peripheral function through the IOC registers.
      - ``0xfd880000``
      - 317
      - ``RK8602`` @0x42 and ``RK8603`` @0x43, the CPU supply regulators
-       (``I2C0_M2``); 27 (``I2C0_SDA_M1``), 28 (``I2C0_SCL_M1``)
-     - ``rk3x-i2c`` (``i2c0-bus``)
+      (``I2C0_M2``); 27 (``I2C0_SDA_M1``), 28 (``I2C0_SCL_M1``)
+     - ``rk3x-i2c`` (``i2c0-bus``); ``_M1`` pins through the IOC
    * - I2C1
      - ``0xfea90000``
      - 318
      - ``RK8602`` @0x42, the NPU supply regulator (``I2C1_M2``); 8
-       (``I2C1_SCL_M0``), 10 (``I2C1_SDA_M0``)
-     - ``rk3x-i2c`` (``i2c1-bus``)
+      (``I2C1_SCL_M0``), 10 (``I2C1_SDA_M0``)
+     - ``rk3x-i2c`` (``i2c1-bus``); ``_M0`` pins through the IOC
    * - I2C2
      - ``0xfeaa0000``
      - 319
@@ -258,7 +297,7 @@ peripheral function through the IOC registers.
      - ``0xfeab0000``
      - 320
      - 13 (``I2C3_SCL_M1``), 15 (``I2C3_SDA_M1``)
-     - ``rk3x-i2c`` (``i2c3-bus``)
+     - ``rk3x-i2c`` (``i2c3-bus``); ``_M1`` pins through the IOC
    * - I2C4
      - ``0xfeac0000``
      - 321
@@ -281,12 +320,12 @@ peripheral function through the IOC registers.
      - ``0xfec90000``
      - 324
      - ``ES8316`` audio codec @0x11; 3 (``I2C7_SDA_M3``), 5 (``I2C7_SCL_M3``)
-     - ``rk3x-i2c`` (``i2c7-bus``)
+     - ``rk3x-i2c`` (``i2c7-bus``); ``_M3`` pins through the IOC
    * - I2C8
      - ``0xfeca0000``
      - 325
      - 7 (``I2C8_SDA_M4``), 32 (``I2C8_SCL_M4``)
-     - ``rk3x-i2c`` (``i2c8-bus``)
+     - ``rk3x-i2c`` (``i2c8-bus``); ``_M4`` pins through the IOC
 
 I2C0 and I2C1 put the same bus on two different pin groups: the regulators
 use ``_M2`` on the board while the header carries ``_M1`` and ``_M0``, so a
@@ -310,13 +349,11 @@ the TRM reset values and access attributes for the implemented registers.
 ``CON.ACTACK`` selects whether a NAK terminates a transfer, while the
 ``CON1`` NAK and TX-end auto-stop conditions are gated by ``CON1.AUTO_STOP``.
 
-The controller model is independent of the physical I2C pins.  The IOMUX
-registers are in the PMU and bus IOC windows, which are modeled as storage-only
-syscons and do not select peripheral functions.  The logical ``I2CBus``
-remains available to device models even though a guest cannot inspect the
-selected SCL/SDA pads.  The model does not yet implement 10-bit addresses,
-per-byte BTF/BRF interrupts, the ``ST`` and ``DBGCTRL`` registers, or
-cycle-accurate SCL timing.
+The controller's logical ``I2CBus`` remains independently usable by device
+models, while the IOC controls whether its SCL/SDA activity reaches a physical
+pad.  The model does not yet implement 10-bit addresses, per-byte BTF/BRF
+interrupts, the ``ST`` and ``DBGCTRL`` registers, or cycle-accurate SCL
+timing.
 
 Linux 6.6's unmodified ``i2c-rk3x`` driver has been booted against all nine
 controllers.  It probes ``/dev/i2c-0`` through ``/dev/i2c-8`` and completed
@@ -489,8 +526,8 @@ it set does not generate a waveform.  For center-aligned output, the TRM
 requires the effective period and duty to be even and ignores bit 0 during
 waveform generation; the readback behavior of odd programmed values is not
 specified.  The exact counter behavior of an enabled zero-period configuration
-also remains unspecified.  IOC selection remains the responsibility of Issue
-#163.
+also remains unspecified.  The ``rk3588-ioc`` model routes the documented
+40-pin and on-board fan PWM functions into the physical GPIO pad lines.
 
 To run the PWM qtest:
 
@@ -868,8 +905,10 @@ RK3588 kernel and firmware smoke tests:
   ports (UART0, UART5, UART6, UART8, UART9) are modeled without
   external output.
 * GPIO0 through GPIO4 through the Rockchip GPIO v2 bank model.
+* RK3588 IOC register windows and primary GPIO/PWM pin multiplexing through
+  the ``rk3588-ioc`` model.
 * Dedicated RK3588 PMU0/PMU1/SYS GRF banks, plus reusable Rockchip RAM-backed
-  syscon blocks for IOC and firewall-style register banks.
+  syscon blocks for firewall-style register banks.
 * Dedicated RK3588 DDR controller/PHY windows and the BL31 DDR runtime
   descriptor used by the vendor firmware.
 * Rockchip secure timer stub.
@@ -925,10 +964,13 @@ Common IP boundaries
 Several blocks are modeled as Rockchip- or DesignWare-style reusable IP, rather
 than as RK3588-only devices:
 
-* ``rockchip-syscon`` covers RAM-backed GRF/IOC/firewall register banks and
-  implements Rockchip HIWORD writes.
+* ``rockchip-syscon`` covers RAM-backed GRF/IOC/firewall register banks,
+  implements Rockchip HIWORD writes, and retains ordinary full-word writes
+  when the HIWORD write mask is zero.
 * ``rockchip-stimer`` covers the secure timer register layout used by Rockchip
   firmware.
+* ``rk3588-ioc`` covers the RK3588 IO controller register windows and routes
+  the currently modeled GPIO and PWM pin-level signals.
 * ``rk3588-pwm`` covers the four-channel RK3588 PWM register block and its
   continuous left-aligned digital outputs.
 * ``dw8250`` combines QEMU's reusable 16550-compatible serial core with
