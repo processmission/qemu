@@ -62,6 +62,7 @@ struct SerialState {
     uint32_t fifo_size;
     Clock *uartclk;
     QEMUTimer *xmit_timer;
+    QEMUTimer *tx_line_timer;
     uint64_t frame_ticks;
     uint64_t tx_ticks;
     uint64_t tx_subns;
@@ -85,6 +86,10 @@ struct SerialState {
 
     uint64_t char_transmit_time;    /* time to transmit a char in ticks */
     int poll_msl;
+    qemu_irq tx_line;
+    bool wire_lines;
+    uint32_t tx_line_level;
+    uint32_t rx_line_level;
 
     QEMUTimer *modem_status_poll;
     MemoryRegion io;

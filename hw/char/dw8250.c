@@ -132,6 +132,10 @@ static void dw8250_instance_init(Object *obj)
                               "baudbase");
     object_property_add_alias(obj, "fifo-size", OBJECT(&s->serial_mm),
                               "fifo-size");
+    object_property_add_alias(obj, "wire-lines", OBJECT(&s->serial_mm),
+                              "wire-lines");
+    qdev_pass_gpios(DEVICE(&s->serial_mm.serial), DEVICE(obj), "tx");
+    qdev_pass_gpios(DEVICE(&s->serial_mm.serial), DEVICE(obj), "rx");
     qdev_alias_clock(DEVICE(&s->serial_mm), "uartclk", DEVICE(obj), "uartclk");
 }
 
