@@ -126,6 +126,7 @@ struct RK3588SoCState {
     DeviceState *pcie[RK3588_PCIE_COUNT];
     RK3588PCIEConfig pcie_config[RK3588_PCIE_COUNT];
     DeviceState *cru;
+    DeviceState *pinmux;
     DeviceState *pwm[RK3588_NUM_PWMS];
     DeviceState *ddr;
     DeviceState *scmi;

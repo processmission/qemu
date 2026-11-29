@@ -31,6 +31,7 @@
 #include "hw/misc/rk3588_ddr.h"
 #include "hw/misc/rk3588_grf.h"
 #include "hw/misc/rk3588_pl330.h"
+#include "hw/misc/rk3588_ioc.h"
 #include "hw/misc/rk3588_pwm.h"
 #include "hw/misc/rk3588_rng.h"
 #include "hw/misc/rk3588_rknpu.h"
@@ -232,13 +233,6 @@ static const UnimplementedDeviceConfig rk3588_unimpl_devices[] = {
     RK3588_UNIMPLEMENTED("hdptxphy1-grf", 0xfd5e4000, 16 * KiB),
     RK3588_UNIMPLEMENTED("mipidcphy0-grf", 0xfd5e8000, 16 * KiB),
     RK3588_UNIMPLEMENTED("mipidcphy1-grf", 0xfd5ec000, 16 * KiB),
-    RK3588_UNIMPLEMENTED("pmu1-ioc", 0xfd5f0000, 16 * KiB),
-    RK3588_UNIMPLEMENTED("pmu2-ioc", 0xfd5f4000, 16 * KiB),
-    RK3588_UNIMPLEMENTED("vccio1-4-ioc", 0xfd5f9000, 4 * KiB),
-    RK3588_UNIMPLEMENTED("vccio3-5-ioc", 0xfd5fa000, 4 * KiB),
-    RK3588_UNIMPLEMENTED("vccio2-ioc", 0xfd5fb000, 4 * KiB),
-    RK3588_UNIMPLEMENTED("vccio6-ioc", 0xfd5fc000, 4 * KiB),
-    RK3588_UNIMPLEMENTED("emmc-ioc", 0xfd5fd000, 4 * KiB),
     RK3588_UNIMPLEMENTED("uart0", 0xfd890000, 64 * KiB),
     RK3588_UNIMPLEMENTED("pvtm-pmu", 0xfd8c0000, 32 * KiB),
     RK3588_UNIMPLEMENTED("hptimer", 0xfd8c8000, 16 * KiB),
@@ -564,9 +558,6 @@ static bool rk3588_soc_create_syscons(RK3588SoCState *s, Error **errp)
     } syscons[] = {
         { "php-grf", 0xfd5b0000, 4 * KiB },
         { "usb-grf", 0xfd5ac000, 4 * KiB },
-        { "pmu1-ioc", 0xfd5f0000, 4 * KiB },
-        { "pmu2-ioc", 0xfd5f4000, 4 * KiB },
-        { "bus-ioc", 0xfd5f8000, 4 * KiB },
         { "firewall-ddr", 0xfe030000, 4 * KiB },
         { "firewall-sysmem", 0xfe038000, 4 * KiB },
         { "combphy0", 0xfee00000, 0x100 },
@@ -1194,6 +1185,104 @@ static bool rk3588_soc_create_pwm(RK3588SoCState *s, Error **errp)
     return true;
 }
 
+static bool rk3588_soc_create_pinmux(RK3588SoCState *s, Error **errp)
+{
+    static const hwaddr bases[RK3588_IOC_NUM_REGIONS] = {
+        [RK3588_IOC_PMU1] = RK3588_IOC_PMU1_BASE,
+        [RK3588_IOC_PMU2] = RK3588_IOC_PMU2_BASE,
+        [RK3588_IOC_BUS] = RK3588_IOC_BUS_BASE,
+        [RK3588_IOC_VCCIO1_4] = RK3588_IOC_VCCIO1_4_BASE,
+        [RK3588_IOC_VCCIO3_5] = RK3588_IOC_VCCIO3_5_BASE,
+        [RK3588_IOC_VCCIO2] = RK3588_IOC_VCCIO2_BASE,
+        [RK3588_IOC_VCCIO6] = RK3588_IOC_VCCIO6_BASE,
+        [RK3588_IOC_EMMC] = RK3588_IOC_EMMC_BASE,
+    };
+    SysBusDevice *sbd;
+
+    s->pinmux = qdev_new(TYPE_RK3588_IOC);
+    object_property_add_child(OBJECT(s), "pinmux", OBJECT(s->pinmux));
+    sbd = SYS_BUS_DEVICE(s->pinmux);
+    if (!sysbus_realize(sbd, errp)) {
+        return false;
+    }
+
+    for (unsigned int i = 0; i < RK3588_IOC_NUM_REGIONS; i++) {
+        sysbus_mmio_map(sbd, i, bases[i]);
+    }
+
+    object_unref(OBJECT(s->pinmux));
+    return true;
+}
+
+static void rk3588_soc_connect_pinmux(RK3588SoCState *s)
+{
+    for (unsigned int bank = 0; bank < ARRAY_SIZE(s->gpio); bank++) {
+        for (unsigned int pin = 0; pin < ROCKCHIP_GPIO_PINS; pin++) {
+            unsigned int pad = bank * ROCKCHIP_GPIO_PINS + pin;
+
+            qdev_connect_gpio_out_named(s->gpio[bank], "gpio-out", pin,
+                qdev_get_gpio_in_named(s->pinmux, "gpio-out", pad));
+            qdev_connect_gpio_out_named(s->gpio[bank], "gpio-oe", pin,
+                qdev_get_gpio_in_named(s->pinmux, "gpio-oe", pad));
+            qdev_connect_gpio_out_named(s->pinmux, "gpio-in", pad,
+                                        qdev_get_gpio_in(s->gpio[bank], pin));
+        }
+    }
+
+    for (unsigned int controller = 0; controller < RK3588_NUM_PWMS;
+         controller++) {
+        for (unsigned int channel = 0;
+             channel < RK3588_PWM_NUM_CHANNELS; channel++) {
+            unsigned int pwm = controller * RK3588_PWM_NUM_CHANNELS + channel;
+            qemu_irq input =
+                qdev_get_gpio_in_named(s->pinmux, "pwm-out", pwm);
+
+            qdev_connect_gpio_out_named(s->pwm[controller], "pwm-out",
+                                        channel, input);
+            g_assert(qdev_get_gpio_out_connector(s->pwm[controller],
+                                                 "pwm-out", channel) == input);
+            g_assert(RK3588_PWM(s->pwm[controller])->outputs[channel] ==
+                     input);
+        }
+    }
+
+    for (unsigned int i = 0; i < RK3588_NUM_I2CS; i++) {
+        qdev_connect_gpio_out_named(s->i2c[i], "scl-low", 0,
+            qdev_get_gpio_in_named(s->pinmux, "i2c-scl-low", i));
+        qdev_connect_gpio_out_named(s->i2c[i], "sda-low", 0,
+            qdev_get_gpio_in_named(s->pinmux, "i2c-sda-low", i));
+    }
+
+    for (unsigned int i = 0; i < RK3588_NUM_SPIS; i++) {
+        qdev_connect_gpio_out_named(s->spi[i], "sclk", 0,
+            qdev_get_gpio_in_named(s->pinmux, "spi-sclk", i));
+        qdev_connect_gpio_out_named(s->spi[i], "mosi", 0,
+            qdev_get_gpio_in_named(s->pinmux, "spi-mosi", i));
+        qdev_connect_gpio_out_named(s->pinmux, "spi-miso", i,
+            qdev_get_gpio_in_named(s->spi[i], "miso", 0));
+        for (unsigned int cs = 0; cs < 2; cs++) {
+            qdev_connect_gpio_out_named(s->spi[i], "cs", cs,
+                qdev_get_gpio_in_named(s->pinmux, "spi-cs",
+                                       i * 2 + cs));
+        }
+    }
+
+    for (unsigned int i = 0; i < RK3588_NUM_UARTS; i++) {
+        DeviceState *uart = DEVICE(&s->uart[i]);
+
+        qdev_connect_gpio_out_named(uart, "tx", 0,
+            qdev_get_gpio_in_named(s->pinmux, "uart-tx", i));
+        qdev_connect_gpio_out_named(s->pinmux, "uart-rx", i,
+            qdev_get_gpio_in_named(uart, "rx", 0));
+    }
+
+    /*
+     * The IOC reset ran before these controller connections existed.
+     * Republish its reset state now that every internal line is connected.
+     */
+    rk3588_ioc_reset_state(s->pinmux);
+}
+
 static bool rk3588_soc_create_i2c(RK3588SoCState *s, unsigned int index,
                                   Error **errp)
 {
@@ -1324,6 +1413,7 @@ static void rk3588_soc_realize(DeviceState *dev, Error **errp)
 
     if (!rk3588_soc_create_gic(s, errp) ||
         !rk3588_soc_create_its(s, errp) ||
+        !rk3588_soc_create_pinmux(s, errp) ||
         !rk3588_soc_create_uart(s, errp) ||
         !rk3588_soc_create_sdhci(s, errp) ||
         !rk3588_soc_create_sdmmc(s, errp) ||
@@ -1352,6 +1442,7 @@ static void rk3588_soc_realize(DeviceState *dev, Error **errp)
         !rk3588_soc_create_otp(s, errp)) {
         return;
     }
+    rk3588_soc_connect_pinmux(s);
 
     create_unimplemented_devices(OBJECT(s), s->memory, rk3588_unimpl_devices);
 }
@@ -1369,6 +1460,7 @@ static void rk3588_soc_instance_init(Object *obj)
         object_initialize_child(obj, name, &s->uart[i], TYPE_DW8250);
         object_property_add_alias(obj, alias, OBJECT(&s->uart[i]),
                                   "chardev");
+        qdev_prop_set_bit(DEVICE(&s->uart[i]), "wire-lines", true);
     }
 
     s->usb3otg0 = qdev_new(TYPE_DWC3_UDC);

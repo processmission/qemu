@@ -298,6 +298,7 @@ config RK3588
     select RK3588_ATF_DDR
     select RK3588_DDR
     select RK3588_GRF
+    select RK3588_IOC
     select RK3588_PWM
     select ROCKCHIP_DWCMSHC
     select ROCKCHIP_PCIE
