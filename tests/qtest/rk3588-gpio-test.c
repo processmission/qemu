@@ -187,6 +187,18 @@ static void test_gpio_qom_and_mapping(void)
     for (unsigned int i = 0; i < ARRAY_SIZE(rock5b_gpio_banks); i++) {
         uint32_t bit = BIT(i);
 
+        /*
+         * Drive every pin before checking EXT_PORT so reset pull settings on
+         * input pins do not add unrelated bits to the comparison.
+         */
+        gpio_write16(qts, rock5b_gpio_banks[i].base, GPIO_SWPORT_DDR_L,
+                     0xffff, 0xffff);
+        gpio_write16(qts, rock5b_gpio_banks[i].base, GPIO_SWPORT_DDR_H,
+                     0xffff, 0xffff);
+        gpio_write16(qts, rock5b_gpio_banks[i].base, GPIO_SWPORT_DR_L,
+                     0xffff, 0);
+        gpio_write16(qts, rock5b_gpio_banks[i].base, GPIO_SWPORT_DR_H,
+                     0xffff, 0);
         gpio_write16(qts, rock5b_gpio_banks[i].base, GPIO_SWPORT_DDR_L,
                      bit, bit);
         gpio_write16(qts, rock5b_gpio_banks[i].base, GPIO_SWPORT_DR_L,
@@ -269,12 +281,14 @@ static void test_gpio_data_direction_and_mask(void)
     g_assert_true(qtest_get_irq(qts, 16));
 
     /* Pin and bank state remain isolated. */
+    gpio_set_input(qts, 1, 4, 0);
+    assert_gpio_bit(qts, 1, GPIO_EXT_PORT_L, 4, false);
     gpio_set_input(qts, 0, 4, 1);
     assert_gpio_bit(qts, 0, GPIO_EXT_PORT_L, 4, true);
+    assert_gpio_bit(qts, 1, GPIO_EXT_PORT_L, 4, false);
     gpio_set_input(qts, 1, 4, 1);
     assert_gpio_bit(qts, 0, GPIO_EXT_PORT_L, 4, true);
-    g_assert_cmphex(qtest_readl(qts, rock5b_gpio_banks[1].base +
-                                GPIO_EXT_PORT_L), ==, BIT(4));
+    assert_gpio_bit(qts, 1, GPIO_EXT_PORT_L, 4, true);
 
     qtest_quit(qts);
 }
@@ -414,6 +428,7 @@ static void test_gpio_gic_routing(void)
 
     assert_gpio_gic_routing(qts, -1);
     for (unsigned int i = 0; i < ARRAY_SIZE(rock5b_gpio_banks); i++) {
+        gpio_set_input(qts, i, 0, 0);
         gpio_configure_irq(qts, i, 0, true, true, false, false);
         gpio_set_input(qts, i, 0, 1);
         assert_gpio_gic_routing(qts, i);
@@ -466,7 +481,11 @@ static void test_gpio_reset_one(bool check_gic)
             GPIO_INT_BOTHEDGE_L, GPIO_INT_BOTHEDGE_H,
             GPIO_INT_STATUS_L, GPIO_INT_STATUS_H,
             GPIO_INT_RAWSTATUS_L, GPIO_INT_RAWSTATUS_H,
-            GPIO_EXT_PORT_L, GPIO_EXT_PORT_H,
+            /*
+             * EXT_PORT is the live pad level.  Input pins can read a value
+             * determined by reset pull settings, so it is not a zero-reset
+             * register.
+             */
         };
 
         g_assert_cmphex(qtest_readl(qts, rock5b_gpio_banks[i].base +
