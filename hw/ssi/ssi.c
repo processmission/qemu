@@ -82,13 +82,20 @@ static void ssi_cs_default(void *opaque, int n, int level)
     s->cs = cs;
 }
 
+static bool ssi_peripheral_is_selected(SSIPeripheral *dev)
+{
+    SSICSMode polarity = dev->spc->cs_polarity;
+
+    return polarity == SSI_CS_NONE ||
+           (dev->cs && polarity == SSI_CS_HIGH) ||
+           (!dev->cs && polarity == SSI_CS_LOW);
+}
+
 static uint32_t ssi_transfer_raw_default(SSIPeripheral *dev, uint32_t val)
 {
     SSIPeripheralClass *ssc = dev->spc;
 
-    if ((dev->cs && ssc->cs_polarity == SSI_CS_HIGH) ||
-        (!dev->cs && ssc->cs_polarity == SSI_CS_LOW) ||
-        ssc->cs_polarity == SSI_CS_NONE) {
+    if (ssi_peripheral_is_selected(dev)) {
         return ssc->transfer(dev, val);
     }
     return 0;
@@ -165,6 +172,22 @@ uint32_t ssi_transfer(SSIBus *bus, uint32_t val)
     }
 
     return r;
+}
+
+bool ssi_bus_has_active_peripheral(SSIBus *bus)
+{
+    BusState *b = BUS(bus);
+    BusChild *kid;
+
+    QTAILQ_FOREACH(kid, &b->children, sibling) {
+        SSIPeripheral *p = SSI_PERIPHERAL(kid->child);
+
+        if (ssi_peripheral_is_selected(p)) {
+            return true;
+        }
+    }
+
+    return false;
 }
 
 const VMStateDescription vmstate_ssi_peripheral = {
