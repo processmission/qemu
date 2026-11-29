@@ -30,6 +30,7 @@ struct RockchipGPIOState {
 
     qemu_irq irq;
     qemu_irq output[ROCKCHIP_GPIO_PINS];
+    qemu_irq output_oe[ROCKCHIP_GPIO_PINS];
     uint32_t input_level;
 };
 
