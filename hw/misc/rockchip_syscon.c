@@ -12,6 +12,7 @@
  */
 
 #include "qemu/osdep.h"
+#include "qemu/bitops.h"
 #include "qapi/error.h"
 #include "hw/misc/rockchip_syscon.h"
 #include "hw/core/qdev-properties.h"
@@ -35,18 +36,18 @@ static void rockchip_syscon_write(void *opaque, hwaddr offset,
                                   uint64_t value, unsigned size)
 {
     RockchipSysconState *s = opaque;
-    uint32_t old, mask, val = value;
+    uint32_t old;
 
     if (offset + size > s->size || (offset & 3) || size != 4) {
         return;
     }
 
     old = s->regs[offset >> 2];
-    mask = val >> 16;
-    if (mask) {
-        s->regs[offset >> 2] = (old & ~mask) | (val & mask);
+    if (extract32(value, 16, 16)) {
+        s->regs[offset >> 2] =
+            rockchip_syscon_update_u32(old, value, 0xffff);
     } else {
-        s->regs[offset >> 2] = val;
+        s->regs[offset >> 2] = value;
     }
 }
 
@@ -81,6 +82,15 @@ uint32_t rockchip_syscon_get_u32(RockchipSysconState *s, hwaddr offset)
     }
 
     return s->regs[offset >> 2];
+}
+
+uint32_t rockchip_syscon_update_u32(uint32_t old, uint32_t value,
+                                    uint32_t valid_mask)
+{
+    uint32_t mask = extract32(value, 16, 16) & valid_mask;
+    uint32_t data = extract32(value, 0, 16) & valid_mask;
+
+    return (old & ~mask) | (data & mask);
 }
 
 static void rockchip_syscon_reset(DeviceState *dev)
