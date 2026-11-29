@@ -252,6 +252,9 @@ config RK3588_GRF
     bool
     select REGISTER
 
+config RK3588_IOC
+    bool
+
 config RK3588_SCMI
     bool
 
