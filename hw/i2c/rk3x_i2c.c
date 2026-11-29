@@ -30,6 +30,12 @@
  * resulting interrupt bits are posted to IPD, with the level IRQ
  * asserted while (IPD & IEN).
  *
+ * For machines that model physical pins, the scl-low and sda-low outputs
+ * assert while the controller drives the corresponding open-drain line low.
+ * Releasing those outputs leaves the line to the board pull-up.  This is not a
+ * cycle-accurate I2C waveform; the I2CBus remains the canonical transaction
+ * interface.
+ *
  * Copyright (c) 2026 Process Mission
  *
  * SPDX-License-Identifier: GPL-2.0-or-later
@@ -99,6 +105,8 @@ struct Rk3xI2CState {
     MemoryRegion iomem;
     I2CBus *bus;
     qemu_irq irq;
+    qemu_irq scl_low;
+    qemu_irq sda_low;
 
     uint32_t con;
     uint32_t clkdiv;
@@ -118,11 +126,28 @@ struct Rk3xI2CState {
     uint8_t state;
     bool addr_sent;
     bool xfer_active;
+
+    bool scl_released;
+    bool sda_released;
 };
 
 static void rk3x_i2c_update_irq(Rk3xI2CState *s)
 {
     qemu_set_irq(s->irq, (s->ipd & s->ien) != 0);
+}
+
+static void rk3x_i2c_update_open_drain(Rk3xI2CState *s)
+{
+    qemu_set_irq(s->scl_low, !s->scl_released);
+    qemu_set_irq(s->sda_low, !s->sda_released);
+}
+
+static void rk3x_i2c_set_wire_release(Rk3xI2CState *s,
+                                      bool scl_released, bool sda_released)
+{
+    s->scl_released = scl_released;
+    s->sda_released = sda_released;
+    rk3x_i2c_update_open_drain(s);
 }
 
 static void rk3x_i2c_end_transfer(Rk3xI2CState *s)
@@ -131,6 +156,7 @@ static void rk3x_i2c_end_transfer(Rk3xI2CState *s)
         i2c_end_transfer(s->bus);
         s->xfer_active = false;
     }
+    rk3x_i2c_set_wire_release(s, true, true);
 }
 
 static void rk3x_i2c_post_interrupt(Rk3xI2CState *s, uint32_t bits)
@@ -197,6 +223,9 @@ static void rk3x_i2c_transfer_tx(Rk3xI2CState *s)
         }
     }
     s->fcnt = n;
+    if (!nak) {
+        rk3x_i2c_set_wire_release(s, false, false);
+    }
 
     if (nak) {
         rk3x_i2c_post_interrupt(s, RK3X_I2C_INT_NAKRCV);
@@ -300,6 +329,9 @@ static void rk3x_i2c_transfer_rx(Rk3xI2CState *s)
         }
     }
     s->fcnt = n;
+    if (!nak) {
+        rk3x_i2c_set_wire_release(s, false, false);
+    }
 
     if (nak) {
         rk3x_i2c_post_interrupt(s, RK3X_I2C_INT_NAKRCV);
@@ -328,6 +360,7 @@ static void rk3x_i2c_write_con(Rk3xI2CState *s, uint32_t val)
         }
         s->addr_sent = false;
         rk3x_i2c_end_transfer(s);
+        rk3x_i2c_set_wire_release(s, true, false);
         /*
          * Linux arms CON.START and waits for START before filling the data
          * FIFO and writing MTXCNT/MRXCNT.  The controller therefore has to
@@ -501,6 +534,7 @@ static void rk3x_i2c_reset(DeviceState *dev)
     s->state = RK3X_I2C_STATE_IDLE;
     s->addr_sent = false;
     s->xfer_active = false;
+    rk3x_i2c_set_wire_release(s, true, true);
     rk3x_i2c_update_irq(s);
 }
 
@@ -521,6 +555,17 @@ static void rk3x_i2c_realize(DeviceState *dev, Error **errp)
     sysbus_init_irq(SYS_BUS_DEVICE(dev), &s->irq);
 }
 
+static void rk3x_i2c_instance_init(Object *obj)
+{
+    Rk3xI2CState *s = RK3X_I2C(obj);
+    DeviceState *dev = DEVICE(obj);
+
+    s->scl_released = true;
+    s->sda_released = true;
+    qdev_init_gpio_out_named(dev, &s->scl_low, "scl-low", 1);
+    qdev_init_gpio_out_named(dev, &s->sda_low, "sda-low", 1);
+}
+
 static int rk3x_i2c_post_load(void *opaque, int version_id)
 {
     Rk3xI2CState *s = opaque;
@@ -533,12 +578,13 @@ static int rk3x_i2c_post_load(void *opaque, int version_id)
     if (!qtest_enabled()) {
         rk3x_i2c_update_irq(s);
     }
+    rk3x_i2c_update_open_drain(s);
     return 0;
 }
 
 static const VMStateDescription vmstate_rk3x_i2c = {
     .name = "rk3x-i2c",
-    .version_id = 2,
+    .version_id = 3,
     .minimum_version_id = 1,
     .post_load = rk3x_i2c_post_load,
     .fields = (const VMStateField[]) {
@@ -558,6 +604,8 @@ static const VMStateDescription vmstate_rk3x_i2c = {
         VMSTATE_UINT8_V(state, Rk3xI2CState, 2),
         VMSTATE_BOOL_V(addr_sent, Rk3xI2CState, 2),
         VMSTATE_BOOL_V(xfer_active, Rk3xI2CState, 2),
+        VMSTATE_BOOL_V(scl_released, Rk3xI2CState, 3),
+        VMSTATE_BOOL_V(sda_released, Rk3xI2CState, 3),
         VMSTATE_END_OF_LIST()
     }
 };
@@ -583,6 +631,7 @@ static const TypeInfo rk3x_i2c_info = {
     .name = TYPE_RK3X_I2C,
     .parent = TYPE_SYS_BUS_DEVICE,
     .instance_size = sizeof(Rk3xI2CState),
+    .instance_init = rk3x_i2c_instance_init,
     .class_init = rk3x_i2c_class_init,
 };
 
