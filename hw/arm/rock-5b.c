@@ -19,6 +19,7 @@
 #include "qapi/visitor.h"
 #include "hw/arm/boot.h"
 #include "hw/arm/machines-qom.h"
+#include "hw/arm/rock-5b-pinmux.h"
 #include "hw/arm/rk3588.h"
 #include "hw/core/boards.h"
 #include "hw/core/loader.h"
@@ -64,6 +65,7 @@ struct Rock5BMachineState {
 
     RK3588SoCState soc;
     bool rknpu;
+    DeviceState *pinmux;
     MemoryRegion low_ram;
     MemoryRegion high_ram;
     uint64_t low_ram_size;
@@ -243,6 +245,45 @@ static void rock5b_create_flash(Rock5BMachineState *s)
                                 qdev_get_gpio_in_named(flash, SSI_GPIO_CS, 0));
 }
 
+static void rock5b_create_pinmux(Rock5BMachineState *s)
+{
+    s->pinmux = qdev_new(TYPE_ROCK5B_PINMUX);
+    object_property_add_child(OBJECT(s), "pinmux", OBJECT(s->pinmux));
+    qdev_realize(DEVICE(s->pinmux), NULL, &error_fatal);
+
+    for (unsigned int pin = 0; pin < ROCK5B_PINMUX_HEADER_PINS; pin++) {
+        int pad = rock5b_pinmux_header_pad(pin);
+
+        if (pad < 0) {
+            continue;
+        }
+
+        qdev_connect_gpio_out_named(s->soc.pinmux, "pin-out", pad,
+            qdev_get_gpio_in_named(s->pinmux, "soc-out", pin));
+        qdev_connect_gpio_out_named(s->soc.pinmux, "pin-oe", pad,
+            qdev_get_gpio_in_named(s->pinmux, "soc-out-oe", pin));
+        qdev_connect_gpio_out_named(s->pinmux, "soc-in", pin,
+            qdev_get_gpio_in_named(s->soc.pinmux, "pin-in", pad));
+    }
+
+    /*
+     * The on-board fan gate is GPIO0_C0/PWM1_M0.  It is not present on the
+     * 40-pin header and therefore gets its own visible board line.
+     */
+    qdev_connect_gpio_out_named(s->soc.pinmux, "pin-out", 16,
+        qdev_get_gpio_in_named(s->pinmux, "fan-soc-out", 0));
+    qdev_connect_gpio_out_named(s->soc.pinmux, "pin-oe", 16,
+        qdev_get_gpio_in_named(s->pinmux, "fan-soc-out-oe", 0));
+
+    /*
+     * The board device reset runs before these connections exist.  Publish
+     * its initial pull-ups and external-input state after wiring it up.
+     */
+    rock5b_pinmux_reset_state(s->pinmux);
+
+    object_unref(OBJECT(s->pinmux));
+}
+
 /*
  * arm_load_dtb() replaces the memory nodes with a single node for low RAM;
  * add the RAM above the peripheral hole.
@@ -377,6 +418,7 @@ static void rock5b_init(MachineState *ms)
                              OBJECT(get_system_memory()), &error_abort);
     rock5b_connect_serial(s);
     qdev_realize(DEVICE(&s->soc), NULL, &error_fatal);
+    rock5b_create_pinmux(s);
     rock5b_attach_nic(s);
     rock5b_attach_emmc_card(s);
     rock5b_attach_sd_card(s);
