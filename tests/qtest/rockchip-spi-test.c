@@ -234,7 +234,12 @@ static void test_spi_gpio_chip_select(void)
     SPI_WRITE(base, SPI_CTRLR0, 0x1);
     SPI_WRITE(base, SPI_BAUDR, 0x4);
     SPI_WRITE(base, SPI_SSIENR, 0x1);
-    SPI_WRITE(base, SPI_SER, 0x1);
+    /*
+     * SER chooses a native controller select that has no peripheral.  The
+     * NFC frontend is still selected through GPIO3_A1 and must supply the
+     * response rather than the unconnected MISO pad fallback.
+     */
+    SPI_WRITE(base, SPI_SER, 0x2);
 
     /* Address byte 0xbf: read register 0x3f, the chip ID. */
     SPI_WRITE(base, SPI_TXDR, 0xbf);
@@ -247,7 +252,7 @@ static void test_spi_gpio_chip_select(void)
      * take the dummy byte for a fresh address and the ID would read as zero.
      */
     SPI_WRITE(base, SPI_SER, 0x0);
-    SPI_WRITE(base, SPI_SER, 0x1);
+    SPI_WRITE(base, SPI_SER, 0x2);
 
     SPI_WRITE(base, SPI_TXDR, 0x00);
     qtest_clock_step(qts, 100000);

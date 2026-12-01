@@ -128,4 +128,15 @@ uint32_t ssi_transfer(SSIBus *bus, uint32_t val);
 
 DeviceState *ssi_get_cs(SSIBus *bus, uint8_t cs_index);
 
+/**
+ * ssi_bus_has_active_peripheral:
+ * @bus: SSI bus
+ *
+ * Return whether at least one peripheral on @bus is currently selected.  This
+ * is independent of native controller chip-select indices, so controllers
+ * with externally controlled chip selects can avoid mistaking a zero bus
+ * response for an unconnected bus.
+ */
+bool ssi_bus_has_active_peripheral(SSIBus *bus);
+
 #endif

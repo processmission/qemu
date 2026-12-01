@@ -227,10 +227,10 @@ static void test_spi_unimplemented(void)
  * controller.
  */
 static void spi_rdid(QTestState *qts, uint64_t base, uint32_t ctrlr0,
-                     uint32_t *rx, unsigned int count)
+                     uint32_t ser, uint32_t *rx, unsigned int count)
 {
     SPI_WRITE(base, SPI_CTRLR0, ctrlr0);
-    SPI_WRITE(base, SPI_SER, 0x1);
+    SPI_WRITE(base, SPI_SER, ser);
     SPI_WRITE(base, SPI_BAUDR, 0x4);
     SPI_WRITE(base, SPI_SSIENR, 0x1);
 
@@ -265,7 +265,7 @@ static void test_spi_flash_id(void)
                      " -device n25q256a,bus=/spi0/spi/");
 
     /* 8-bit frames, TX and RX enabled, chip select 0, 50 MHz bus clock. */
-    spi_rdid(qts, ROCK5B_SPI0_BASE, 0x1, rx, ARRAY_SIZE(rx));
+    spi_rdid(qts, ROCK5B_SPI0_BASE, 0x1, 0x1, rx, ARRAY_SIZE(rx));
     for (unsigned int i = 0; i < ARRAY_SIZE(rx); i++) {
         g_assert_cmphex(rx[i], ==, rdid_response[i]);
     }
@@ -288,7 +288,7 @@ static void test_spi_cs_polarity(void)
                      " -device n25q256a,bus=/spi1/spi/");
 
     /* Default active-low select: the flash on SPI1 answers the command. */
-    spi_rdid(qts, ROCK5B_SPI1_BASE, 0x1, rx, ARRAY_SIZE(rx));
+    spi_rdid(qts, ROCK5B_SPI1_BASE, 0x1, 0x1, rx, ARRAY_SIZE(rx));
     g_assert_cmphex(rx[0], ==, 0x00);
     g_assert_cmphex(rx[1], ==, 0x20);
     g_assert_cmphex(rx[2], ==, 0xba);
@@ -300,9 +300,38 @@ static void test_spi_cs_polarity(void)
                      " -m 256M -serial null -display none"
                      " -device n25q256a,bus=/spi1/spi/");
 
-    spi_rdid(qts, ROCK5B_SPI1_BASE, 0x1 | BIT(23), rx, ARRAY_SIZE(rx));
+    spi_rdid(qts, ROCK5B_SPI1_BASE, 0x1 | BIT(23), 0x1,
+             rx, ARRAY_SIZE(rx));
     for (unsigned int i = 0; i < ARRAY_SIZE(rx); i++) {
         g_assert_cmphex(rx[i], ==, 0);
+    }
+
+    qtest_quit(qts);
+}
+
+static void test_spi_cs1_with_both_selected(void)
+{
+    static const uint32_t rdid_response[4] = { 0x00, 0x20, 0xba, 0x19 };
+    uint32_t rx[ARRAY_SIZE(rdid_response)];
+    QTestState *qts;
+
+    if (!qtest_has_device("n25q256a")) {
+        g_test_skip("n25q256a is not built in");
+        return;
+    }
+
+    qts = qtest_init("-machine " ROCK5B_MACHINE_NAME
+                     " -m 256M -serial null -display none"
+                     " -device n25q256a,bus=/spi1/spi/,cs=1");
+
+    /*
+     * Assert both selects while only CS1 has a peripheral.  ssi_transfer()
+     * must preserve the CS1 response instead of replacing it with pad MISO.
+     */
+    spi_rdid(qts, ROCK5B_SPI1_BASE, 0x1, 0x3,
+             rx, ARRAY_SIZE(rx));
+    for (unsigned int i = 0; i < ARRAY_SIZE(rx); i++) {
+        g_assert_cmphex(rx[i], ==, rdid_response[i]);
     }
 
     qtest_quit(qts);
@@ -352,6 +381,8 @@ int main(int argc, char **argv)
     qtest_add_func("/rk3588-spi/unimplemented", test_spi_unimplemented);
     qtest_add_func("/rk3588-spi/flash-id", test_spi_flash_id);
     qtest_add_func("/rk3588-spi/cs-polarity", test_spi_cs_polarity);
+    qtest_add_func("/rk3588-spi/cs1-with-both-selected",
+                   test_spi_cs1_with_both_selected);
     qtest_add_func("/rk3588-spi/legacy-spi2", test_spi_legacy_spi2);
 
     return g_test_run();

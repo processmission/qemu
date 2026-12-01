@@ -1124,6 +1124,12 @@ static void test_rock_5b_plus_sdhci_cmd1(void)
 
 /* Rockchip rk3x-i2c (I2C6) registers, see hw/i2c/rk3x_i2c.c. */
 #define RK3588_I2C6_BASE 0xfec80000ULL
+#define RK3588_GPIO0_BASE 0xfd8a0000ULL
+#define RK3588_IOC_PMU1_BASE 0xfd5f0000ULL
+#define RK3588_GPIO_EXT_PORT_L 0x070
+#define RK3588_IOC_GPIO0B_IOMUX_L 0x008
+#define RK3588_IOC_GPIO0B_PULL 0x024
+#define RK3588_IOC_GPIO0B_IE 0x02c
 #define RK3X_I2C_CON         0x000
 #define RK3X_I2C_MRXADDR     0x008
 #define RK3X_I2C_MRXRADDR    0x00c
@@ -1153,6 +1159,11 @@ static void test_rock_5b_plus_sdhci_cmd1(void)
 #define RK3X_I2C_CON1_NACK_AUTO_STOP     (1u << 2)
 
 #define HYM8563_SEC 0x02
+
+static uint32_t ioc_write16(uint32_t mask, uint32_t value)
+{
+    return (mask << 16) | value;
+}
 
 static void test_rock_5b_plus_i2c6_device(void)
 {
@@ -1211,6 +1222,48 @@ static void test_rock_5b_plus_i2c6_write_rtc(void)
     /* Pending bits clear on write. */
     qtest_writel(qts, b + RK3X_I2C_IPD, 0xff);
     g_assert_cmphex(qtest_readl(qts, b + RK3X_I2C_IPD), ==, 0);
+
+    qtest_quit(qts);
+}
+
+static void test_rock_5b_plus_rtc_gpio_route(void)
+{
+    QTestState *qts = qtest_initf("-machine " ROCK_5B_PLUS_MACHINE
+                                  " -smp 1 -m 128M");
+    const uint32_t b = RK3588_I2C6_BASE;
+    const uint32_t gpio_b0 = BIT(8);
+    const uint32_t ioc_b0 = BIT(0);
+
+    qtest_writel(qts, RK3588_IOC_PMU1_BASE + RK3588_IOC_GPIO0B_IE,
+                 ioc_write16(ioc_b0, ioc_b0));
+    qtest_writel(qts, RK3588_IOC_PMU1_BASE + RK3588_IOC_GPIO0B_PULL,
+                 ioc_write16(3, 3));
+    g_assert_true(qtest_readl(qts, RK3588_GPIO0_BASE +
+                              RK3588_GPIO_EXT_PORT_L) & gpio_b0);
+
+    /*
+     * Set CTL2.AF and CTL2.AIE.  The active-low RTC IRQ must reach GPIO0_B0
+     * through the IOC pad input rather than a second direct GPIO connection.
+     */
+    qtest_writel(qts, b + RK3X_I2C_TXBUFFER,
+                 0xa2 | (0x01 << 8) | (0x0a << 16));
+    qtest_writel(qts, b + RK3X_I2C_CON,
+                 RK3X_I2C_CON_EN | RK3X_I2C_CON_START | RK3X_I2C_CON_ACTACK);
+    qtest_writel(qts, b + RK3X_I2C_MTXCNT, 3);
+    g_assert_cmphex(qtest_readl(qts, b + RK3X_I2C_IPD) & RK3X_I2C_INT_MBTF,
+                    ==, RK3X_I2C_INT_MBTF);
+    qtest_writel(qts, b + RK3X_I2C_CON, RK3X_I2C_CON_EN | RK3X_I2C_CON_STOP);
+    g_assert_false(qtest_readl(qts, RK3588_GPIO0_BASE +
+                               RK3588_GPIO_EXT_PORT_L) & gpio_b0);
+
+    /*
+     * GPIO0_B0 and GPIO0_B1 share an IOMUX word.  Changing B1's mux refreshes
+     * B0 from the IOC and must preserve the RTC's external low level.
+     */
+    qtest_writel(qts, RK3588_IOC_PMU1_BASE + RK3588_IOC_GPIO0B_IOMUX_L,
+                 ioc_write16(0xf0, 0x30));
+    g_assert_false(qtest_readl(qts, RK3588_GPIO0_BASE +
+                               RK3588_GPIO_EXT_PORT_L) & gpio_b0);
 
     qtest_quit(qts);
 }
@@ -1739,6 +1792,8 @@ int main(int argc, char **argv)
                    test_rock_5b_plus_i2c6_device);
     qtest_add_func("/rock-5b-plus/i2c6-write-rtc",
                    test_rock_5b_plus_i2c6_write_rtc);
+    qtest_add_func("/rock-5b-plus/rtc-gpio-route",
+                   test_rock_5b_plus_rtc_gpio_route);
     qtest_add_func("/rock-5b-plus/i2c6-read-rtc",
                    test_rock_5b_plus_i2c6_read_rtc);
     qtest_add_func("/rock-5b-plus/i2c6-nak",

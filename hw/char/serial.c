@@ -110,8 +110,51 @@
 
 static void serial_receive1(void *opaque, const uint8_t *buf, int size);
 static void serial_xmit(SerialState *s);
+static void serial_update_irq(SerialState *s);
 static gboolean serial_watch_cb(void *do_not_use, GIOCondition cond,
                                 void *opaque);
+
+static void serial_tx_line_set(SerialState *s, int level)
+{
+    s->tx_line_level = !!level;
+    qemu_set_irq(s->tx_line, level);
+}
+
+static void serial_tx_line_end(void *opaque)
+{
+    SerialState *s = opaque;
+
+    serial_tx_line_set(s, 1);
+}
+
+static void serial_tx_line_pulse(SerialState *s)
+{
+    int64_t now;
+
+    if (!s->wire_lines) {
+        return;
+    }
+    if (s->mcr & UART_MCR_LOOP) {
+        serial_tx_line_set(s, 1);
+        return;
+    }
+
+    now = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
+    serial_tx_line_set(s, 0);
+    timer_mod(s->tx_line_timer,
+              now + MAX(s->char_transmit_time, INT64_C(1)));
+}
+
+static void serial_rx_line_set(void *opaque, int n, int level)
+{
+    SerialState *s = opaque;
+
+    if (!s->wire_lines || n != 0 || level < 0) {
+        return;
+    }
+
+    s->rx_line_level = !!level;
+}
 
 static inline void recv_fifo_put(SerialState *s, uint8_t chr)
 {
@@ -251,6 +294,9 @@ static void serial_tx_flush_gated(SerialState *s)
             }
             /* Drop the byte rather than wedge the transmitter. */
         }
+        if (sent > 0) {
+            serial_tx_line_pulse(s);
+        }
         if (s->mcr & UART_MCR_LOOP) {
             serial_receive1(s, &byte, 1);
         }
@@ -342,6 +388,7 @@ void serial_update_tx(SerialState *s)
         sent = count;
     }
     if (sent > 0) {
+        serial_tx_line_pulse(s);
         s->tx_ticks -= s->frame_ticks * sent;
         s->last_xmit_ts = now - clock_ticks_to_ns(s->uartclk, s->tx_ticks);
         if (sent > 1 && (s->fcr & UART_FCR_FE)) {
@@ -522,6 +569,7 @@ static void serial_xmit(SerialState *s)
                 }
             }
         }
+        serial_tx_line_pulse(s);
         s->tsr_retry = 0;
 
         /* Transmit another byte if it is already available. It is only
@@ -694,6 +742,11 @@ static void serial_ioport_write(void *opaque, hwaddr addr, uint64_t val,
         {
             int old_mcr = s->mcr;
             s->mcr = val & 0x1f;
+            if ((s->mcr & UART_MCR_LOOP) &&
+                !(old_mcr & UART_MCR_LOOP)) {
+                timer_del(s->tx_line_timer);
+                serial_tx_line_set(s, 1);
+            }
             if (val & UART_MCR_LOOP)
                 break;
 
@@ -772,8 +825,8 @@ static uint64_t serial_ioport_read(void *opaque, hwaddr addr, unsigned size)
     case 5:
         ret = s->lsr;
         /* Clear break and overrun interrupts */
-        if (s->lsr & (UART_LSR_BI|UART_LSR_OE)) {
-            s->lsr &= ~(UART_LSR_BI|UART_LSR_OE);
+        if (s->lsr & (UART_LSR_BI | UART_LSR_OE)) {
+            s->lsr &= ~(UART_LSR_BI | UART_LSR_OE);
             serial_update_irq(s);
         }
         break;
@@ -938,6 +991,9 @@ static int serial_post_load(void *opaque, int version_id)
     serial_write_fcr(s, s->fcr_vmstate);
     serial_update_parameters(s);
     serial_update_tx(s);
+    if (s->wire_lines) {
+        qemu_set_irq(s->tx_line, s->tx_line_level);
+    }
     return 0;
 }
 
@@ -1117,6 +1173,24 @@ static const VMStateDescription vmstate_serial_clock = {
     }
 };
 
+static bool serial_wire_lines_needed(void *opaque)
+{
+    return SERIAL(opaque)->wire_lines;
+}
+
+static const VMStateDescription vmstate_serial_wire_lines = {
+    .name = "serial/wire-lines",
+    .version_id = 1,
+    .minimum_version_id = 1,
+    .needed = serial_wire_lines_needed,
+    .fields = (const VMStateField[]) {
+        VMSTATE_TIMER_PTR(tx_line_timer, SerialState),
+        VMSTATE_UINT32(tx_line_level, SerialState),
+        VMSTATE_UINT32(rx_line_level, SerialState),
+        VMSTATE_END_OF_LIST()
+    }
+};
+
 const VMStateDescription vmstate_serial = {
     .name = "serial",
     .version_id = 3,
@@ -1147,6 +1221,7 @@ const VMStateDescription vmstate_serial = {
         &vmstate_serial_timeout_ipending,
         &vmstate_serial_poll,
         &vmstate_serial_clock,
+        &vmstate_serial_wire_lines,
         NULL
     }
 };
@@ -1178,6 +1253,7 @@ static void serial_reset(void *opaque)
     s->rx_timeout_ticks = 0;
     s->tx_last_ns = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
     timer_del(s->xmit_timer);
+    timer_del(s->tx_line_timer);
     timer_del(s->fifo_timeout_timer);
     timer_del(s->modem_status_poll);
 
@@ -1188,6 +1264,8 @@ static void serial_reset(void *opaque)
 
     s->thr_ipending = 0;
     s->last_break_enable = 0;
+    serial_tx_line_set(s, 1);
+    s->rx_line_level = 1;
     qemu_irq_lower(s->irq);
 
     serial_update_msl(s);
@@ -1240,6 +1318,7 @@ static void serial_realize(DeviceState *dev, Error **errp)
 
     s->fifo_timeout_timer = timer_new_ns(QEMU_CLOCK_VIRTUAL, (QEMUTimerCB *) fifo_timeout_int, s);
     s->xmit_timer = timer_new_ns(QEMU_CLOCK_VIRTUAL, serial_xmit_timer, s);
+    s->tx_line_timer = timer_new_ns(QEMU_CLOCK_VIRTUAL, serial_tx_line_end, s);
     qemu_register_reset(serial_reset, s);
 
     qemu_chr_fe_set_handlers(&s->chr, serial_can_receive1, serial_receive1,
@@ -1258,6 +1337,7 @@ static void serial_unrealize(DeviceState *dev)
 
     timer_free(s->fifo_timeout_timer);
     timer_free(s->xmit_timer);
+    timer_free(s->tx_line_timer);
 
     fifo8_destroy(&s->recv_fifo);
     fifo8_destroy(&s->xmit_fifo);
@@ -1283,6 +1363,7 @@ static const Property serial_properties[] = {
     DEFINE_PROP_UINT32("baudbase", SerialState, baudbase, 115200),
     DEFINE_PROP_UINT32("fifo-size", SerialState, fifo_size, UART_FIFO_LENGTH),
     DEFINE_PROP_BOOL("wakeup", SerialState, wakeup, false),
+    DEFINE_PROP_BOOL("wire-lines", SerialState, wire_lines, false),
 };
 
 static void serial_class_init(ObjectClass *klass, const void *data)
@@ -1302,6 +1383,8 @@ static void serial_instance_init(Object *obj)
 
     s->uartclk = qdev_init_clock_in(DEVICE(obj), "uartclk", serial_clock_update,
                                     s, ClockPreUpdate | ClockUpdate);
+    qdev_init_gpio_out_named(DEVICE(obj), &s->tx_line, "tx", 1);
+    qdev_init_gpio_in_named(DEVICE(obj), serial_rx_line_set, "rx", 1);
 }
 
 static const TypeInfo serial_info = {

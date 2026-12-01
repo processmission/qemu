@@ -26,5 +26,7 @@ struct RockchipSysconState {
 void rockchip_syscon_set_u32(RockchipSysconState *s, hwaddr offset,
                              uint32_t value);
 uint32_t rockchip_syscon_get_u32(RockchipSysconState *s, hwaddr offset);
+uint32_t rockchip_syscon_update_u32(uint32_t old, uint32_t value,
+                                    uint32_t valid_mask);
 
 #endif /* HW_MISC_ROCKCHIP_SYSCON_H */

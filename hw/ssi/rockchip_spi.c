@@ -67,6 +67,27 @@ static bool spi_can_transfer(RockchipSPIState *s)
     return CR0_XFM(s) == CR0_XFM_RO ? s->remaining != 0 : s->tx_level != 0;
 }
 
+static void rockchip_spi_set_sclk(RockchipSPIState *s, int level)
+{
+    s->sclk_level = !!level;
+    qemu_set_irq(s->sclk, level);
+}
+
+static void rockchip_spi_set_mosi(RockchipSPIState *s, int level)
+{
+    s->mosi_level = !!level;
+    qemu_set_irq(s->mosi, level);
+}
+
+static void rockchip_spi_set_miso(void *opaque, int n, int level)
+{
+    RockchipSPIState *s = ROCKCHIP_SPI(opaque);
+
+    if (n == 0 && level >= 0) {
+        s->miso_level = !!level;
+    }
+}
+
 static void rockchip_spi_schedule(RockchipSPIState *s)
 {
     uint64_t delay;
@@ -98,6 +119,8 @@ static void rockchip_spi_schedule(RockchipSPIState *s)
     s->scheduled_frames = count;
     delay = (uint64_t)count * spi_frame_bits(s) * MAX(s->baudr & 0xfffe, 2) *
             NANOSECONDS_PER_SECOND / spi_clock_hz(s);
+    /* Keep the clock active until the scheduled wire interval completes. */
+    rockchip_spi_set_sclk(s, !(s->ctrlr0 & BIT(7)));
     timer_mod(s->timer, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) + MAX(delay, 1));
 }
 
@@ -147,6 +170,7 @@ static void rockchip_spi_transfer(void *opaque)
     s->scheduled_frames = 0;
     for (unsigned i = 0; i < count && spi_can_transfer(s); i++) {
         uint16_t tx = 0, rx;
+
         if (CR0_XFM(s) == CR0_XFM_RO) {
             s->remaining--;
         } else {
@@ -154,13 +178,19 @@ static void rockchip_spi_transfer(void *opaque)
             s->tx_pos = (s->tx_pos + 1) % ROCKCHIP_SPI_FIFO_DEPTH;
             s->tx_level--;
         }
+
+        rockchip_spi_set_mosi(s, tx & 1);
         rx = ssi_transfer(s->spi, tx) & ((1U << spi_frame_bits(s)) - 1);
+        if (!ssi_bus_has_active_peripheral(s->spi)) {
+            rx = s->miso_level ? (1U << spi_frame_bits(s)) - 1 : 0;
+        }
         if (CR0_XFM(s) != CR0_XFM_TO) {
             s->rx_fifo[(s->rx_pos + s->rx_level) %
                         ROCKCHIP_SPI_FIFO_DEPTH] = rx;
             s->rx_level++;
         }
     }
+    rockchip_spi_set_sclk(s, !!(s->ctrlr0 & BIT(7)));
     rockchip_spi_update(s);
 }
 
@@ -223,6 +253,11 @@ static void rockchip_spi_post_write(RegisterInfo *reg, uint64_t val)
         return;
     }
     switch (reg->access->addr) {
+    case SPI_CTRLR0:
+        if (!timer_pending(s->timer)) {
+            rockchip_spi_set_sclk(s, !!(s->ctrlr0 & BIT(7)));
+        }
+        break;
     case SPI_SSIENR:
         if (!(val & 1)) {
             timer_del(s->timer);
@@ -231,6 +266,7 @@ static void rockchip_spi_post_write(RegisterInfo *reg, uint64_t val)
             s->remaining = 0;
             s->scheduled_frames = 0;
             s->isr = 0;
+            rockchip_spi_set_sclk(s, !!(s->ctrlr0 & BIT(7)));
         }
         break;
     case SPI_ICR:
@@ -444,6 +480,9 @@ static void rockchip_spi_init(Object *obj)
                                   rockchip_spi_clock_update, s, ClockUpdate);
     qdev_init_gpio_out_named(DEVICE(s), s->dma_busy, "dma-busy", 2);
     qdev_init_gpio_out_named(DEVICE(s), s->cs, "cs", 2);
+    qdev_init_gpio_out_named(DEVICE(s), &s->sclk, "sclk", 1);
+    qdev_init_gpio_out_named(DEVICE(s), &s->mosi, "mosi", 1);
+    qdev_init_gpio_in_named(DEVICE(s), rockchip_spi_set_miso, "miso", 1);
 }
 
 static void rockchip_spi_realize(DeviceState *dev, Error **errp)
@@ -472,6 +511,9 @@ static void rockchip_spi_reset(DeviceState *dev)
     }
     s->remaining = s->tx_level = s->tx_pos = s->rx_level = s->rx_pos = 0;
     s->scheduled_frames = 0;
+    rockchip_spi_set_sclk(s, 0);
+    rockchip_spi_set_mosi(s, 0);
+    s->miso_level = 0;
     rockchip_spi_update(s);
 }
 
@@ -493,13 +535,15 @@ static int rockchip_spi_post_load(void *opaque, int version_id)
      */
     if (!qtest_enabled()) {
         rockchip_spi_update(s);
+        qemu_set_irq(s->sclk, s->sclk_level);
+        qemu_set_irq(s->mosi, s->mosi_level);
     }
     return 0;
 }
 
 static const VMStateDescription vmstate_rockchip_spi = {
     .name = TYPE_ROCKCHIP_SPI,
-    .version_id = 4,
+    .version_id = 5,
     .minimum_version_id = 4,
     .post_load = rockchip_spi_post_load,
     .fields = (const VMStateField[]) {
@@ -526,6 +570,9 @@ static const VMStateDescription vmstate_rockchip_spi = {
         VMSTATE_UINT32(tx_pos, RockchipSPIState),
         VMSTATE_UINT32(rx_level, RockchipSPIState),
         VMSTATE_UINT32(rx_pos, RockchipSPIState),
+        VMSTATE_UINT32_V(sclk_level, RockchipSPIState, 5),
+        VMSTATE_UINT32_V(mosi_level, RockchipSPIState, 5),
+        VMSTATE_UINT32_V(miso_level, RockchipSPIState, 5),
         VMSTATE_TIMER_PTR(timer, RockchipSPIState),
         VMSTATE_CLOCK(clock, RockchipSPIState),
         VMSTATE_END_OF_LIST()

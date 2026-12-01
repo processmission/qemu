@@ -3283,9 +3283,9 @@ static void rk3588_attach_rtc(RK3588MachineState *s)
     }
 
     rtc = DEVICE(i2c_slave_create_simple(I2C_BUS(bus), TYPE_HYM8563, 0x51));
-    /* The RTC's active-low interrupt is wired to GPIO0 pin 8. */
+    /* The RTC's active-low interrupt is wired to GPIO0_B0 through the IOC. */
     qdev_connect_gpio_out_named(rtc, "irq", 0,
-                                qdev_get_gpio_in(s->soc.gpio[0], 8));
+        qdev_get_gpio_in_named(s->soc.pinmux, "pin-in", 8));
 }
 
 /* TRNGv1: seeds the kernel CRNG so getrandom() does not block. */

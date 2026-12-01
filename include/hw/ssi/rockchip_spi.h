@@ -31,10 +31,15 @@ struct RockchipSPIState {
     qemu_irq irq;
     qemu_irq dma_busy[2];
     qemu_irq cs[2];
+    qemu_irq sclk;
+    qemu_irq mosi;
     QEMUTimer *timer;
     Clock *clock;
     uint32_t clock_hz;
     bool mirror_cs;
+    uint32_t sclk_level;
+    uint32_t mosi_level;
+    uint32_t miso_level;
 
     RegisterInfoArray *reg_array;
     RegisterInfo regs_info[ROCKCHIP_SPI_REG_COUNT];
