@@ -50,6 +50,9 @@ typedef enum RK3588CpuClusterId {
 /* I2C0-I2C8 are modeled. */
 #define RK3588_NUM_I2CS              (9)
 
+/* DMAC0-DMAC2 are modeled as ARM PrimeCell PL330 controllers. */
+#define RK3588_NUM_DMACS             (3)
+
 typedef enum RK3588PCIEController {
     RK3588_PCIE3X4,
     RK3588_PCIE3X2,
@@ -109,6 +112,9 @@ enum {
     RK3588_DEV_I2C6,
     RK3588_DEV_I2C7,
     RK3588_DEV_I2C8,
+    RK3588_DEV_DMAC0,
+    RK3588_DEV_DMAC1,
+    RK3588_DEV_DMAC2,
 };
 
 struct RK3588SoCState {
@@ -140,7 +146,8 @@ struct RK3588SoCState {
     DeviceState *tsadc;
     DeviceState *saradc;
     DeviceState *spi[RK3588_NUM_SPIS];
-    DeviceState *dmac1;
+    DeviceState *dmac[RK3588_NUM_DMACS];
+    MemoryRegion dmac_alias[RK3588_NUM_DMACS];
     DeviceState *gpio[5];
     DeviceState *i2c[RK3588_NUM_I2CS];
     MemoryRegion *memory;

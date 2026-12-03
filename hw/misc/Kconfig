@@ -242,8 +242,6 @@ config RK3588_DDR
 config RK3588_TSADC
     bool
 
-config RK3588_PL330
-    bool
 
 config RK3588_RNG
     bool

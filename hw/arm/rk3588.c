@@ -30,7 +30,6 @@
 #include "hw/misc/rockchip_crypto_v2.h"
 #include "hw/misc/rk3588_ddr.h"
 #include "hw/misc/rk3588_grf.h"
-#include "hw/misc/rk3588_pl330.h"
 #include "hw/misc/rk3588_ioc.h"
 #include "hw/misc/rk3588_pwm.h"
 #include "hw/misc/rk3588_rng.h"
@@ -82,8 +81,14 @@
 #define RK3588_SPI0_SPI              326
 #define RK3588_RNG_BASE              0xfe378000
 #define RK3588_RNG_SPI               400
-#define RK3588_DMAC1_BASE            0xfea10000
-#define RK3588_DMAC1_SPI             86
+#define RK3588_DMAC0_SPI             86
+#define RK3588_DMAC1_SPI             88
+#define RK3588_DMAC2_SPI             90
+#define RK3588_DMAC_NUM_CHNLS        8
+#define RK3588_DMAC_NUM_EVENTS       16
+#define RK3588_DMAC_NUM_PERIPH_REQ   32
+#define RK3588_DMAC_REG_SIZE         0x1000
+#define RK3588_DMAC_ALIAS_OFFSET     0x3000
 #define RK3588_STIMER_BASE           0xfd8c8000
 #define RK3588_TIMER_NS0_BASE        0xfeae0000
 #define RK3588_TIMER_NS1_BASE        0xfeae8000
@@ -115,6 +120,12 @@ static const int rk3588_i2c_spi[] = {
     RK3588_I2C6_SPI,
     RK3588_I2C7_SPI,
     RK3588_I2C8_SPI,
+};
+
+static const int rk3588_dmac_spi[RK3588_NUM_DMACS] = {
+    RK3588_DMAC0_SPI,
+    RK3588_DMAC1_SPI,
+    RK3588_DMAC2_SPI,
 };
 
 #define RK3588_UART0_SPI             331
@@ -163,6 +174,9 @@ static const MemMapEntry rk3588_memmap[] = {
     [RK3588_DEV_I2C6]       = { 0xfec80000, 0x00001000 },
     [RK3588_DEV_I2C7]       = { 0xfec90000, 0x00001000 },
     [RK3588_DEV_I2C8]       = { 0xfeca0000, 0x00001000 },
+    [RK3588_DEV_DMAC0]      = { 0xfea10000, 0x00004000 },
+    [RK3588_DEV_DMAC1]      = { 0xfea30000, 0x00004000 },
+    [RK3588_DEV_DMAC2]      = { 0xfed10000, 0x00004000 },
 };
 
 /* Object names of the SPI controllers, indexed like the state array. */
@@ -338,8 +352,6 @@ static const UnimplementedDeviceConfig rk3588_unimpl_devices[] = {
     RK3588_UNIMPLEMENTED("spdif-tx1", 0xfe4f0000, 64 * KiB),
     RK3588_UNIMPLEMENTED("acdcdig-dsm", 0xfe500000, 64 * KiB),
     RK3588_UNIMPLEMENTED("spinlock", 0xfe5a0000, 64 * KiB),
-    RK3588_UNIMPLEMENTED("dmac0", 0xfea10000, 64 * KiB),
-    RK3588_UNIMPLEMENTED("dmac1", 0xfea30000, 64 * KiB),
     RK3588_UNIMPLEMENTED("can0", 0xfea50000, 64 * KiB),
     RK3588_UNIMPLEMENTED("can1", 0xfea60000, 64 * KiB),
     RK3588_UNIMPLEMENTED("can2", 0xfea70000, 64 * KiB),
@@ -352,7 +364,6 @@ static const UnimplementedDeviceConfig rk3588_unimpl_devices[] = {
     RK3588_UNIMPLEMENTED("spi4", 0xfecb0000, 64 * KiB),
     RK3588_UNIMPLEMENTED("mailbox2", 0xfece0000, 64 * KiB),
     RK3588_UNIMPLEMENTED("intmux-pmu", 0xfecf0000, 32 * KiB),
-    RK3588_UNIMPLEMENTED("dmac2", 0xfed10000, 64 * KiB),
     RK3588_UNIMPLEMENTED("timer-s1", 0xfed30000, 64 * KiB),
     RK3588_UNIMPLEMENTED("hdptx-phy0", 0xfed60000, 64 * KiB),
     RK3588_UNIMPLEMENTED("hdptx-phy1", 0xfed70000, 64 * KiB),
@@ -1112,23 +1123,70 @@ static bool rk3588_soc_create_rng(RK3588SoCState *s, Error **errp)
     return true;
 }
 
-static bool rk3588_soc_create_dmac1(RK3588SoCState *s, Error **errp)
+static bool rk3588_soc_create_dmacs(RK3588SoCState *s, Error **errp)
 {
-    SysBusDevice *sbd;
+    for (unsigned int i = 0; i < RK3588_NUM_DMACS; i++) {
+        g_autofree char *name = g_strdup_printf("dmac%u", i);
+        g_autofree char *alias_name = g_strdup_printf("dmac%u-id-alias", i);
+        g_autofree char *irq_name = g_strdup_printf("dmac%u-irqs", i);
+        hwaddr base = rk3588_memmap[RK3588_DEV_DMAC0 + i].base;
+        SysBusDevice *sbd;
+        MemoryRegion *mmio;
+        DeviceState *combine;
 
-    s->dmac1 = qdev_new(TYPE_RK3588_PL330);
-    object_property_add_child(OBJECT(s), "dmac1", OBJECT(s->dmac1));
-    object_unref(OBJECT(s->dmac1));
-    sbd = SYS_BUS_DEVICE(s->dmac1);
-    if (!sysbus_realize(sbd, errp)) {
-        return false;
+        s->dmac[i] = qdev_new("pl330");
+        object_property_add_child(OBJECT(s), name, OBJECT(s->dmac[i]));
+        object_unref(OBJECT(s->dmac[i]));
+
+        qdev_prop_set_uint32(s->dmac[i], "num_chnls", RK3588_DMAC_NUM_CHNLS);
+        qdev_prop_set_uint8(s->dmac[i], "num_periph_req",
+                            RK3588_DMAC_NUM_PERIPH_REQ);
+        qdev_prop_set_uint8(s->dmac[i], "num_events", RK3588_DMAC_NUM_EVENTS);
+        qdev_prop_set_uint32(s->dmac[i], "INS",
+                             MAKE_64BIT_MASK(0, RK3588_DMAC_NUM_EVENTS));
+        qdev_prop_set_uint32(s->dmac[i], "PNS", UINT32_MAX);
+        object_property_set_link(OBJECT(s->dmac[i]), "memory",
+                                 OBJECT(s->memory), &error_abort);
+
+        sbd = SYS_BUS_DEVICE(s->dmac[i]);
+        if (!sysbus_realize(sbd, errp)) {
+            return false;
+        }
+
+        mmio = sysbus_mmio_get_region(sbd, 0);
+        memory_region_add_subregion(s->memory, base, mmio);
+
+        /*
+         * RK3588 describes each DMAC with a 0x4000 DT window, so Linux AMBA
+         * probes PrimeCell IDs at offset 0x3fe0..0x3ffc.  Alias the 0x1000
+         * PL330 register bank at +0x3000 so both 4 KiB and 16 KiB probes see
+         * the real PrimeCell IDs without altering the shared PL330 model.
+         */
+        memory_region_init_alias(&s->dmac_alias[i], OBJECT(s), alias_name,
+                                 mmio, 0, RK3588_DMAC_REG_SIZE);
+        memory_region_add_subregion(s->memory,
+                                    base + RK3588_DMAC_ALIAS_OFFSET,
+                                    &s->dmac_alias[i]);
+
+        /* SPI base+0 carries OR-ed event IRQs; SPI base+1 carries irq_abort. */
+        combine = qdev_new(TYPE_OR_IRQ);
+        object_property_add_child(OBJECT(s), irq_name, OBJECT(combine));
+        object_unref(OBJECT(combine));
+        qdev_prop_set_uint16(combine, "num-lines", RK3588_DMAC_NUM_EVENTS);
+        if (!qdev_realize(combine, NULL, errp)) {
+            return false;
+        }
+        qdev_connect_gpio_out(combine, 0,
+                              qdev_get_gpio_in(DEVICE(&s->gic),
+                                               rk3588_dmac_spi[i]));
+
+        sysbus_connect_irq(sbd, 0,
+                           qdev_get_gpio_in(DEVICE(&s->gic),
+                                            rk3588_dmac_spi[i] + 1));
+        for (unsigned int line = 0; line < RK3588_DMAC_NUM_EVENTS; line++) {
+            sysbus_connect_irq(sbd, line + 1, qdev_get_gpio_in(combine, line));
+        }
     }
-    sysbus_mmio_map(sbd, 0, RK3588_DMAC1_BASE);
-    sysbus_connect_irq(sbd, 0,
-                       qdev_get_gpio_in(DEVICE(&s->gic), RK3588_DMAC1_SPI));
-    sysbus_connect_irq(sbd, 1,
-                       qdev_get_gpio_in(DEVICE(&s->gic),
-                                        RK3588_DMAC1_SPI + 1));
     return true;
 }
 
@@ -1460,7 +1518,7 @@ static void rk3588_soc_realize(DeviceState *dev, Error **errp)
         !rk3588_soc_create_saradc(s, errp) ||
         !rk3588_soc_create_spi(s, errp) ||
         !rk3588_soc_create_rng(s, errp) ||
-        !rk3588_soc_create_dmac1(s, errp) ||
+        !rk3588_soc_create_dmacs(s, errp) ||
         !rk3588_soc_create_stimer(s, errp) ||
         !rk3588_soc_create_bus_timers(s, errp) ||
         !rk3588_soc_create_gpio(s, errp) ||

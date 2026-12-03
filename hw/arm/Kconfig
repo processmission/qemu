@@ -318,7 +318,7 @@ config RK3588
     select ROCKCHIP_SFC
     select ROCKCHIP_SPI
     select RK806
-    select RK3588_PL330
+    select PL330
     select RK3588_RNG
     select RK3X_I2C
     select HYM8563
