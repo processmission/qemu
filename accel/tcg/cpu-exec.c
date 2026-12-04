@@ -801,6 +801,15 @@ static inline bool cpu_handle_interrupt(CPUState *cpu,
     assert(!cpu_test_interrupt(cpu, ~0));
 #else
     if (unlikely(cpu_test_interrupt(cpu, ~0))) {
+        const TCGCPUOps *tcg_ops = cpu->cc->tcg_ops;
+
+        if (qatomic_read(&cpu->interrupt_request) == CPU_INTERRUPT_HARD &&
+            replay_mode == REPLAY_MODE_NONE &&
+            tcg_ops->cpu_has_deliverable_interrupt &&
+            !tcg_ops->cpu_has_deliverable_interrupt(cpu)) {
+            goto check_exit;
+        }
+
         bql_lock();
         if (cpu_test_interrupt(cpu, CPU_INTERRUPT_DEBUG)) {
             cpu_reset_interrupt(cpu, CPU_INTERRUPT_DEBUG);
@@ -818,7 +827,6 @@ static inline bool cpu_handle_interrupt(CPUState *cpu,
             bql_unlock();
             return true;
         } else {
-            const TCGCPUOps *tcg_ops = cpu->cc->tcg_ops;
             int interrupt_request = cpu->interrupt_request;
 
             if (cpu_test_interrupt(cpu, CPU_INTERRUPT_RESET)) {
@@ -868,6 +876,7 @@ static inline bool cpu_handle_interrupt(CPUState *cpu,
         /* If we exit via cpu_loop_exit/longjmp it is reset in cpu_exec */
         bql_unlock();
     }
+check_exit:
 #endif /* !CONFIG_USER_ONLY */
 
     /*
