@@ -516,6 +516,27 @@ static int riscv_cpu_local_irq_pending(CPURISCVState *env)
     return RISCV_EXCP_NONE;
 }
 
+bool riscv_cpu_has_deliverable_interrupt(CPUState *cs)
+{
+    RISCVCPU *cpu = RISCV_CPU(cs);
+    CPURISCVState *env = &cpu->env;
+
+    /*
+     * If CPU_INTERRUPT_HARD is stale, enter the BQL path once so
+     * riscv_cpu_exec_interrupt() clears it.
+     */
+    if (!riscv_cpu_has_hard_irq(env)) {
+        return true;
+    }
+
+    if (cpu->cfg.ext_sdext && !env->debug_mode &&
+        (env->dcsr & DCSR_STEP) && !(env->dcsr & DCSR_STEPIE)) {
+        return false;
+    }
+
+    return riscv_cpu_local_irq_pending(env) >= 0;
+}
+
 bool riscv_cpu_exec_interrupt(CPUState *cs, int interrupt_request)
 {
     uint32_t mask = CPU_INTERRUPT_HARD | CPU_INTERRUPT_RNMI;

@@ -679,6 +679,7 @@ void riscv_cpu_do_transaction_failed(CPUState *cs, hwaddr physaddr,
                                      MemTxResult response, uintptr_t retaddr);
 bool riscv_cpu_translate_for_debug(CPUState *cs, vaddr addr,
                                    TranslateForDebugResult *result);
+bool riscv_cpu_has_deliverable_interrupt(CPUState *cs);
 bool riscv_cpu_exec_interrupt(CPUState *cs, int interrupt_request);
 void riscv_cpu_swap_hypervisor_regs(CPURISCVState *env);
 int riscv_cpu_claim_interrupts(RISCVCPU *cpu, uint64_t interrupts);
