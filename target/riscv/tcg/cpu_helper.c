@@ -423,11 +423,8 @@ int riscv_cpu_hviprio_index2irq(int index, int *out_irq, int *out_rdzero)
 
 static bool riscv_cpu_has_hard_irq(CPURISCVState *env)
 {
-    uint64_t gein, vsgein, vstip, irqf_s, irqf_vs = 0;
+    uint64_t irqf_s, irqf_vs = 0;
 
-    gein = get_field(qatomic_read(&env->hstatus), HSTATUS_VGEIN);
-    vsgein = (qatomic_read(&env->hgeip) & (1ULL << gein)) ? MIP_VSEIP : 0;
-    vstip = qatomic_read(&env->vstime_irq) ? MIP_VSTIP : 0;
     irqf_s = qatomic_read(&env->mvien) & ~qatomic_read(&env->mideleg) &
              qatomic_read(&env->mvip) & qatomic_read(&env->sie);
 
@@ -436,7 +433,7 @@ static bool riscv_cpu_has_hard_irq(CPURISCVState *env)
                   qatomic_read(&env->hvip) & qatomic_read(&env->vsie);
     }
 
-    return (qatomic_read(&env->mip) | vsgein | vstip | irqf_s | irqf_vs) != 0;
+    return (riscv_cpu_all_pending(env) | irqf_s | irqf_vs) != 0;
 }
 
 static int riscv_cpu_local_irq_pending(CPURISCVState *env)

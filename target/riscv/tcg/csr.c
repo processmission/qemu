@@ -2301,13 +2301,17 @@ static RISCVException rmw_mie64(CPURISCVState *env, int csrno,
         *ret_val = env->mie;
     }
 
-    uint64_t new_mie = (env->mie & ~mask) | (new_val & mask);
+    uint64_t old_mie = env->mie;
+    uint64_t new_mie = (old_mie & ~mask) | (new_val & mask);
 
     if (!riscv_has_ext(env, RVH)) {
         new_mie &= ~((uint64_t)HS_MODE_INTERRUPTS);
     }
 
-    qatomic_set(&env->mie, new_mie);
+    if (new_mie != old_mie) {
+        qatomic_set(&env->mie, new_mie);
+        riscv_cpu_update_irq_mask(env);
+    }
 
     return RISCV_EXCP_NONE;
 }
