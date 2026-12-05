@@ -477,9 +477,14 @@ leaves it deselected, and the receive FIFO returns zeros.
      - unimplemented
    * - TIMER (``timer-ns0``)
      - ``0xfeae0000``
-     - 289
+     - 289–294
      - not on the header
-     - unimplemented
+     - modeled
+   * - TIMER (``timer-ns1``)
+     - ``0xfeae8000``
+     - 295–300
+     - not on the header
+     - modeled
    * - Secure timer (``hptimer``)
      - ``0xfd8c8000``
      - -
@@ -490,6 +495,21 @@ leaves it deselected, and the receive FIFO returns zeros.
      - per-CPU PPI
      - not on the header
      - modeled
+
+Each non-secure timer bank has six 64-bit channels, with 32-bit registers
+at offsets spaced by ``0x20`` per channel. Channels 0–4 count down from the
+load value to zero. Channel 5 counts up from zero to the load value. The
+channels use QEMU virtual time at the documented 24 MHz input rate. The
+model does not follow guest changes to clock routing in the CRU.
+
+Program the load and mode with the channel disabled. The model samples
+the load register when the channel is enabled. One-shot mode holds
+the terminal count until the channel is disabled and re-enabled. Periodic
+mode reloads on the next tick. A zero load takes one tick to expire.
+Expiry sets a pending bit regardless of the interrupt mask. Write bit 0
+of the interrupt status register to clear the pending bit, as the Rockchip
+Linux driver does. The Arm architectural timer uses its existing per-CPU
+interrupts independently of these channels.
 
 The RK3588 has four PWM controllers, each with four channels, so a pinout name
 such as ``PWM13_M0`` selects controller 3, channel 1 at ``0xfebf0010``.
