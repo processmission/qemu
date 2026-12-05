@@ -34,6 +34,11 @@ struct RK3588SARADCState {
 
     MemoryRegion iomem;
     QEMUTimer *timer;
+    Clock *clock;
+    Clock *pclk;
+    uint64_t remaining_work; /* Input clock cycles scaled by 10^9. */
+    int64_t conversion_start_ns;
+    bool reset_asserted;
     qemu_irq irq;
 
     uint32_t regs[RK3588_SARADC_MMIO_SIZE / 4];

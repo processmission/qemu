@@ -282,6 +282,9 @@ static void serial_tx_flush_gated(SerialState *s)
     while (s->tx_busy || serial_tx_queued(s)) {
         if (!s->tx_busy) {
             serial_tx_load(s);
+            if (s->lsr & UART_LSR_THRE) {
+                s->thr_ipending = 1;
+            }
         }
         byte = s->tsr;
         sent = (s->mcr & UART_MCR_LOOP) ? 1 :
@@ -309,10 +312,15 @@ static void serial_tx_flush_gated(SerialState *s)
     }
 }
 
+static bool serial_clock_gated(SerialState *s)
+{
+    return clock_has_source(s->uartclk) && !clock_is_enabled(s->uartclk);
+}
+
 static void serial_rx_timeout_restart(SerialState *s, uint64_t now)
 {
     s->rx_timeout_ticks = 0;
-    if (clock_has_source(s->uartclk) && !clock_is_enabled(s->uartclk)) {
+    if (serial_clock_gated(s)) {
         s->rx_timeout_ticks = 4 * s->frame_ticks;
         timer_del(s->fifo_timeout_timer);
     } else {
@@ -382,8 +390,12 @@ void serial_update_tx(SerialState *s)
             bytes[1] = s->thr;
         }
     }
-    sent = (s->mcr & UART_MCR_LOOP) ? count :
-           qemu_chr_fe_write(&s->chr, bytes, count);
+    if ((s->mcr & UART_MCR_LOOP) ||
+        !qemu_chr_fe_backend_connected(&s->chr)) {
+        sent = count;
+    } else {
+        sent = qemu_chr_fe_write(&s->chr, bytes, count);
+    }
     if (sent < 0 && errno != EAGAIN) {
         sent = count;
     }
@@ -443,6 +455,8 @@ static void serial_xmit_timer(void *opaque)
     serial_update_tx(opaque);
 }
 
+static void fifo_timeout_int(void *opaque);
+
 static void serial_clock_update(void *opaque, ClockEvent event)
 {
     SerialState *s = opaque;
@@ -457,9 +471,13 @@ static void serial_clock_update(void *opaque, ClockEvent event)
             int64_t remaining =
                 timer_expire_time_ns(s->fifo_timeout_timer) - now;
 
-            s->rx_timeout_ticks =
-                clock_ns_to_ticks(s->uartclk, MAX(0, remaining));
             timer_del(s->fifo_timeout_timer);
+            if (remaining <= 0) {
+                fifo_timeout_int(s);
+            } else {
+                s->rx_timeout_ticks =
+                    MAX(1, clock_ns_to_ticks(s->uartclk, remaining));
+            }
         }
         return;
     }
@@ -631,6 +649,9 @@ static void serial_ioport_write(void *opaque, hwaddr addr, uint64_t val,
     SerialState *s = opaque;
 
     assert(size == 1 && addr < 8);
+    if (s->reset_asserted) {
+        return;
+    }
     serial_update_tx(s);
     trace_serial_write(addr, val);
     switch(addr) {
@@ -640,6 +661,9 @@ static void serial_ioport_write(void *opaque, hwaddr addr, uint64_t val,
             s->divider = deposit32(s->divider, 8 * addr, 8, val);
             serial_update_parameters(s);
         } else {
+            if (s->block_io_when_gated && serial_clock_gated(s)) {
+                break;
+            }
             s->thr = (uint8_t) val;
             if(s->fcr & UART_FCR_FE) {
                 /* xmit overruns overwrite data, so make space if needed */
@@ -858,7 +882,7 @@ static uint64_t serial_ioport_read(void *opaque, hwaddr addr, unsigned size)
 
 static int serial_can_receive(SerialState *s)
 {
-    if (clock_has_source(s->uartclk) && !clock_is_enabled(s->uartclk)) {
+    if (s->reset_asserted || serial_clock_gated(s)) {
         return 0;
     }
     if(s->fcr & UART_FCR_FE) {
@@ -931,8 +955,11 @@ static void serial_receive1(void *opaque, const uint8_t *buf, int size)
 static void serial_event(void *opaque, QEMUChrEvent event)
 {
     SerialState *s = opaque;
-    if (event == CHR_EVENT_BREAK)
+
+    if (event == CHR_EVENT_BREAK && !s->reset_asserted &&
+        !(s->block_io_when_gated && serial_clock_gated(s))) {
         serial_receive_break(s);
+    }
 }
 
 static int serial_pre_save(void *opaque)
@@ -948,6 +975,7 @@ static int serial_pre_load(void *opaque)
     SerialState *s = opaque;
     s->thr_ipending = -1;
     s->poll_msl = -1;
+    s->reset_asserted = false;
     return 0;
 }
 
@@ -1191,6 +1219,22 @@ static const VMStateDescription vmstate_serial_wire_lines = {
     }
 };
 
+static bool serial_reset_needed(void *opaque)
+{
+    return SERIAL(opaque)->reset_asserted;
+}
+
+static const VMStateDescription vmstate_serial_reset = {
+    .name = "serial/reset",
+    .version_id = 1,
+    .minimum_version_id = 1,
+    .needed = serial_reset_needed,
+    .fields = (const VMStateField[]) {
+        VMSTATE_BOOL(reset_asserted, SerialState),
+        VMSTATE_END_OF_LIST()
+    }
+};
+
 const VMStateDescription vmstate_serial = {
     .name = "serial",
     .version_id = 3,
@@ -1222,6 +1266,7 @@ const VMStateDescription vmstate_serial = {
         &vmstate_serial_poll,
         &vmstate_serial_clock,
         &vmstate_serial_wire_lines,
+        &vmstate_serial_reset,
         NULL
     }
 };
@@ -1272,6 +1317,17 @@ static void serial_reset(void *opaque)
     s->msr &= ~UART_MSR_ANY_DELTA;
     if (clock_has_source(s->uartclk)) {
         serial_update_parameters(s);
+    }
+}
+
+void serial_set_reset(void *opaque, int n, int level)
+{
+    SerialState *s = opaque;
+
+    s->reset_asserted = level;
+    if (level) {
+        serial_reset(s);
+        serial_write_fcr(s, 0);
     }
 }
 

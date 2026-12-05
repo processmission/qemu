@@ -43,6 +43,9 @@
 #define ROCK5B_I2C7_BASE 0xfec90000ULL
 #define ROCK5B_I2C8_BASE 0xfeca0000ULL
 
+/* 8N1, the reset divisor of 12, and the 24 MHz UART clock. */
+#define UART_FRAME_NS 80001
+
 #define GPIO_SWPORT_DR_L  0x00
 #define GPIO_SWPORT_DR_H  0x04
 #define GPIO_SWPORT_DDR_L 0x08
@@ -1131,10 +1134,11 @@ static void test_uart2_function_route(void)
     set_uart2_m0(qts);
     qtest_writel(qts, ROCK5B_UART2_BASE + 0x0c, 3);
     qtest_writel(qts, ROCK5B_UART2_BASE, 0x55);
+    qtest_clock_step(qts, UART_FRAME_NS);
     g_assert_false(qtest_get_irq(qts, 7));
-    qtest_clock_step(qts, 40000);
+    qtest_clock_step(qts, UART_FRAME_NS / 2);
     g_assert_false(qtest_get_irq(qts, 7));
-    qtest_clock_step(qts, 40001);
+    qtest_clock_step(qts, UART_FRAME_NS - UART_FRAME_NS / 2);
     g_assert_true(qtest_get_irq(qts, 7));
     qtest_quit(qts);
 }
@@ -1252,6 +1256,7 @@ static void test_function_conflict_switch(void)
     set_uart4_m2(qts);
     qtest_writel(qts, ROCK5B_UART4_BASE + 0x0c, 3);
     qtest_writel(qts, ROCK5B_UART4_BASE, 0x55);
+    qtest_clock_step(qts, UART_FRAME_NS);
     g_assert_false(qtest_get_irq(qts, 22));
 
     set_spi0_m2(qts);
