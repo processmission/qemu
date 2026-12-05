@@ -1359,9 +1359,10 @@ static void test_rock_5b_plus_uart2(void)
     g_assert_cmphex(qtest_readb(qts, b + UART_IER), ==, 0x00);
     qtest_writeb(qts, b + UART_LCR, 0x03);   /* 8N1 */
 
-    /* Loopback: THR bounces straight back into RBR. */
+    /* Loopback receives the byte after a 10-bit frame at 24 MHz / (16*52). */
     qtest_writeb(qts, b + UART_MCR, UART_MCR_LOOP);
     qtest_writeb(qts, b + UART_THR, 0x41);
+    qtest_clock_step(qts, 346667);
     g_assert_cmphex(qtest_readb(qts, b + UART_RBR), ==, 0x41);
     g_assert_cmphex(qtest_readb(qts, b + UART_LSR) &
                     (UART_LSR_THRE | UART_LSR_TEMT), ==,

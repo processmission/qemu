@@ -14,6 +14,18 @@
 
 #define ROCK5B_MACHINE_NAME     "rock-5b"
 
+#define CRU_BASE                 0xfd7c0000ULL
+#define CRU_MODE_CON0            0x280
+#define CRU_GPLL_MODE_MASK       (3u << 2)
+#define CRU_GPLL_MODE_DEEP_SLOW  (2u << 2)
+#define CRU_PMU1_CLKSEL2         0x30308
+#define CRU_PMU1_CLKGATE1        0x30804
+#define CRU_PMU1_SOFTRST1        0x30a04
+#define CRU_PWM0_APB             BIT(12)
+#define CRU_PWM0_PLL             BIT(13)
+#define CRU_PWM0_SEL_MASK        (3u << 9)
+#define CRU_PWM0_SELECT_50_MHZ   ((CRU_PWM0_SEL_MASK << 16) | (1u << 9))
+
 #define PWM_CNT                 0x00
 #define PWM_PERIOD              0x04
 #define PWM_DUTY                0x08
@@ -43,9 +55,7 @@
 #define PWM_TEST_PERIOD_NS      100000
 #define PWM_FAN_PERIOD          1200
 #define PWM_FAN_DUTY            600
-#define PWM_ALT_CLOCK_HZ        12000000
-#define PWM_FRACTIONAL_CLOCK_HZ 25000000
-#define PWM_ROUNDING_CLOCK_HZ   30000000
+#define PWM_ALT_CLOCK_HZ        50000000
 
 #define RK3588_PWM_VERSION      0x02120b34
 
@@ -481,25 +491,20 @@ static void test_pwm_runtime_polarity_update(void)
 
 static void test_pwm_input_clock_select(void)
 {
-    QTestState *qts =
-        qtest_initf("-machine " ROCK5B_MACHINE_NAME
-                    " -m 256M -serial null -display none"
-                    " -global driver=rk3588-pwm,property=clock-hz,value=%u",
-                    PWM_ALT_CLOCK_HZ);
+    QTestState *qts = rock5b_pwm_qtest_start();
     const uint64_t base = rock5b_pwm_bases[0];
 
     qtest_irq_intercept_out_named(qts, "/machine/soc/pwm0", "pwm-out");
 
-    /* clk_src_sel=0 selects the variable root clock: 12 MHz here. */
+    /* clk_src_sel=0 uses the 50 MHz source selected by the CRU. */
+    qtest_writel(qts, CRU_BASE + CRU_PMU1_CLKSEL2, CRU_PWM0_SELECT_50_MHZ);
     pwm_check_continuous_pulse(qts, base, 0, PWM_ALT_CLOCK_HZ / 10000,
                                PWM_ALT_CLOCK_HZ / 40000, 0,
                                PWM_TEST_PERIOD_NS, PWM_TEST_DUTY_NS);
 
-    /*
-     * clk_src_sel=1 selects the fixed 24 MHz oscillator. Twice as many
-     * ticks therefore describe the same 100 us/25 us waveform.
-     */
+    /* clk_src_sel=1 selects the fixed 24 MHz oscillator. */
     qtest_system_reset(qts);
+    qtest_writel(qts, CRU_BASE + CRU_PMU1_CLKSEL2, CRU_PWM0_SELECT_50_MHZ);
     pwm_check_continuous_pulse(qts, base, 0, PWM_TEST_PERIOD,
                                PWM_TEST_DUTY, PWM_CTRL_CLK_SRC_SEL,
                                PWM_TEST_PERIOD_NS, PWM_TEST_DUTY_NS);
@@ -560,76 +565,130 @@ static void test_pwm_clock_divider(void)
 
 static void test_pwm_fractional_divided_clock(void)
 {
-    QTestState *qts =
-        qtest_initf("-machine " ROCK5B_MACHINE_NAME
-                    " -m 256M -serial null -display none"
-                    " -global driver=rk3588-pwm,property=clock-hz,value=%u",
-                    PWM_FRACTIONAL_CLOCK_HZ);
-    const uint64_t base = rock5b_pwm_bases[0];
-    const uint32_t ctrl = PWM_CTRL_MODE_CONTINUOUS | PWM_CTRL_PWM_EN |
-                          PWM_CTRL_DUTY_POL | (2u << 12);
+    QTestState *qts = rock5b_pwm_qtest_start();
 
     qtest_irq_intercept_out_named(qts, "/machine/soc/pwm0", "pwm-out");
-
-    /*
-     * 25 MHz / 2^2 = 6.25 MHz. Eight ticks are 1280 ns and four ticks are
-     * 640 ns; truncating the divided clock to 6 MHz would give 666 ns and
-     * 1332 ns instead.
-     */
-    pwm_write(qts, base, 0, PWM_PERIOD, 8);
-    pwm_write(qts, base, 0, PWM_DUTY, 4);
-    pwm_write(qts, base, 0, PWM_CTRL, ctrl);
-    g_assert_true(qtest_get_irq(qts, 0));
-
-    qtest_clock_step(qts, 639);
-    g_assert_true(qtest_get_irq(qts, 0));
-    qtest_clock_step(qts, 1);
-    g_assert_false(qtest_get_irq(qts, 0));
-
-    qtest_clock_step(qts, 639);
-    g_assert_false(qtest_get_irq(qts, 0));
-    qtest_clock_step(qts, 1);
-    g_assert_true(qtest_get_irq(qts, 0));
+    qtest_writel(qts, CRU_BASE + CRU_PMU1_CLKSEL2, CRU_PWM0_SELECT_50_MHZ);
+    /* 50 MHz / 8 gives 160 ns per tick, without rounding to whole MHz. */
+    pwm_check_continuous_pulse(qts, rock5b_pwm_bases[0], 0, 8, 4,
+                               3u << 12, 1280, 640);
 
     qtest_quit(qts);
 }
 
 static void test_pwm_period_rounding(void)
 {
-    QTestState *qts =
-        qtest_initf("-machine " ROCK5B_MACHINE_NAME
-                    " -m 256M -serial null -display none"
-                    " -global driver=rk3588-pwm,property=clock-hz,value=%u",
-                    PWM_ROUNDING_CLOCK_HZ);
+    QTestState *qts = rock5b_pwm_qtest_start();
     const uint64_t base = rock5b_pwm_bases[0];
+    const uint64_t gate = CRU_BASE + CRU_PMU1_CLKGATE1;
+    const uint32_t mask = CRU_PWM0_PLL << 16;
 
     qtest_irq_intercept_out_named(qts, "/machine/soc/pwm0", "pwm-out");
 
     /*
-     * Four ticks at 30 MHz last 133 ns after truncation. The 2-tick duty
-     * edge is 66 ns. The period boundary must use the complete four ticks,
-     * not the independently rounded 66 ns + 66 ns remainder (132 ns).
+     * Two ticks at 24 MHz last 83 ns after truncation. The one-tick duty
+     * edge is 41 ns. The complete two-tick period rounds to 83 ns,
+     * whereas truncating each half separately would give 82 ns.
      */
-    pwm_write(qts, base, 0, PWM_PERIOD, 4);
-    pwm_write(qts, base, 0, PWM_DUTY, 2);
-    pwm_write(qts, base, 0, PWM_CTRL,
-              PWM_CTRL_MODE_CONTINUOUS | PWM_CTRL_DUTY_POL |
-              PWM_CTRL_PWM_EN);
+    pwm_enable_continuous_values(qts, base, 0, true, false, 2, 1, 0);
     g_assert_true(qtest_get_irq(qts, 0));
 
-    qtest_clock_step(qts, 65);
+    qtest_clock_step(qts, 40);
     g_assert_true(qtest_get_irq(qts, 0));
     qtest_clock_step(qts, 1);
     g_assert_false(qtest_get_irq(qts, 0));
 
-    qtest_clock_step(qts, 66);
+    /* A gate cycle at the falling edge must not restart the high pulse. */
+    qtest_writel(qts, gate, mask | CRU_PWM0_PLL);
+    qtest_writel(qts, gate, mask);
+    g_assert_false(qtest_get_irq(qts, 0));
+
+    qtest_clock_step(qts, 41);
     g_assert_false(qtest_get_irq(qts, 0));
     qtest_clock_step(qts, 1);
     g_assert_true(qtest_get_irq(qts, 0));
 
-    /* The next complete period boundary is anchored at 133 + 133 ns. */
-    qtest_clock_step(qts, 132);
+    /* The next complete period boundary is anchored at 83 + 83 ns. */
+    qtest_clock_step(qts, 82);
     g_assert_false(qtest_get_irq(qts, 0));
+    qtest_clock_step(qts, 1);
+    g_assert_true(qtest_get_irq(qts, 0));
+
+    /* A flat channel follows the same boundaries as the pulsing channel. */
+    pwm_enable_continuous_values(qts, base, 1, true, false, 2, 0, 0);
+    qtest_clock_step(qts, 3 * 83);
+    g_assert_cmpuint(pwm_read(qts, base, 0, PWM_CNT), ==, 0);
+    g_assert_cmpuint(pwm_read(qts, base, 1, PWM_CNT), ==, 0);
+    pwm_write(qts, base, 1, PWM_DUTY, 1);
+    g_assert_cmpuint(pwm_read(qts, base, 1, PWM_CNT), ==, 0);
+    qtest_clock_step(qts, 82);
+    g_assert_false(qtest_get_irq(qts, 1));
+    qtest_clock_step(qts, 1);
+    g_assert_true(qtest_get_irq(qts, 1));
+
+    qtest_quit(qts);
+}
+
+static void test_pwm_cru_gate_reset(void)
+{
+    QTestState *qts = rock5b_pwm_qtest_start();
+    const uint64_t base = rock5b_pwm_bases[0];
+    const uint64_t gate = CRU_BASE + CRU_PMU1_CLKGATE1;
+    const uint64_t reset = CRU_BASE + CRU_PMU1_SOFTRST1;
+    const uint32_t mask = CRU_PWM0_PLL << 16;
+    const uint32_t apb_mask = CRU_PWM0_APB << 16;
+
+    qtest_irq_intercept_out_named(qts, "/machine/soc/pwm0", "pwm-out");
+    qtest_writel(qts, CRU_BASE + CRU_PMU1_CLKSEL2, CRU_PWM0_SELECT_50_MHZ);
+    pwm_enable_continuous_values(qts, base, 0, true, false, 5000, 1250, 0);
+    g_assert_true(qtest_get_irq(qts, 0));
+    qtest_clock_step(qts, 9980);
+    /* Two half-ticks at 50 MHz still count across gate transitions. */
+    for (unsigned int i = 0; i < 2; i++) {
+        qtest_clock_step(qts, 10);
+        qtest_writel(qts, gate, mask | CRU_PWM0_PLL);
+        qtest_writel(qts, gate, mask);
+    }
+    g_assert_cmpuint(pwm_read(qts, base, 0, PWM_CNT), ==, 500);
+
+    qtest_writel(qts, gate, mask | CRU_PWM0_PLL);
+    qtest_clock_step(qts, 100000);
+    g_assert_true(qtest_get_irq(qts, 0));
+    g_assert_cmpuint(pwm_read(qts, base, 0, PWM_CNT), ==, 500);
+    qtest_writel(qts, gate, mask);
+    qtest_clock_step(qts, 14999);
+    g_assert_true(qtest_get_irq(qts, 0));
+    qtest_clock_step(qts, 1);
+    g_assert_false(qtest_get_irq(qts, 0));
+
+    /* Disable APB access while PWM output keeps ticking. */
+    qtest_writel(qts, gate, apb_mask | CRU_PWM0_APB);
+    g_assert_cmphex(pwm_read(qts, base, 0, PWM_PERIOD), ==, 0);
+    pwm_write(qts, base, 0, PWM_PERIOD, 1);
+    qtest_clock_step(qts, 74999);
+    g_assert_false(qtest_get_irq(qts, 0));
+    qtest_clock_step(qts, 1);
+    g_assert_true(qtest_get_irq(qts, 0));
+    qtest_writel(qts, gate, apb_mask);
+    g_assert_cmphex(pwm_read(qts, base, 0, PWM_PERIOD), ==, 5000);
+
+    qtest_writel(qts, reset, mask | CRU_PWM0_PLL);
+    pwm_enable_continuous_values(qts, base, 0, true, false, 5000, 1250, 0);
+    g_assert_false(qtest_get_irq(qts, 0));
+    qtest_writel(qts, reset, mask);
+    g_assert_cmphex(pwm_read(qts, base, 0, PWM_PERIOD), ==, 0);
+    g_assert_cmphex(pwm_read(qts, base, 0, PWM_CTRL) & PWM_CTRL_PWM_EN, ==, 0);
+    qtest_clock_step(qts, PWM_TEST_PERIOD_NS);
+    g_assert_false(qtest_get_irq(qts, 0));
+
+    /* The slow PLL and maximum divisors must not wrap the first edge. */
+    qtest_writel(qts, CRU_BASE + CRU_MODE_CON0,
+                 (CRU_GPLL_MODE_MASK << 16) | CRU_GPLL_MODE_DEEP_SLOW);
+    qtest_writel(qts, CRU_BASE + CRU_PMU1_CLKSEL2, CRU_PWM0_SEL_MASK << 16);
+    pwm_enable_continuous_values(qts, base, 0, true, false,
+                                  0x40000000, 0x20000000,
+                                  PWM_CTRL_CLK_SEL | (7u << 12));
+    g_assert_true(qtest_get_irq(qts, 0));
     qtest_clock_step(qts, 1);
     g_assert_true(qtest_get_irq(qts, 0));
 
@@ -922,6 +981,7 @@ int main(int argc, char **argv)
                    test_pwm_fractional_divided_clock);
     qtest_add_func("/rk3588/pwm/period-rounding",
                    test_pwm_period_rounding);
+    qtest_add_func("/rk3588/pwm/cru-gate-reset", test_pwm_cru_gate_reset);
     qtest_add_func("/rk3588/pwm/zero-and-full-duty",
                    test_pwm_zero_and_full_duty);
     qtest_add_func("/rk3588/pwm/invalid-period-duty",

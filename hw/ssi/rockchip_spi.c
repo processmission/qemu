@@ -88,14 +88,10 @@ static void rockchip_spi_set_miso(void *opaque, int n, int level)
     }
 }
 
-static void rockchip_spi_schedule(RockchipSPIState *s)
+static unsigned rockchip_spi_batch_size(RockchipSPIState *s)
 {
-    uint64_t delay;
     unsigned count;
 
-    if (!spi_can_transfer(s) || timer_pending(s->timer)) {
-        return;
-    }
     /* Batch wire clocks only up to the next observable IRQ or DMA boundary. */
     count = CR0_XFM(s) == CR0_XFM_RO ? s->remaining : s->tx_level;
     count = MIN(count, ROCKCHIP_SPI_FIFO_DEPTH);
@@ -116,12 +112,24 @@ static void rockchip_spi_schedule(RockchipSPIState *s)
             count = MIN(count, s->tx_level - s->txftlr);
         }
     }
-    s->scheduled_frames = count;
-    delay = (uint64_t)count * spi_frame_bits(s) * MAX(s->baudr & 0xfffe, 2) *
-            NANOSECONDS_PER_SECOND / spi_clock_hz(s);
+    return count;
+}
+
+static void rockchip_spi_schedule(RockchipSPIState *s)
+{
+    if (!spi_can_transfer(s) || timer_pending(s->timer)) {
+        return;
+    }
+    if (!s->batch_work) {
+        s->scheduled_frames = rockchip_spi_batch_size(s);
+        s->batch_work = (uint64_t)s->scheduled_frames * spi_frame_bits(s) *
+                        MAX(s->baudr & 0xfffe, 2) * NANOSECONDS_PER_SECOND;
+    }
+    s->batch_start_ns = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
     /* Keep the clock active until the scheduled wire interval completes. */
     rockchip_spi_set_sclk(s, !(s->ctrlr0 & BIT(7)));
-    timer_mod(s->timer, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) + MAX(delay, 1));
+    timer_mod(s->timer, s->batch_start_ns +
+              DIV_ROUND_UP(s->batch_work, spi_clock_hz(s)));
 }
 
 static void rockchip_spi_update(RockchipSPIState *s)
@@ -168,6 +176,7 @@ static void rockchip_spi_transfer(void *opaque)
     unsigned count = s->scheduled_frames;
 
     s->scheduled_frames = 0;
+    s->batch_work = 0;
     for (unsigned i = 0; i < count && spi_can_transfer(s); i++) {
         uint16_t tx = 0, rx;
 
@@ -249,7 +258,7 @@ static void rockchip_spi_post_write(RegisterInfo *reg, uint64_t val)
 {
     RockchipSPIState *s = ROCKCHIP_SPI(reg->opaque);
 
-    if (device_is_in_reset(DEVICE(s))) {
+    if (s->reset_asserted || device_is_in_reset(DEVICE(s))) {
         return;
     }
     switch (reg->access->addr) {
@@ -265,6 +274,7 @@ static void rockchip_spi_post_write(RegisterInfo *reg, uint64_t val)
             s->tx_pos = s->rx_pos = 0;
             s->remaining = 0;
             s->scheduled_frames = 0;
+            s->batch_work = 0;
             s->isr = 0;
             rockchip_spi_set_sclk(s, !!(s->ctrlr0 & BIT(7)));
         }
@@ -401,6 +411,9 @@ static uint64_t rockchip_spi_read(void *opaque, hwaddr offset, unsigned size)
     uint32_t value;
 
     if (offset == SPI_RXDR) {
+        if (s->reset_asserted) {
+            return 0;
+        }
         value = 0;
         if (s->rx_level) {
             value = s->rx_fifo[s->rx_pos];
@@ -426,6 +439,9 @@ static void rockchip_spi_write(void *opaque, hwaddr offset, uint64_t value,
     RegisterInfoArray *reg_array = opaque;
     RockchipSPIState *s = ROCKCHIP_SPI(register_array_get_owner(reg_array));
 
+    if (s->reset_asserted) {
+        return;
+    }
     if (offset == SPI_TXDR) {
         if (s->tx_level == ROCKCHIP_SPI_FIFO_DEPTH) {
             s->isr |= INT_TF_OVER;
@@ -466,9 +482,38 @@ static const MemoryRegionOps rockchip_spi_ops = {
 static void rockchip_spi_clock_update(void *opaque, ClockEvent event)
 {
     RockchipSPIState *s = opaque;
+    int64_t now = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
 
-    timer_del(s->timer);
-    rockchip_spi_schedule(s);
+    if (event == ClockUpdate) {
+        rockchip_spi_schedule(s);
+        return;
+    }
+    if (timer_pending(s->timer) && timer_expired(s->timer, now)) {
+        timer_del(s->timer);
+        rockchip_spi_transfer(s);
+    }
+    if (timer_pending(s->timer)) {
+        if (s->batch_work) {
+            s->batch_work -= (now - s->batch_start_ns) * spi_clock_hz(s);
+        } else {
+            /* Older migration streams saved only the scheduled deadline. */
+            s->batch_work = (timer_expire_time_ns(s->timer) - now) *
+                            spi_clock_hz(s);
+        }
+        timer_del(s->timer);
+    }
+}
+
+static void rockchip_spi_reset_controller(RockchipSPIState *s);
+
+static void rockchip_spi_soft_reset(void *opaque, int n, int level)
+{
+    RockchipSPIState *s = ROCKCHIP_SPI(opaque);
+
+    s->reset_asserted = level;
+    if (level) {
+        rockchip_spi_reset_controller(s);
+    }
 }
 
 static void rockchip_spi_init(Object *obj)
@@ -477,7 +522,9 @@ static void rockchip_spi_init(Object *obj)
 
     s->timer = timer_new_ns(QEMU_CLOCK_VIRTUAL, rockchip_spi_transfer, s);
     s->clock = qdev_init_clock_in(DEVICE(s), "spiclk",
-                                  rockchip_spi_clock_update, s, ClockUpdate);
+                                  rockchip_spi_clock_update, s,
+                                  ClockPreUpdate | ClockUpdate);
+    qdev_init_gpio_in_named(DEVICE(s), rockchip_spi_soft_reset, "cru-reset", 1);
     qdev_init_gpio_out_named(DEVICE(s), s->dma_busy, "dma-busy", 2);
     qdev_init_gpio_out_named(DEVICE(s), s->cs, "cs", 2);
     qdev_init_gpio_out_named(DEVICE(s), &s->sclk, "sclk", 1);
@@ -500,9 +547,8 @@ static void rockchip_spi_realize(DeviceState *dev, Error **errp)
     sysbus_init_mmio(sbd, &s->reg_array->mem);
 }
 
-static void rockchip_spi_reset(DeviceState *dev)
+static void rockchip_spi_reset_controller(RockchipSPIState *s)
 {
-    RockchipSPIState *s = ROCKCHIP_SPI(dev);
     unsigned i;
 
     timer_del(s->timer);
@@ -511,10 +557,28 @@ static void rockchip_spi_reset(DeviceState *dev)
     }
     s->remaining = s->tx_level = s->tx_pos = s->rx_level = s->rx_pos = 0;
     s->scheduled_frames = 0;
+    s->batch_work = 0;
     rockchip_spi_set_sclk(s, 0);
     rockchip_spi_set_mosi(s, 0);
-    s->miso_level = 0;
     rockchip_spi_update(s);
+}
+
+static void rockchip_spi_reset(DeviceState *dev)
+{
+    RockchipSPIState *s = ROCKCHIP_SPI(dev);
+
+    s->reset_asserted = false;
+    s->miso_level = 0;
+    rockchip_spi_reset_controller(s);
+}
+
+static int rockchip_spi_pre_load(void *opaque)
+{
+    RockchipSPIState *s = opaque;
+
+    s->reset_asserted = false;
+    s->batch_work = 0;
+    return 0;
 }
 
 static int rockchip_spi_post_load(void *opaque, int version_id)
@@ -541,10 +605,27 @@ static int rockchip_spi_post_load(void *opaque, int version_id)
     return 0;
 }
 
+static bool rockchip_spi_reset_needed(void *opaque)
+{
+    return ROCKCHIP_SPI(opaque)->reset_asserted;
+}
+
+static const VMStateDescription vmstate_rockchip_spi_reset = {
+    .name = TYPE_ROCKCHIP_SPI "/reset",
+    .version_id = 1,
+    .minimum_version_id = 1,
+    .needed = rockchip_spi_reset_needed,
+    .fields = (const VMStateField[]) {
+        VMSTATE_BOOL(reset_asserted, RockchipSPIState),
+        VMSTATE_END_OF_LIST()
+    },
+};
+
 static const VMStateDescription vmstate_rockchip_spi = {
     .name = TYPE_ROCKCHIP_SPI,
-    .version_id = 5,
+    .version_id = 6,
     .minimum_version_id = 4,
+    .pre_load = rockchip_spi_pre_load,
     .post_load = rockchip_spi_post_load,
     .fields = (const VMStateField[]) {
         VMSTATE_UINT32(ctrlr0, RockchipSPIState),
@@ -575,7 +656,13 @@ static const VMStateDescription vmstate_rockchip_spi = {
         VMSTATE_UINT32_V(miso_level, RockchipSPIState, 5),
         VMSTATE_TIMER_PTR(timer, RockchipSPIState),
         VMSTATE_CLOCK(clock, RockchipSPIState),
+        VMSTATE_UINT64_V(batch_work, RockchipSPIState, 6),
+        VMSTATE_INT64_V(batch_start_ns, RockchipSPIState, 6),
         VMSTATE_END_OF_LIST()
+    },
+    .subsections = (const VMStateDescription * const []) {
+        &vmstate_rockchip_spi_reset,
+        NULL,
     },
 };
 

@@ -13,6 +13,16 @@
 #define ROCK5B_MACHINE_NAME     "rock-5b"
 #define ROCK5B_SARADC_BASE      0xfec10000ULL
 
+#define CRU_BASE                0xfd7c0000ULL
+#define CRU_CLKSEL40            0x3a0
+#define CRU_CLKGATE11           0x82c
+#define CRU_SOFTRST11           0xa2c
+#define CRU_SARADC              BIT(15)
+#define CRU_SARADC_PCLK         BIT(14)
+#define CRU_SARADC_RESET        BIT(14)
+#define CRU_SARADC_XIN24M       BIT(14)
+#define CRU_SARADC_DIV_MASK     (0xffu << 6)
+
 /* SARADC interrupt, as wired in the RK3588 device tree. */
 #define ROCK5B_SARADC_SPI       398
 
@@ -372,6 +382,74 @@ static void test_saradc_reset(void)
     qtest_quit(qts);
 }
 
+static void test_saradc_cru_clock_reset(void)
+{
+    QTestState *qts = rock5b_saradc_start(
+        "-global rk3588-saradc.vin4-uv=1800000");
+    const uint32_t gate_mask = CRU_SARADC << 16;
+    const uint32_t apb_mask = CRU_SARADC_PCLK << 16;
+    const uint32_t reset_mask = CRU_SARADC_RESET << 16;
+    const uint32_t clk_mask = (CRU_SARADC_XIN24M | CRU_SARADC_DIV_MASK) << 16;
+
+    /* APB gating blocks register access while the converter keeps running. */
+    qtest_writel(qts, CRU_BASE + CRU_CLKSEL40,
+                 clk_mask | CRU_SARADC_XIN24M);
+    SARADC_WRITE(SARADC_T_PD_SOC, 32);
+    SARADC_WRITE(SARADC_T_DAS_SOC, 12);
+    SARADC_WRITE_MASKED(SARADC_END_INT_EN, SARADC_EN_END_INT);
+    saradc_start_conversion(qts, 4);
+    qtest_writel(qts, CRU_BASE + CRU_CLKGATE11, apb_mask | CRU_SARADC_PCLK);
+    SARADC_WRITE(SARADC_T_PD_SOC, 64);
+    g_assert_cmphex(SARADC_READ(SARADC_T_PD_SOC), ==, 0);
+    qtest_clock_step(qts, 1000);
+    qtest_writel(qts, CRU_BASE + CRU_CLKGATE11, apb_mask);
+    g_assert_cmphex(SARADC_READ(SARADC_T_PD_SOC), ==, 32);
+
+    /* Of the 56 ticks at 24 MHz, 24 elapsed before gating the ADC. */
+    qtest_writel(qts, CRU_BASE + CRU_CLKGATE11, gate_mask | CRU_SARADC);
+    qtest_clock_step(qts, 100000);
+    g_assert_cmphex(SARADC_READ(SARADC_STATUS), ==, SARADC_STATUS_BUSY);
+    g_assert_false(qtest_get_irq(qts, ROCK5B_SARADC_SPI));
+
+    /* Resume at 12 MHz: 32 remaining ticks round up to 2667 ns. */
+    qtest_writel(qts, CRU_BASE + CRU_CLKSEL40,
+                 clk_mask | CRU_SARADC_XIN24M | (1u << 6));
+    qtest_writel(qts, CRU_BASE + CRU_CLKGATE11, gate_mask);
+    qtest_clock_step(qts, 2666);
+    g_assert_false(qtest_get_irq(qts, ROCK5B_SARADC_SPI));
+    qtest_clock_step(qts, 1);
+    g_assert_true(qtest_get_irq(qts, ROCK5B_SARADC_SPI));
+    g_assert_cmphex(SARADC_READ(SARADC_DATA(4)), ==, SARADC_FULL_SCALE);
+
+    qtest_writel(qts, CRU_BASE + CRU_SOFTRST11, reset_mask | CRU_SARADC_RESET);
+    SARADC_WRITE_MASKED(SARADC_END_INT_EN, SARADC_EN_END_INT);
+    saradc_start_conversion(qts, 4);
+    g_assert_cmphex(SARADC_READ(SARADC_STATUS), ==, 0);
+    qtest_writel(qts, CRU_BASE + CRU_SOFTRST11, reset_mask);
+    qtest_clock_step(qts, SARADC_STEP_NS);
+    g_assert_cmphex(SARADC_READ(SARADC_DATA(4)), ==, 0);
+    g_assert_cmphex(SARADC_READ(SARADC_END_INT_EN), ==, 0);
+    g_assert_false(qtest_get_irq(qts, ROCK5B_SARADC_SPI));
+
+    /* At 1 MHz, two half-ticks between gate transitions make one tick. */
+    qtest_writel(qts, CRU_BASE + CRU_CLKSEL40,
+                 clk_mask | CRU_SARADC_XIN24M | (23u << 6));
+    SARADC_WRITE_MASKED(SARADC_END_INT_EN, SARADC_EN_END_INT);
+    saradc_start_conversion(qts, 4);
+    for (unsigned int i = 0; i < 2; i++) {
+        qtest_clock_step(qts, 500);
+        qtest_writel(qts, CRU_BASE + CRU_CLKGATE11, gate_mask | CRU_SARADC);
+        qtest_writel(qts, CRU_BASE + CRU_CLKGATE11, gate_mask);
+    }
+    qtest_clock_step(qts, 10999);
+    g_assert_false(qtest_get_irq(qts, ROCK5B_SARADC_SPI));
+    qtest_clock_step(qts, 1);
+    g_assert_true(qtest_get_irq(qts, ROCK5B_SARADC_SPI));
+    g_assert_cmphex(SARADC_READ(SARADC_DATA(4)), ==, SARADC_FULL_SCALE);
+
+    qtest_quit(qts);
+}
+
 int main(int argc, char **argv)
 {
     g_test_init(&argc, &argv, NULL);
@@ -396,6 +474,8 @@ int main(int argc, char **argv)
     qtest_add_func("/rk3588-saradc/inflight-write-keeps-deadline",
                    test_saradc_inflight_write_keeps_deadline);
     qtest_add_func("/rk3588-saradc/reset", test_saradc_reset);
+    qtest_add_func("/rk3588-saradc/cru-clock-reset",
+                   test_saradc_cru_clock_reset);
 
     return g_test_run();
 }
