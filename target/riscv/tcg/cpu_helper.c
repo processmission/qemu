@@ -648,22 +648,21 @@ void riscv_cpu_set_rnmi(RISCVCPU *cpu, uint32_t irq, bool level)
 
 void riscv_cpu_interrupt(CPURISCVState *env)
 {
-    uint64_t gein, vsgein = 0, vstip = 0, irqf = 0;
+    uint64_t gein, vsgein, vstip, irqf_s, irqf_vs = 0;
     CPUState *cs = env_cpu(env);
 
     BQL_LOCK_GUARD();
 
+    gein = get_field(env->hstatus, HSTATUS_VGEIN);
+    vsgein = (env->hgeip & (1ULL << gein)) ? MIP_VSEIP : 0;
+    vstip = env->vstime_irq ? MIP_VSTIP : 0;
+    irqf_s = env->mvien & ~env->mideleg & env->mvip & env->sie;
+
     if (env->virt_enabled) {
-        gein = get_field(env->hstatus, HSTATUS_VGEIN);
-        vsgein = (env->hgeip & (1ULL << gein)) ? MIP_VSEIP : 0;
-        irqf = env->hvien & env->hvip & env->vsie;
-    } else {
-        irqf = env->mvien & env->mvip & env->sie;
+        irqf_vs = env->hvien & ~env->hideleg & env->hvip & env->vsie;
     }
 
-    vstip = env->vstime_irq ? MIP_VSTIP : 0;
-
-    if (env->mip | vsgein | vstip | irqf) {
+    if (env->mip | vsgein | vstip | irqf_s | irqf_vs) {
         cpu_interrupt(cs, CPU_INTERRUPT_HARD);
     } else {
         cpu_reset_interrupt(cs, CPU_INTERRUPT_HARD);
@@ -968,21 +967,12 @@ void riscv_cpu_set_mode(CPURISCVState *env, privilege_mode_t newpriv,
         /* Flush the TLB on all virt mode changes. */
         if (env->virt_enabled != virt_en) {
             tlb_flush(env_cpu(env));
-        }
-
-        env->virt_enabled = virt_en;
-        if (virt_en) {
+            env->virt_enabled = virt_en;
             /*
-             * The guest external interrupts from an interrupt controller are
-             * delivered only when the Guest/VM is running (i.e. V=1). This
-             * means any guest external interrupt which is triggered while the
-             * Guest/VM is not running (i.e. V=0) will be missed on QEMU
-             * resulting in guest with sluggish response to serial console
-             * input and other I/O events.
-             *
-             * To solve this, we check and inject interrupt after setting V=1.
+             * Virtual VS interrupts are only active when V=1, so re-evaluate
+             * CPU_INTERRUPT_HARD across both transitions.
              */
-            riscv_cpu_update_mip(env, 0, 0);
+            riscv_cpu_interrupt(env);
         }
     }
 }
