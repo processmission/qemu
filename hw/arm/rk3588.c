@@ -37,6 +37,7 @@
 #include "hw/misc/rk3588_rknpu.h"
 #include "hw/misc/rk3588_scmi.h"
 #include "hw/misc/rk3588_tsadc.h"
+#include "hw/misc/rockchip_cru.h"
 #include "hw/misc/rockchip_iommu.h"
 #include "hw/misc/rockchip_syscon.h"
 #include "hw/net/dwmac4.h"
@@ -118,8 +119,6 @@ static const int rk3588_i2c_spi[] = {
 };
 
 #define RK3588_UART0_SPI             331
-#define RK3588_UART_CLOCK            24000000
-#define RK3588_UART_BAUD_BASE        (RK3588_UART_CLOCK / 16)
 
 /* Memory map of the modeled peripherals. */
 static const MemMapEntry rk3588_memmap[] = {
@@ -524,6 +523,14 @@ static bool rk3588_soc_create_cru(RK3588SoCState *s, Error **errp)
     return true;
 }
 
+static void rk3588_soc_connect_cru(RK3588SoCState *s, RockchipCRUClock id,
+                                    DeviceState *dev, const char *clock_name)
+{
+    qdev_connect_clock_in(dev, clock_name, rockchip_cru_get_clock(s->cru, id));
+    qdev_connect_gpio_out_named(s->cru, "peripheral-reset", id,
+                                qdev_get_gpio_in_named(dev, "cru-reset", 0));
+}
+
 static bool rk3588_soc_create_grf(RK3588SoCState *s, Error **errp)
 {
     static const unsigned int grf_memmap[RK3588_GRF_MMIO_COUNT] = {
@@ -768,7 +775,9 @@ static bool rk3588_soc_create_uart(RK3588SoCState *s, Error **errp)
     for (unsigned int i = 0; i < RK3588_NUM_UARTS; i++) {
         SysBusDevice *uart = SYS_BUS_DEVICE(&s->uart[i]);
 
-        qdev_prop_set_uint32(DEVICE(uart), "baudbase", RK3588_UART_BAUD_BASE);
+        qdev_prop_set_bit(DEVICE(uart), "block-io-when-gated", true);
+        rk3588_soc_connect_cru(s, ROCKCHIP_CRU_UART0 + i, DEVICE(uart),
+                                "uartclk");
         if (!sysbus_realize(uart, errp)) {
             return false;
         }
@@ -1047,6 +1056,10 @@ static bool rk3588_soc_create_saradc(RK3588SoCState *s, Error **errp)
 
     s->saradc = qdev_new(TYPE_RK3588_SARADC);
     object_property_add_child(OBJECT(s), "saradc", OBJECT(s->saradc));
+    rk3588_soc_connect_cru(s, ROCKCHIP_CRU_SARADC, s->saradc, "adcclk");
+    qdev_connect_clock_in(s->saradc, "pclk",
+                          rockchip_cru_get_clock(s->cru,
+                                                 ROCKCHIP_CRU_SARADC_BUS));
     object_unref(OBJECT(s->saradc));
     sbd = SYS_BUS_DEVICE(s->saradc);
     if (!sysbus_realize(sbd, errp)) {
@@ -1070,6 +1083,8 @@ static bool rk3588_soc_create_spi_controller(RK3588SoCState *s,
     s->spi[idx]->id = g_strdup(rk3588_spi_names[idx]);
     object_property_add_child(OBJECT(s), rk3588_spi_names[idx],
                               OBJECT(s->spi[idx]));
+    rk3588_soc_connect_cru(s, ROCKCHIP_CRU_SPI0 + idx, s->spi[idx],
+                            "spiclk");
     object_unref(OBJECT(s->spi[idx]));
     /* SPI2 peripherals use the board's existing chip-select wiring. */
     if (dev != RK3588_DEV_SPI2) {
@@ -1156,16 +1171,29 @@ static bool rk3588_soc_create_bus_timers(RK3588SoCState *s, Error **errp)
         g_autofree char *name = g_strdup_printf("timer-ns%u", i);
         DeviceState *dev = qdev_new(TYPE_RK3588_TIMER);
         SysBusDevice *sbd = SYS_BUS_DEVICE(dev);
-        unsigned int spi = RK3588_TIMER_NS0_SPI + i * RK3588_TIMER_CHANNELS;
+        unsigned int first = i * RK3588_TIMER_CHANNELS;
 
         object_property_add_child(OBJECT(s), name, OBJECT(dev));
+        rk3588_soc_connect_cru(s, ROCKCHIP_CRU_TIMER_BUS0 + i, dev,
+                                "pclk");
+        for (unsigned int ch = 0; ch < RK3588_TIMER_CHANNELS; ch++) {
+            g_autofree char *clock_name = g_strdup_printf("timer%u", ch);
+            RockchipCRUClock id = ROCKCHIP_CRU_TIMER0 + first + ch;
+
+            qdev_connect_clock_in(dev, clock_name,
+                                  rockchip_cru_get_clock(s->cru, id));
+            qdev_connect_gpio_out_named(s->cru, "peripheral-reset", id,
+                                qdev_get_gpio_in_named(dev, "timer-reset", ch));
+        }
         if (!sysbus_realize_and_unref(sbd, errp)) {
             return false;
         }
         sysbus_mmio_map(sbd, 0, bases[i]);
         for (unsigned int ch = 0; ch < RK3588_TIMER_CHANNELS; ch++) {
             sysbus_connect_irq(sbd, ch,
-                               qdev_get_gpio_in(DEVICE(&s->gic), spi + ch));
+                               qdev_get_gpio_in(DEVICE(&s->gic),
+                                                RK3588_TIMER_NS0_SPI +
+                                                first + ch));
         }
     }
     return true;
@@ -1183,6 +1211,8 @@ static bool rk3588_soc_create_gpio(RK3588SoCState *s, Error **errp)
 
         s->gpio[i] = qdev_new(TYPE_ROCKCHIP_GPIO);
         object_property_add_child(OBJECT(s), name, OBJECT(s->gpio[i]));
+        rk3588_soc_connect_cru(s, ROCKCHIP_CRU_GPIO0 + i, s->gpio[i],
+                                "pclk");
         object_unref(OBJECT(s->gpio[i]));
         sbd = SYS_BUS_DEVICE(s->gpio[i]);
         if (!sysbus_realize(sbd, errp)) {
@@ -1202,6 +1232,12 @@ static bool rk3588_soc_create_pwm(RK3588SoCState *s, Error **errp)
         s->pwm[i] = qdev_new(TYPE_RK3588_PWM);
         object_property_add_child(OBJECT(s), rk3588_pwm_names[i],
                                   OBJECT(s->pwm[i]));
+        rk3588_soc_connect_cru(s, ROCKCHIP_CRU_PWM0 + i, s->pwm[i],
+                                "pwmclk");
+        qdev_connect_clock_in(s->pwm[i], "pwmosc",
+                     rockchip_cru_get_clock(s->cru, ROCKCHIP_CRU_PWM0_OSC + i));
+        qdev_connect_clock_in(s->pwm[i], "pclk",
+                     rockchip_cru_get_clock(s->cru, ROCKCHIP_CRU_PWM0_BUS + i));
         if (!sysbus_realize(SYS_BUS_DEVICE(s->pwm[i]), errp)) {
             return false;
         }
@@ -1324,6 +1360,8 @@ static bool rk3588_soc_create_i2c(RK3588SoCState *s, unsigned int index,
     bus_name = g_strdup_printf("i2c%u-bus", index);
     rk3x_i2c_init_bus(s->i2c[index], bus_name);
     object_property_add_child(OBJECT(s), name, OBJECT(s->i2c[index]));
+    rk3588_soc_connect_cru(s, ROCKCHIP_CRU_I2C0 + index, s->i2c[index],
+                            "i2cclk");
     object_unref(OBJECT(s->i2c[index]));
     sbd = SYS_BUS_DEVICE(s->i2c[index]);
     if (!sysbus_realize(sbd, errp)) {
@@ -1440,6 +1478,7 @@ static void rk3588_soc_realize(DeviceState *dev, Error **errp)
 
     if (!rk3588_soc_create_gic(s, errp) ||
         !rk3588_soc_create_its(s, errp) ||
+        !rk3588_soc_create_cru(s, errp) ||
         !rk3588_soc_create_pinmux(s, errp) ||
         !rk3588_soc_create_uart(s, errp) ||
         !rk3588_soc_create_sdhci(s, errp) ||
@@ -1447,7 +1486,6 @@ static void rk3588_soc_realize(DeviceState *dev, Error **errp)
         !rk3588_soc_create_sfc(s, errp) ||
         !rk3588_soc_create_usb2_host(s, errp) ||
         !rk3588_soc_create_usb(s, errp) ||
-        !rk3588_soc_create_cru(s, errp) ||
         !rk3588_soc_create_grf(s, errp) ||
         !rk3588_soc_create_syscons(s, errp) ||
         !rk3588_soc_create_ddr(s, errp) ||
@@ -1514,10 +1552,26 @@ static const Property rk3588_soc_properties[] = {
                      crypto_v2_sha256, false),
 };
 
+static int rk3588_soc_post_load(void *opaque, int version_id)
+{
+    RK3588SoCState *s = opaque;
+
+    if (version_id == 1) {
+        /* The SPI controllers saved an unconnected input in older streams. */
+        for (unsigned int i = 0; i < ARRAY_SIZE(s->spi); i++) {
+            Clock *src = rockchip_cru_get_clock(s->cru, ROCKCHIP_CRU_SPI0 + i);
+
+            clock_set(qdev_get_clock_in(s->spi[i], "spiclk"), clock_get(src));
+        }
+    }
+    return 0;
+}
+
 static const VMStateDescription vmstate_rk3588_soc = {
     .name = TYPE_RK3588_SOC,
-    .version_id = 1,
+    .version_id = 2,
     .minimum_version_id = 1,
+    .post_load = rk3588_soc_post_load,
     .fields = (const VMStateField[]) {
         VMSTATE_END_OF_LIST()
     },

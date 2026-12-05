@@ -71,9 +71,8 @@ The ``rock-5b`` machine supports the following devices:
 * I2C0 through I2C8 using the reusable ``rk3x-i2c`` controller, with
   stable child buses named ``i2c0-bus`` through ``i2c8-bus``
 * RK3588 IOC windows with HIWORD writes and GPIO/PWM pin multiplexing
-* Clock and reset unit (CRU); clock, soft-reset and vendor reset-status
-  registers are modeled as storage registers with the Rockchip high-word
-  write mask, including the reset read-back used by real firmware
+* Clock and reset unit (CRU) with Rockchip high-word write masks and clock
+  and reset connections to the modeled peripherals
 * OTP controller
 * Type-C USB port: DWC3 device-mode controller with a CDC ACM console bridge
 * PCIe2x1l2 host bridge with an RTL8125 2.5GbE endpoint (RX/TX, MSI and
@@ -82,6 +81,41 @@ The ``rock-5b`` machine supports the following devices:
 * SDHCI eMMC controller with an optional eMMC on ``if=sd,index=0``
 
 The machine always uses all eight CPUs and defaults to 2 GiB of RAM.
+
+Peripheral clocks and resets
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+The main CRU and PMU1 CRU provide clock selection, dividers, gates and
+software resets for GPIO, UART, I2C, SPI, PWM, SARADC and the non-secure
+timer banks. For direct Linux boot, QEMU starts with the GPLL and CPLL at
+1.2 GHz and 1.5 GHz respectively and the peripheral clocks already running.
+UART, PWM and the non-secure timers start at 24 MHz, and SARADC at 1 MHz.
+These values represent firmware-initialized clocks so that ``-kernel``
+can boot without a preceding firmware stage. Firmware can reprogram the
+modeled clock tree through the CRU registers.
+
+Older RK3588 models used fixed peripheral clocks and omitted the CRU
+registers from saved VM state. Loading such a VM starts the CRU with the
+firmware-initialized clock settings described above.
+
+To reset a peripheral, assert its CRU soft reset, select and enable the
+required clocks, then release reset before programming the controller.
+Asserting a controller reset clears its local registers, FIFO and interrupt
+state. Write the configuration again after releasing reset. Devices attached
+to I2C and SPI buses retain their own state.
+Each non-secure timer has a separate gate and reset. Its bank's APB clock
+controls access to the registers independently of the running counters.
+
+GPIO debouncing and I2C wire timing remain at the existing functional
+model level. UART, I2C and SPI combine the APB and functional gates into
+one effective clock while keeping the register interface accessible. SPI
+preserves progress when the clock stops or changes during a transfer. A
+UART gate blocks new transfers. The UART drains TX data
+already queued at the gate transition so firmware can poll for idle before
+changing the clock. The CRU provides independent APB and timer clocks and a
+reset for the non-secure watchdog model to connect. The secure CRU, clocks
+owned by secure firmware, and the Arm architectural timer are outside this
+peripheral clock tree.
 
 Peripheral mapping
 ~~~~~~~~~~~~~~~~~~
@@ -173,9 +207,8 @@ UART0 is modeled without an external serial backend.  The
 slot order is set by ``rock5b_connect_serial()``: slot 0 is the Type-C USB CDC
 console, slot 1 is UART2, and slots 2 to 9 carry UART1 and UART3 through
 UART9.  Every port uses ``dw8250``, which combines the 16550-compatible
-serial core with DesignWare APB registers (``USR`` at ``0x7c``); the model uses the
-24 MHz ``RK3588_UART_CLOCK`` reference, so a guest divisor gives the baud rate
-the real UART would.
+serial core with DesignWare APB registers (``USR`` at ``0x7c``). The UART
+divisor operates on the CRU-selected serial clock, initially 24 MHz.
 
 .. list-table:: GPIO
    :header-rows: 1
@@ -499,8 +532,9 @@ leaves it deselected, and the receive FIFO returns zeros.
 Each non-secure timer bank has six 64-bit channels, with 32-bit registers
 at offsets spaced by ``0x20`` per channel. Channels 0–4 count down from the
 load value to zero. Channel 5 counts up from zero to the load value. The
-channels use QEMU virtual time at the documented 24 MHz input rate. The
-model does not follow guest changes to clock routing in the CRU.
+channels use QEMU virtual time and start at 24 MHz. The CRU selects the
+timer root and gates each channel independently. A stopped clock freezes the
+count until the channel resumes.
 
 Program the load and mode with the channel disabled. The model samples
 the load register when the channel is enabled. One-shot mode holds
@@ -518,13 +552,13 @@ such as ``PWM13_M0`` selects controller 3, channel 1 at ``0xfebf0010``.
 and inactive polarity, live counters, enable/stop, period/duty/control shadow
 updates at period boundaries, and ``conlock`` staging.  Migration preserves
 the register file, active waveform configuration, counter epoch, pending
-timer and output-line levels.  The input clock can be selected with
-``clk_src_sel`` between the configurable PLL root clock ``clock-hz`` and the
-fixed oscillator root clock ``osc-clock-hz``; both default to 24 MHz on
-ROCK 5B.  Zero and full duty produce valid flat 0% and 100% outputs.  Zero
-period and duty greater than period are diagnosed as invalid guest
-configurations and do not generate a waveform.  The model exposes four named
-``pwm-out`` lines per controller for board wiring and qtests.
+timer and output-line levels.  On ROCK 5B, ``clk_src_sel`` selects either
+the configurable CRU clock or the 24 MHz capture clock. Both start at 24 MHz
+and have separate gates. The APB gate blocks register access while a running
+waveform continues. Zero and full duty produce valid flat 0% and 100%
+outputs. Zero period and duty greater than period are diagnosed as invalid
+guest configurations and do not generate a waveform. The model exposes four
+named ``pwm-out`` lines per controller for board wiring and qtests.
 
 ``PWM_VERSION_ID`` follows TRM V1.0 section 18.4.1 (page 1411,
 ``0x02120B34``); section 18.4.2 (page 1425) instead gives
@@ -574,10 +608,12 @@ device property; ``-global`` drives one from the command line::
       -serial null -display none \
       -global rk3588-saradc.vin4-uv=1800000
 
-``reference-uv`` is the full-scale voltage (1.8 V by default) and ``clock-hz``
-the ADC clock (1 MHz).  Writing ``START``, the single-shot bit and a channel
-number to ``CONV_CON`` starts a conversion that finishes
-``T_PD_SOC + T_DAS_SOC + 12`` ADC clocks later, which is 56 us with the values
+``reference-uv`` is the full-scale voltage (1.8 V by default). The CRU
+supplies the ADC clock, initially 1 MHz. The separate APB gate controls
+register access while allowing a conversion to continue. Writing
+``START``, the single-shot bit and a channel number to ``CONV_CON`` starts
+a conversion that finishes ``T_PD_SOC + T_DAS_SOC + 12`` ADC clocks later,
+which is 56 us with the values
 Linux programs.  The result lands in ``DATA_BASE + 4 * channel``, ``STATUS``
 reports busy until then, and ``END_INT_ST`` bit 0 is raised; the interrupt
 fires while that flag and ``END_INT_EN`` bit 0 are both set.  A channel that

@@ -127,6 +127,8 @@ static void dw8250_instance_init(Object *obj)
     DW8250State *s = DW8250(obj);
 
     object_initialize_child(obj, "serial-mm", &s->serial_mm, TYPE_SERIAL_MM);
+    qdev_init_gpio_in_named_with_opaque(DEVICE(obj), serial_set_reset,
+                                        &s->serial_mm.serial, "cru-reset", 1);
     object_property_add_alias(obj, "chardev", OBJECT(&s->serial_mm), "chardev");
     object_property_add_alias(obj, "baudbase", OBJECT(&s->serial_mm),
                               "baudbase");
@@ -167,6 +169,8 @@ static void dw8250_realize(DeviceState *dev, Error **errp)
 
 static const Property dw8250_properties[] = {
     DEFINE_PROP_UINT8("regshift", DW8250State, regshift, 2),
+    DEFINE_PROP_BOOL("block-io-when-gated", DW8250State,
+                     serial_mm.serial.block_io_when_gated, false),
 };
 
 static void dw8250_class_init(ObjectClass *klass, const void *data)
