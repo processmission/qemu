@@ -5,6 +5,7 @@ test_riscv64_timeouts = {
   'k230' : 120,
   'microchip_icicle_kit' : 180,
   'server_ref' : 120,
+  'spacemit_k1' : 180,
   'spacemit_k3' : 180,
   'tuxrun' : 120,
 }
@@ -12,6 +13,7 @@ test_riscv64_timeouts = {
 tests_riscv64_system_quick = [
   'migration',
   'opensbi',
+  'spacemit_k1',
 ]
 
 tests_riscv64_system_thorough = [
