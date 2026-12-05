@@ -13,10 +13,12 @@
 #include "qemu/osdep.h"
 #include "qapi/error.h"
 #include "qemu/bitops.h"
+#include "qemu/host-utils.h"
 #include "qemu/log.h"
 #include "qemu/module.h"
 #include "qemu/timer.h"
 #include "hw/core/irq.h"
+#include "hw/core/qdev-clock.h"
 #include "hw/core/qdev-properties.h"
 #include "hw/misc/rk3588_pwm.h"
 #include "migration/vmstate.h"
@@ -109,24 +111,31 @@ static void pwm_set_output(RK3588PWMChannel *channel, bool level)
     qemu_set_irq(s->outputs[index], level);
 }
 
-static int64_t pwm_ticks_to_ns(uint32_t ticks, uint32_t root_hz,
-                               uint32_t divider)
+static int64_t pwm_ticks_to_ns(uint64_t ticks, uint32_t root_hz)
 {
-    int64_t ns;
+    /* A long period on a slow clock can outlast the virtual clock. */
+    if (root_hz < NANOSECONDS_PER_SECOND &&
+        ticks > muldiv64(INT64_MAX, root_hz, NANOSECONDS_PER_SECOND)) {
+        return INT64_MAX;
+    }
+    return muldiv64(ticks, NANOSECONDS_PER_SECOND, root_hz);
+}
 
-    ns = muldiv64((uint64_t)ticks * divider, NANOSECONDS_PER_SECOND,
-                  root_hz);
-    return MAX(ns, 1);
+static uint32_t pwm_root_hz(RK3588PWMState *s, uint32_t ctrl)
+{
+    bool oscillator = ctrl & PWM_CTRL_CLK_SRC_SEL;
+    Clock *clock = oscillator ? s->osc_clock : s->clock;
+    uint32_t fallback_hz = oscillator ? s->osc_clock_hz : s->clock_hz;
+
+    return clock_has_source(clock) ? clock_get_hz(clock) : MAX(fallback_hz, 1);
 }
 
 static void pwm_effective_clock(RK3588PWMState *s, uint32_t ctrl,
                                 uint32_t *root_hz, uint32_t *divider)
 {
     unsigned int prescale = extract32(ctrl, 12, 3);
-    uint32_t selected_root_hz = ctrl & PWM_CTRL_CLK_SRC_SEL ?
-                                s->osc_clock_hz : s->clock_hz;
 
-    *root_hz = MAX(selected_root_hz, 1);
+    *root_hz = pwm_root_hz(s, ctrl);
     *divider = 1u << prescale;
 
     if (ctrl & PWM_CTRL_CLK_SEL) {
@@ -151,24 +160,29 @@ static void pwm_channel_stop(RK3588PWMChannel *channel, uint32_t ctrl)
     pwm_set_output(channel, !!(ctrl & PWM_CTRL_INACTIVE_POL));
 }
 
-static void pwm_schedule_duty(RK3588PWMChannel *channel)
+static int64_t pwm_interval_ns(RK3588PWMChannel *channel, uint32_t ticks)
 {
-    channel->timer_at_period_end = false;
-    timer_mod(channel->timer,
-              channel->cycle_start_ns +
-              pwm_ticks_to_ns(channel->active_duty,
-                              channel->active_root_hz,
-                              channel->active_divider));
+    return MAX(pwm_ticks_to_ns((uint64_t)ticks * channel->active_divider,
+                               channel->active_root_hz), 1);
 }
 
-static void pwm_schedule_period(RK3588PWMChannel *channel)
+static int64_t pwm_edge_ns(RK3588PWMChannel *channel, uint32_t ticks)
 {
-    channel->timer_at_period_end = true;
-    timer_mod(channel->timer,
-              channel->cycle_start_ns +
-              pwm_ticks_to_ns(channel->active_period,
-                              channel->active_root_hz,
-                              channel->active_divider));
+    int64_t delay = pwm_interval_ns(channel, ticks);
+
+    return delay == INT64_MAX ? delay :
+           sadd64_saturate(channel->cycle_start_ns, delay);
+}
+
+static void pwm_schedule_edge(RK3588PWMChannel *channel, bool period_end)
+{
+    int64_t deadline = pwm_edge_ns(channel, period_end ? channel->active_period
+                                                     : channel->active_duty);
+
+    channel->timer_at_period_end = period_end;
+    if (deadline < INT64_MAX) {
+        timer_mod(channel->timer, deadline);
+    }
 }
 
 static bool pwm_channel_is_flat(RK3588PWMChannel *channel)
@@ -177,27 +191,45 @@ static bool pwm_channel_is_flat(RK3588PWMChannel *channel)
            channel->active_duty == channel->active_period;
 }
 
+static void pwm_schedule_phase(RK3588PWMChannel *channel, uint64_t ticks)
+{
+    bool active = ticks < (uint64_t)channel->active_duty *
+                          channel->active_divider;
+
+    if (!channel->active_root_hz) {
+        return;
+    }
+    pwm_set_output(channel, active == pwm_polarity(channel));
+    if (pwm_channel_is_flat(channel)) {
+        channel->timer_at_period_end = false;
+    } else {
+        pwm_schedule_edge(channel, !active);
+    }
+}
+
 static void pwm_schedule_flat_update(RK3588PWMChannel *channel)
 {
     int64_t boundary_ns;
-    int64_t elapsed_ns;
+    uint64_t elapsed_ns;
     int64_t now_ns;
     int64_t period_ns;
 
     /* Flat outputs need a timer only to commit staged updates. */
-    if (!channel->running || !pwm_channel_is_flat(channel) ||
+    if (!channel->running || !channel->active_root_hz ||
+        !pwm_channel_is_flat(channel) ||
         timer_pending(channel->timer)) {
         return;
     }
 
-    period_ns = pwm_ticks_to_ns(channel->active_period,
-                                channel->active_root_hz,
-                                channel->active_divider);
+    period_ns = pwm_interval_ns(channel, channel->active_period);
+    if (period_ns == INT64_MAX) {
+        return;
+    }
     now_ns = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
-    boundary_ns = channel->cycle_start_ns + period_ns;
-    if (boundary_ns <= now_ns) {
-        elapsed_ns = now_ns - channel->cycle_start_ns;
-        boundary_ns += (elapsed_ns / period_ns) * period_ns;
+    elapsed_ns = (uint64_t)now_ns - channel->cycle_start_ns;
+    boundary_ns = sadd64_saturate(now_ns, period_ns - elapsed_ns % period_ns);
+    if (boundary_ns == INT64_MAX) {
+        return;
     }
 
     channel->cycle_start_ns = boundary_ns - period_ns;
@@ -295,21 +327,8 @@ static bool pwm_channel_begin_period(RK3588PWMChannel *channel, bool commit,
     pwm_effective_clock(s, channel->active_ctrl, &channel->active_root_hz,
                         &channel->active_divider);
     channel->running = true;
-
-    if (channel->active_duty == 0) {
-        channel->timer_at_period_end = false;
-        pwm_set_output(channel, !pwm_polarity(channel));
-        return true;
-    }
-
-    if (channel->active_duty == channel->active_period) {
-        channel->timer_at_period_end = false;
-        pwm_set_output(channel, pwm_polarity(channel));
-        return true;
-    }
-
-    pwm_set_output(channel, pwm_polarity(channel));
-    pwm_schedule_duty(channel);
+    s->clock_ticks[index] = 0;
+    pwm_schedule_phase(channel, 0);
     return true;
 }
 
@@ -323,15 +342,11 @@ static void pwm_channel_timer(void *opaque)
 
     if (!channel->timer_at_period_end) {
         pwm_set_output(channel, !pwm_polarity(channel));
-        pwm_schedule_period(channel);
+        pwm_schedule_edge(channel, true);
         return;
     }
 
-    int64_t next_cycle_start_ns =
-        channel->cycle_start_ns +
-        pwm_ticks_to_ns(channel->active_period,
-                        channel->active_root_hz,
-                        channel->active_divider);
+    int64_t next_cycle_start_ns = pwm_edge_ns(channel, channel->active_period);
 
     if (!pwm_channel_begin_period(
             channel,
@@ -345,19 +360,78 @@ static void pwm_channel_timer(void *opaque)
     }
 }
 
+static uint64_t pwm_channel_phase(RK3588PWMChannel *channel, int64_t now)
+{
+    RK3588PWMState *s = channel->parent;
+    uint64_t cycle_ticks = (uint64_t)channel->active_period *
+                           channel->active_divider;
+    uint64_t elapsed_ns = (uint64_t)now - channel->cycle_start_ns;
+    uint64_t ticks;
+
+    if (!channel->active_root_hz) {
+        return s->clock_ticks[channel - s->channels];
+    }
+    /* Flat outputs have no timer to advance cycle_start_ns each period. */
+    if (pwm_channel_is_flat(channel)) {
+        int64_t period_ns = pwm_interval_ns(channel, channel->active_period);
+
+        if (period_ns < INT64_MAX) {
+            elapsed_ns %= period_ns;
+        }
+    }
+    /* Match the floor-rounded nanosecond deadlines used for PWM edges. */
+    ticks = muldiv64_round_up(elapsed_ns + 1, channel->active_root_hz,
+                              NANOSECONDS_PER_SECOND) - 1;
+    return ticks % cycle_ticks;
+}
+
+static void rk3588_pwm_clock_update(void *opaque, ClockEvent event)
+{
+    RK3588PWMState *s = opaque;
+    int64_t now = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
+
+    for (unsigned int i = 0; i < RK3588_PWM_NUM_CHANNELS; i++) {
+        RK3588PWMChannel *channel = &s->channels[i];
+        uint32_t hz;
+
+        if (!channel->running) {
+            continue;
+        }
+        if (event == ClockPreUpdate) {
+            if (timer_pending(channel->timer) &&
+                timer_expired(channel->timer, now)) {
+                timer_del(channel->timer);
+                pwm_channel_timer(channel);
+            }
+            if (channel->running) {
+                s->clock_ticks[i] = pwm_channel_phase(channel, now);
+            }
+            continue;
+        }
+
+        hz = pwm_root_hz(s, channel->active_ctrl);
+        if (hz == channel->active_root_hz) {
+            continue;
+        }
+        timer_del(channel->timer);
+        channel->active_root_hz = hz;
+        if (hz) {
+            channel->cycle_start_ns = sadd64_saturate(
+                now, -pwm_ticks_to_ns(s->clock_ticks[i], hz));
+            pwm_schedule_phase(channel, s->clock_ticks[i]);
+            pwm_schedule_flat_update(channel);
+        }
+    }
+}
+
 static uint32_t pwm_channel_counter(RK3588PWMChannel *channel)
 {
-    uint64_t ticks;
-    int64_t now;
-
     if (!channel->running || !channel->active_period) {
         return 0;
     }
 
-    now = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
-    ticks = muldiv64(now - channel->cycle_start_ns,
-                     channel->active_root_hz, NANOSECONDS_PER_SECOND);
-    return ticks / channel->active_divider % channel->active_period;
+    return pwm_channel_phase(channel, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL)) /
+           channel->active_divider;
 }
 
 static uint64_t pwm_counter_post_read(RegisterInfo *reg, uint64_t val)
@@ -549,9 +623,27 @@ static const RegisterAccessInfo rk3588_pwm_regs_info[] = {
     },
 };
 
+static uint64_t rk3588_pwm_read(void *opaque, hwaddr addr, unsigned size)
+{
+    RK3588PWMState *s = RK3588_PWM(register_array_get_owner(opaque));
+
+    return clock_is_enabled(s->pclk) ?
+           register_read_memory(opaque, addr, size) : 0;
+}
+
+static void rk3588_pwm_write(void *opaque, hwaddr addr, uint64_t value,
+                              unsigned size)
+{
+    RK3588PWMState *s = RK3588_PWM(register_array_get_owner(opaque));
+
+    if (!s->reset_asserted && clock_is_enabled(s->pclk)) {
+        register_write_memory(opaque, addr, value, size);
+    }
+}
+
 static const MemoryRegionOps rk3588_pwm_ops = {
-    .read = register_read_memory,
-    .write = register_write_memory,
+    .read = rk3588_pwm_read,
+    .write = rk3588_pwm_write,
     .endianness = DEVICE_LITTLE_ENDIAN,
     .valid = {
         .min_access_size = 4,
@@ -579,7 +671,18 @@ static void rk3588_pwm_reset(DeviceState *dev)
         channel->active_root_hz = s->clock_hz;
         channel->active_divider = 1;
         channel->cycle_start_ns = 0;
+        s->clock_ticks[i] = 0;
         pwm_set_output(channel, false);
+    }
+}
+
+static void rk3588_pwm_cru_reset(void *opaque, int n, int level)
+{
+    RK3588PWMState *s = opaque;
+
+    s->reset_asserted = level;
+    if (level) {
+        device_cold_reset(DEVICE(s));
     }
 }
 
@@ -588,6 +691,14 @@ static void rk3588_pwm_init(Object *obj)
     RK3588PWMState *s = RK3588_PWM(obj);
     SysBusDevice *sbd = SYS_BUS_DEVICE(obj);
 
+    s->clock = qdev_init_clock_in(DEVICE(obj), "pwmclk",
+                                  rk3588_pwm_clock_update, s,
+                                  ClockPreUpdate | ClockUpdate);
+    s->osc_clock = qdev_init_clock_in(DEVICE(obj), "pwmosc",
+                                      rk3588_pwm_clock_update, s,
+                                      ClockPreUpdate | ClockUpdate);
+    s->pclk = qdev_init_clock_in(DEVICE(obj), "pclk", NULL, NULL, 0);
+    qdev_init_gpio_in_named(DEVICE(obj), rk3588_pwm_cru_reset, "cru-reset", 1);
     for (unsigned int i = 0; i < RK3588_PWM_NUM_CHANNELS; i++) {
         s->channels[i].parent = s;
         s->channels[i].timer =
@@ -659,7 +770,7 @@ static int rk3588_pwm_post_load(void *opaque, int version_id)
 
 static const VMStateDescription vmstate_rk3588_pwm = {
     .name = TYPE_RK3588_PWM,
-    .version_id = 1,
+    .version_id = 2,
     .minimum_version_id = 1,
     .post_load = rk3588_pwm_post_load,
     .fields = (const VMStateField[]) {
@@ -670,6 +781,12 @@ static const VMStateDescription vmstate_rk3588_pwm = {
         VMSTATE_STRUCT_ARRAY(channels, RK3588PWMState,
                              RK3588_PWM_NUM_CHANNELS, 0,
                              vmstate_rk3588_pwm_channel, RK3588PWMChannel),
+        VMSTATE_CLOCK_V(clock, RK3588PWMState, 2),
+        VMSTATE_CLOCK_V(osc_clock, RK3588PWMState, 2),
+        VMSTATE_CLOCK_V(pclk, RK3588PWMState, 2),
+        VMSTATE_UINT64_ARRAY_V(clock_ticks, RK3588PWMState,
+                               RK3588_PWM_NUM_CHANNELS, 2),
+        VMSTATE_BOOL_V(reset_asserted, RK3588PWMState, 2),
         VMSTATE_END_OF_LIST()
     },
 };

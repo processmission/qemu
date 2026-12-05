@@ -44,9 +44,15 @@ struct RK3588PWMState {
     uint32_t regs[RK3588_PWM_MMIO_SIZE / 4];
     RegisterInfo regs_info[RK3588_PWM_MMIO_SIZE / 4];
     RegisterInfoArray *reg_array;
+    Clock *clock;
+    Clock *osc_clock;
+    Clock *pclk;
     uint32_t clock_hz;
     uint32_t osc_clock_hz;
+    /* Channel phases in root ticks while their selected clocks are stopped. */
+    uint64_t clock_ticks[RK3588_PWM_NUM_CHANNELS];
     RK3588PWMChannel channels[RK3588_PWM_NUM_CHANNELS];
+    bool reset_asserted;
     qemu_irq outputs[RK3588_PWM_NUM_CHANNELS];
 };
 

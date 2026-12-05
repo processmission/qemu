@@ -11,6 +11,15 @@
 #define TIMER_CHANNEL_STRIDE    0x20
 #define TIMER_FIRST_SPI         289
 
+#define CRU_BASE                0xfd7c0000ULL
+#define CRU_CLKSEL0             0x300
+#define CRU_CLKSEL60            0x3f0
+#define CRU_CLKGATE15           0x83c
+#define CRU_SOFTRST15           0xa3c
+#define CRU_CLK_BUS_TIMER       BIT(2)
+#define CRU_PCLK_BUSTIMER0      BIT(12)
+#define CRU_TIMER0              BIT(15)
+
 #define TIMER_LOAD_LO           0x00
 #define TIMER_LOAD_HI           0x04
 #define TIMER_CURRENT_LO        0x08
@@ -249,6 +258,72 @@ static void test_zero_load(void)
     qtest_quit(qts);
 }
 
+static void test_cru_clock_reset(void)
+{
+    QTestState *qts = timer_test_start();
+    const uint64_t timer0 = timer_base(0);
+    const uint64_t timer1 = timer_base(1);
+    const uint32_t mode = TIMER_ONESHOT | TIMER_IRQ_ENABLE;
+    const uint32_t timer0_mask = CRU_TIMER0 << 16;
+
+    /* Use the 100 MHz bus source and count 20 ticks on both timers. */
+    qtest_writel(qts, CRU_BASE + CRU_CLKSEL60,
+                 (CRU_CLK_BUS_TIMER << 16) | CRU_CLK_BUS_TIMER);
+    timer_start(qts, timer0, 100, mode);
+    timer_start(qts, timer1, 100, mode);
+    qtest_clock_step(qts, 200);
+    g_assert_cmpuint(timer_current(qts, timer0), ==, 80);
+
+    /* Gate only timer 0: timer 1 still completes. */
+    qtest_writel(qts, CRU_BASE + CRU_CLKGATE15, timer0_mask | CRU_TIMER0);
+    qtest_clock_step(qts, 10000);
+    g_assert_cmpuint(timer_current(qts, timer0), ==, 80);
+    g_assert_false(qtest_get_irq(qts, TIMER_FIRST_SPI));
+    g_assert_true(qtest_get_irq(qts, TIMER_FIRST_SPI + 1));
+
+    /* Divide the 1.2 GHz PLL by 24. The remaining 80 ticks take 1.6 us. */
+    qtest_writel(qts, CRU_BASE + CRU_CLKSEL0, (0x7c0u << 16) | (23u << 6));
+    qtest_writel(qts, CRU_BASE + CRU_CLKGATE15, timer0_mask);
+    qtest_clock_step(qts, 1599);
+    g_assert_false(qtest_get_irq(qts, TIMER_FIRST_SPI));
+    qtest_clock_step(qts, 1);
+    g_assert_true(qtest_get_irq(qts, TIMER_FIRST_SPI));
+
+    qtest_writel(qts, CRU_BASE + CRU_SOFTRST15, timer0_mask | CRU_TIMER0);
+    qtest_writel(qts, CRU_BASE + CRU_SOFTRST15, timer0_mask);
+    g_assert_cmphex(qtest_readl(qts, timer0 + TIMER_CONTROL), ==, 0);
+    g_assert_cmphex(qtest_readl(qts, timer0 + TIMER_LOAD_LO), ==, 0);
+    g_assert_false(qtest_get_irq(qts, TIMER_FIRST_SPI));
+    g_assert_true(qtest_get_irq(qts, TIMER_FIRST_SPI + 1));
+
+    qtest_quit(qts);
+}
+
+static void test_cru_timer_bus_gate(void)
+{
+    QTestState *qts = timer_test_start();
+    const uint64_t timer0 = timer_base(0);
+    const uint64_t bank1 = timer_base(TIMER_CHANNELS_PER_BANK);
+    const uint32_t mask = CRU_PCLK_BUSTIMER0 << 16;
+
+    timer_start(qts, timer0, TIMER_TEST_LOAD, TIMER_ONESHOT | TIMER_IRQ_ENABLE);
+    qtest_writel(qts, CRU_BASE + CRU_CLKGATE15, mask | CRU_PCLK_BUSTIMER0);
+    g_assert_cmphex(qtest_readl(qts, timer0 + TIMER_VERSION), ==, 0);
+    g_assert_cmphex(qtest_readl(qts, bank1 + TIMER_VERSION), ==,
+                    TIMER_VERSION_ID);
+    qtest_writel(qts, timer0 + TIMER_CONTROL, 0);
+    qtest_clock_step(qts, TIMER_TEST_NS);
+    g_assert_true(qtest_get_irq(qts, TIMER_FIRST_SPI));
+
+    qtest_writel(qts, CRU_BASE + CRU_CLKGATE15, mask);
+    g_assert_cmphex(qtest_readl(qts, timer0 + TIMER_VERSION), ==,
+                    TIMER_VERSION_ID);
+    g_assert_cmphex(qtest_readl(qts, timer0 + TIMER_STATUS), ==,
+                    TIMER_IRQ_PENDING);
+
+    qtest_quit(qts);
+}
+
 int main(int argc, char **argv)
 {
     g_test_init(&argc, &argv, NULL);
@@ -260,6 +335,8 @@ int main(int argc, char **argv)
                    test_irq_mask_clear_reset);
     qtest_add_func("/rk3588/timer-ns/64bit-count", test_64bit_count);
     qtest_add_func("/rk3588/timer-ns/zero-load", test_zero_load);
+    qtest_add_func("/rk3588/timer-ns/cru-clock-reset", test_cru_clock_reset);
+    qtest_add_func("/rk3588/timer-ns/cru-bus-gate", test_cru_timer_bus_gate);
 
     return g_test_run();
 }
