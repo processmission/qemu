@@ -2076,6 +2076,16 @@ F: include/hw/sd/spacemit-k3-sdhci.h
 F: tests/functional/riscv64/test_spacemit_k3.py
 F: tests/qtest/spacemit-k3-test.c
 
+SpacemiT MusePi Pro
+M: Chao Liu <chao.liu@processmission.com>
+L: qemu-riscv@nongnu.org
+S: Maintained
+F: docs/system/riscv/spacemit-k1.rst
+F: include/hw/riscv/spacemit-k1.h
+F: hw/riscv/spacemit-k1.c
+F: tests/functional/riscv64/test_spacemit_k1.py
+F: tests/qtest/spacemit-k1-test.c
+
 Milk-V Duo
 M: Kuan-Wei Chiu <visitorckw@gmail.com>
 S: Maintained
