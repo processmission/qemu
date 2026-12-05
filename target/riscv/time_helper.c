@@ -17,6 +17,7 @@
  */
 
 #include "qemu/osdep.h"
+#include "qemu/atomic.h"
 #include "qemu/log.h"
 #include "cpu_bits.h"
 #include "time_helper.h"
@@ -42,7 +43,7 @@ static void riscv_vstimer_cb(void *opaque)
 {
     RISCVCPU *cpu = opaque;
     CPURISCVState *env = &cpu->env;
-    env->vstime_irq = 1;
+    qatomic_set(&env->vstime_irq, 1);
     riscv_accel_set_irq(cpu, 0, BOOL_TO_MASK(1));
 }
 
@@ -92,7 +93,7 @@ static void riscv_timer_write_timecmp_common(CPURISCVState *env,
          * immediately raise the timer interrupt
          */
         if (timer_irq == MIP_VSTIP) {
-            env->vstime_irq = 1;
+            qatomic_set(&env->vstime_irq, 1);
             riscv_accel_set_irq(cpu, 0, BOOL_TO_MASK(1));
         } else {
             riscv_accel_set_irq(cpu, MIP_STIP, BOOL_TO_MASK(1));
@@ -102,7 +103,7 @@ static void riscv_timer_write_timecmp_common(CPURISCVState *env,
 
     /* Clear the [VS|S]TIP bit in mip */
     if (timer_irq == MIP_VSTIP) {
-        env->vstime_irq = 0;
+        qatomic_set(&env->vstime_irq, 0);
         riscv_accel_set_irq(cpu, 0, BOOL_TO_MASK(0));
     } else {
         riscv_accel_set_irq(cpu, timer_irq, BOOL_TO_MASK(0));
@@ -202,7 +203,7 @@ static void riscv_timer_disable_timecmp(CPURISCVState *env, QEMUTimer *timer,
     if ((timer_irq == MIP_VSTIP) &&
         (!get_field(env->menvcfg, MENVCFG_STCE) ||
          !get_field(env->henvcfg, HENVCFG_STCE))) {
-        env->vstime_irq = 0;
+        qatomic_set(&env->vstime_irq, 0);
         riscv_accel_set_irq(env_archcpu(env), 0, BOOL_TO_MASK(0));
         timer_del(timer);
         return;

@@ -171,6 +171,12 @@ struct TCGCPUOps {
 #else
     /** @do_interrupt: Callback for interrupt handling.  */
     void (*do_interrupt)(CPUState *cpu);
+    /**
+     * @cpu_has_deliverable_interrupt: Optional lockless pre-check before
+     * acquiring the BQL in cpu_handle_interrupt() when only CPU_INTERRUPT_HARD
+     * is pending and replay is disabled. Returning false skips taking the BQL.
+     */
+    bool (*cpu_has_deliverable_interrupt)(CPUState *cpu);
     /** @cpu_exec_interrupt: Callback for processing interrupts in cpu_exec */
     bool (*cpu_exec_interrupt)(CPUState *cpu, int interrupt_request);
     /** @cpu_exec_reset: Callback for reset in cpu_exec.  */

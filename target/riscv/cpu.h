@@ -679,6 +679,7 @@ void riscv_cpu_do_transaction_failed(CPUState *cs, hwaddr physaddr,
                                      MemTxResult response, uintptr_t retaddr);
 bool riscv_cpu_translate_for_debug(CPUState *cs, vaddr addr,
                                    TranslateForDebugResult *result);
+bool riscv_cpu_has_deliverable_interrupt(CPUState *cs);
 bool riscv_cpu_exec_interrupt(CPUState *cs, int interrupt_request);
 void riscv_cpu_swap_hypervisor_regs(CPURISCVState *env);
 int riscv_cpu_claim_interrupts(RISCVCPU *cpu, uint64_t interrupts);
@@ -686,6 +687,7 @@ uint64_t riscv_cpu_update_mip(CPURISCVState *env, uint64_t mask,
                               uint64_t value);
 void riscv_cpu_set_rnmi(RISCVCPU *cpu, uint32_t irq, bool level);
 void riscv_cpu_interrupt(CPURISCVState *env);
+void riscv_cpu_update_irq_mask(CPURISCVState *env);
 #define BOOL_TO_MASK(x) (-!!(x)) /* helper for riscv_cpu_update_mip value */
 
 RISCVException smstateen_acc_ok(CPURISCVState *env, int index, uint64_t bit);

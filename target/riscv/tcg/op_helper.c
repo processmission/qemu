@@ -19,6 +19,7 @@
  */
 
 #include "qemu/osdep.h"
+#include "qemu/atomic.h"
 #include "cpu.h"
 #include "target/riscv/tcg/csr.h"
 #include "internals.h"
@@ -345,7 +346,7 @@ target_ulong helper_sret(CPURISCVState *env)
         prev_virt = !!(get_field(hstatus, HSTATUS_SPV));
         hstatus = set_field(hstatus, HSTATUS_SPV, 0);
 
-        env->hstatus = hstatus;
+        qatomic_set(&env->hstatus, hstatus);
 
         if (prev_virt) {
             riscv_cpu_swap_hypervisor_regs(env);
