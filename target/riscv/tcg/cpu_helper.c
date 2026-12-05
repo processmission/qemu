@@ -18,6 +18,7 @@
  */
 
 #include "qemu/osdep.h"
+#include "qemu/atomic.h"
 #include "qemu/log.h"
 #include "qemu/main-loop.h"
 #include "cpu.h"
@@ -433,8 +434,9 @@ static int riscv_cpu_local_irq_pending(CPURISCVState *env)
             return RISCV_EXCP_NONE;
         }
 
-        if (env->rnmip) {
-            return ctz64(env->rnmip); /* since non-zero */
+        uint64_t rnmip = qatomic_read(&env->rnmip);
+        if (rnmip) {
+            return ctz64(rnmip); /* since non-zero */
         }
     }
 
@@ -463,7 +465,7 @@ static int riscv_cpu_local_irq_pending(CPURISCVState *env)
     }
 
     /* Check for virtual S-mode interrupts. */
-    irqs_f = env->mvip & (env->mvien & ~env->mideleg) & env->sie;
+    irqs_f = qatomic_read(&env->mvip) & (env->mvien & ~env->mideleg) & env->sie;
 
     /* Check HS-mode interrupts */
     irqs =  ((pending & env->mideleg & ~env->hideleg) | irqs_f) & -hsie;
@@ -473,7 +475,8 @@ static int riscv_cpu_local_irq_pending(CPURISCVState *env)
     }
 
     /* Check for virtual VS-mode interrupts. */
-    irqs_f_vs = env->hvip & env->hvien & ~env->hideleg & env->vsie;
+    irqs_f_vs = qatomic_read(&env->hvip) & env->hvien & ~env->hideleg &
+                env->vsie;
 
     /* Check VS-mode interrupts */
     irq_delegated = pending & env->mideleg & env->hideleg;
@@ -634,10 +637,10 @@ void riscv_cpu_set_rnmi(RISCVCPU *cpu, uint32_t irq, bool level)
     }
 
     if (level) {
-        env->rnmip |= 1 << irq;
+        qatomic_set(&env->rnmip, env->rnmip | (1ULL << irq));
         cpu_interrupt(cs, CPU_INTERRUPT_RNMI);
     } else {
-        env->rnmip &= ~(1 << irq);
+        qatomic_set(&env->rnmip, env->rnmip & ~(1ULL << irq));
         cpu_reset_interrupt(cs, CPU_INTERRUPT_RNMI);
     }
 
@@ -653,16 +656,18 @@ void riscv_cpu_interrupt(CPURISCVState *env)
 
     BQL_LOCK_GUARD();
 
-    gein = get_field(env->hstatus, HSTATUS_VGEIN);
-    vsgein = (env->hgeip & (1ULL << gein)) ? MIP_VSEIP : 0;
-    vstip = env->vstime_irq ? MIP_VSTIP : 0;
-    irqf_s = env->mvien & ~env->mideleg & env->mvip & env->sie;
+    gein = get_field(qatomic_read(&env->hstatus), HSTATUS_VGEIN);
+    vsgein = (qatomic_read(&env->hgeip) & (1ULL << gein)) ? MIP_VSEIP : 0;
+    vstip = qatomic_read(&env->vstime_irq) ? MIP_VSTIP : 0;
+    irqf_s = qatomic_read(&env->mvien) & ~qatomic_read(&env->mideleg) &
+             qatomic_read(&env->mvip) & qatomic_read(&env->sie);
 
-    if (env->virt_enabled) {
-        irqf_vs = env->hvien & ~env->hideleg & env->hvip & env->vsie;
+    if (qatomic_read(&env->virt_enabled)) {
+        irqf_vs = qatomic_read(&env->hvien) & ~qatomic_read(&env->hideleg) &
+                  qatomic_read(&env->hvip) & qatomic_read(&env->vsie);
     }
 
-    if (env->mip | vsgein | vstip | irqf_s | irqf_vs) {
+    if (qatomic_read(&env->mip) | vsgein | vstip | irqf_s | irqf_vs) {
         cpu_interrupt(cs, CPU_INTERRUPT_HARD);
     } else {
         cpu_reset_interrupt(cs, CPU_INTERRUPT_HARD);
@@ -671,14 +676,15 @@ void riscv_cpu_interrupt(CPURISCVState *env)
 
 uint64_t riscv_cpu_update_mip(CPURISCVState *env, uint64_t mask, uint64_t value)
 {
-    uint64_t old = env->mip;
+    uint64_t old;
 
     /* No need to update mip for VSTIP */
-    mask = ((mask == MIP_VSTIP) && env->vstime_irq) ? 0 : mask;
+    mask = ((mask == MIP_VSTIP) && qatomic_read(&env->vstime_irq)) ? 0 : mask;
 
     BQL_LOCK_GUARD();
 
-    env->mip = (env->mip & ~mask) | (value & mask);
+    old = qatomic_read(&env->mip);
+    qatomic_set_mb(&env->mip, (old & ~mask) | (value & mask));
 
     riscv_cpu_interrupt(env);
 
@@ -967,7 +973,7 @@ void riscv_cpu_set_mode(CPURISCVState *env, privilege_mode_t newpriv,
         /* Flush the TLB on all virt mode changes. */
         if (env->virt_enabled != virt_en) {
             tlb_flush(env_cpu(env));
-            env->virt_enabled = virt_en;
+            qatomic_set(&env->virt_enabled, virt_en);
             /*
              * Virtual VS interrupts are only active when V=1, so re-evaluate
              * CPU_INTERRUPT_HARD across both transitions.
@@ -2164,10 +2170,11 @@ void riscv_cpu_do_interrupt(CPUState *cs)
     bool async = !!(cs->exception_index & RISCV_EXCP_INT_FLAG);
     target_ulong cause = cs->exception_index & RISCV_EXCP_INT_MASK;
     uint64_t deleg = async ? env->mideleg : env->medeleg;
+    uint64_t mip = qatomic_read(&env->mip);
     bool s_injected = env->mvip & (1ULL << cause) & env->mvien &&
-        !(env->mip & (1ULL << cause));
+        !(mip & (1ULL << cause));
     bool vs_injected = env->hvip & (1ULL << cause) & env->hvien &&
-        !(env->mip & (1ULL << cause));
+        !(mip & (1ULL << cause));
     bool smode_double_trap = false;
     uint64_t hdeleg = async ? env->hideleg : env->hedeleg;
     const bool prev_virt = env->virt_enabled;
@@ -2318,6 +2325,8 @@ void riscv_cpu_do_interrupt(CPUState *cs)
         }
 
         if (riscv_has_ext(env, RVH)) {
+            uint64_t hstatus = env->hstatus;
+
             if (vsmode_exc) {
                 /* Trap to VS mode */
                 /*
@@ -2332,19 +2341,19 @@ void riscv_cpu_do_interrupt(CPUState *cs)
             } else if (env->virt_enabled) {
                 /* Trap into HS mode, from virt */
                 riscv_cpu_swap_hypervisor_regs(env);
-                env->hstatus = set_field(env->hstatus, HSTATUS_SPVP,
-                                         env->priv);
-                env->hstatus = set_field(env->hstatus, HSTATUS_SPV, true);
+                hstatus = set_field(hstatus, HSTATUS_SPVP, env->priv);
+                hstatus = set_field(hstatus, HSTATUS_SPV, true);
 
                 htval = env->guest_phys_fault_addr;
 
                 virt = false;
             } else {
                 /* Trap into HS mode */
-                env->hstatus = set_field(env->hstatus, HSTATUS_SPV, false);
+                hstatus = set_field(hstatus, HSTATUS_SPV, false);
                 htval = env->guest_phys_fault_addr;
             }
-            env->hstatus = set_field(env->hstatus, HSTATUS_GVA, write_gva);
+            hstatus = set_field(hstatus, HSTATUS_GVA, write_gva);
+            qatomic_set(&env->hstatus, hstatus);
         }
 
         s = env->mstatus;
