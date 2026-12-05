@@ -421,6 +421,24 @@ int riscv_cpu_hviprio_index2irq(int index, int *out_irq, int *out_rdzero)
     return 0;
 }
 
+static bool riscv_cpu_has_hard_irq(CPURISCVState *env)
+{
+    uint64_t gein, vsgein, vstip, irqf_s, irqf_vs = 0;
+
+    gein = get_field(qatomic_read(&env->hstatus), HSTATUS_VGEIN);
+    vsgein = (qatomic_read(&env->hgeip) & (1ULL << gein)) ? MIP_VSEIP : 0;
+    vstip = qatomic_read(&env->vstime_irq) ? MIP_VSTIP : 0;
+    irqf_s = qatomic_read(&env->mvien) & ~qatomic_read(&env->mideleg) &
+             qatomic_read(&env->mvip) & qatomic_read(&env->sie);
+
+    if (qatomic_read(&env->virt_enabled)) {
+        irqf_vs = qatomic_read(&env->hvien) & ~qatomic_read(&env->hideleg) &
+                  qatomic_read(&env->hvip) & qatomic_read(&env->vsie);
+    }
+
+    return (qatomic_read(&env->mip) | vsgein | vstip | irqf_s | irqf_vs) != 0;
+}
+
 static int riscv_cpu_local_irq_pending(CPURISCVState *env)
 {
     uint64_t irqs, pending, mie, hsie, vsie, irqs_f, irqs_f_vs;
@@ -519,6 +537,11 @@ bool riscv_cpu_exec_interrupt(CPUState *cs, int interrupt_request)
             cs->exception_index = RISCV_EXCP_INT_FLAG | interruptno;
             riscv_cpu_do_interrupt(cs);
             return true;
+        }
+
+        if ((interrupt_request & CPU_INTERRUPT_HARD) &&
+            !riscv_cpu_has_hard_irq(env)) {
+            cpu_reset_interrupt(cs, CPU_INTERRUPT_HARD);
         }
     }
     return false;
@@ -651,26 +674,30 @@ void riscv_cpu_set_rnmi(RISCVCPU *cpu, uint32_t irq, bool level)
 
 void riscv_cpu_interrupt(CPURISCVState *env)
 {
-    uint64_t gein, vsgein, vstip, irqf_s, irqf_vs = 0;
     CPUState *cs = env_cpu(env);
 
     BQL_LOCK_GUARD();
 
-    gein = get_field(qatomic_read(&env->hstatus), HSTATUS_VGEIN);
-    vsgein = (qatomic_read(&env->hgeip) & (1ULL << gein)) ? MIP_VSEIP : 0;
-    vstip = qatomic_read(&env->vstime_irq) ? MIP_VSTIP : 0;
-    irqf_s = qatomic_read(&env->mvien) & ~qatomic_read(&env->mideleg) &
-             qatomic_read(&env->mvip) & qatomic_read(&env->sie);
-
-    if (qatomic_read(&env->virt_enabled)) {
-        irqf_vs = qatomic_read(&env->hvien) & ~qatomic_read(&env->hideleg) &
-                  qatomic_read(&env->hvip) & qatomic_read(&env->vsie);
-    }
-
-    if (qatomic_read(&env->mip) | vsgein | vstip | irqf_s | irqf_vs) {
+    if (riscv_cpu_has_hard_irq(env)) {
         cpu_interrupt(cs, CPU_INTERRUPT_HARD);
     } else {
         cpu_reset_interrupt(cs, CPU_INTERRUPT_HARD);
+    }
+}
+
+void riscv_cpu_update_irq_mask(CPURISCVState *env)
+{
+    CPUState *cs = env_cpu(env);
+
+    /*
+     * Ensure CSR enable/delegation updates are visible before checking
+     * pending interrupts (paired with qatomic_set_mb on mip/mvip/hvip).
+     */
+    smp_mb();
+
+    if (riscv_cpu_has_hard_irq(env) ||
+        cpu_test_interrupt(cs, CPU_INTERRUPT_HARD)) {
+        riscv_cpu_interrupt(env);
     }
 }
 
@@ -978,7 +1005,7 @@ void riscv_cpu_set_mode(CPURISCVState *env, privilege_mode_t newpriv,
              * Virtual VS interrupts are only active when V=1, so re-evaluate
              * CPU_INTERRUPT_HARD across both transitions.
              */
-            riscv_cpu_interrupt(env);
+            riscv_cpu_update_irq_mask(env);
         }
     }
 }
