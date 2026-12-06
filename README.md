@@ -39,6 +39,7 @@ The table below is the current map of machine models covered by this tree.
 | RISC-V | [`k230-canmv`](docs/system/riscv/k230-canmv.rst) | ✅ | ✅ | PM |
 | RISC-V | [`k3-pico-itx`](docs/system/riscv/spacemit-k3.rst) | ✅ | ✅ | PM |
 | RISC-V | [`milkv-duo`](docs/system/riscv/milkv-duo.rst) | ✅ | ✅ | UP |
+| RISC-V | [`musepi-pro`](docs/system/riscv/spacemit-k1.rst) | ✅ | ✅ | PM |
 | RISC-V | [`riscv-server-ref`](docs/system/riscv/riscv-server-ref.rst) | ✅ | ✅ | UP |
 | ARM | [`ardep-v2`](docs/system/arm/stm32g474.rst) | ✅ | ✅ | PM |
 | ARM | [`ax650x-pyramid`](docs/system/arm/ax650x-pyramid.rst) | ✅ | — | PM |
