@@ -95,7 +95,6 @@ typedef struct RK3588BoardConfig {
 #include "hw/ssi/rk806.h"
 #include "hw/ssi/rockchip_sfc.h"
 #include "hw/ssi/rockchip_spi.h"
-#include "hw/misc/rk3588_pl330.h"
 #include "hw/ssi/rockchip_sfc.h"
 #include "hw/timer/rockchip_stimer.h"
 #include "hw/usb/rk3588_usb2_host.h"
@@ -414,7 +413,6 @@ enum {
     RK3588_SARADC,
     RK3588_SPI2,
     RK3588_I2C6,
-    RK3588_DMAC1,
     RK3588_RNG_MMIO,
 };
 
@@ -508,7 +506,6 @@ static const MemMapEntry rk3588_memmap[] = {
     [RK3588_SARADC] =       { 0xfec10000, 0x00010000 },
     [RK3588_SPI2] =         { 0xfeb20000, ROCKCHIP_SPI_MMIO_SIZE },
     [RK3588_I2C6] =         { 0xfec80000, 0x00001000 },
-    [RK3588_DMAC1] =        { 0xfea10000, RK3588_PL330_MMIO_SIZE },
     [RK3588_RNG_MMIO] =     { 0xfe378000, RK3588_RNG_MMIO_SIZE },
 };
 
@@ -570,7 +567,6 @@ enum {
     RK3588_TSADC_SPI = 397,
     RK3588_SPI2_SPI = 328,
     RK3588_I2C6_SPI = 323,
-    RK3588_DMAC1_SPI = 86,
     RK3588_RNG_SPI = 400,
 };
 
@@ -3291,10 +3287,6 @@ static void rk3588_attach_rtc(RK3588MachineState *s)
 
 /* TRNGv1: seeds the kernel CRNG so getrandom() does not block. */
 
-/*
- * DMAC1 stub: lets the kernel's pl330 driver bind and register the DT
- * DMA provider so spi-rockchip's dma_request_chan() does not defer.
- */
 
 
 static void rk3588_init(MachineState *machine)

@@ -71,6 +71,8 @@ The ``rock-5b`` machine supports the following devices:
 * I2C0 through I2C8 using the reusable ``rk3x-i2c`` controller, with
   stable child buses named ``i2c0-bus`` through ``i2c8-bus``
 * RK3588 IOC windows with HIWORD writes and GPIO/PWM pin multiplexing
+* DMAC0 through DMAC2 using the ARM PrimeCell ``pl330`` DMA controller
+  (8 channels, 32 peripheral requests, 16 events, 0x4000 AMBA ID alias)
 * Clock and reset unit (CRU); clock, soft-reset and vendor reset-status
   registers are modeled as storage registers with the Rockchip high-word
   write mask, including the reset read-back used by real firmware
@@ -364,6 +366,44 @@ FIFO boundaries.
 The table describes the physical board wiring.  The default ``rock-5b``
 machine creates the controller buses but does not automatically instantiate
 the regulators or other devices connected to them.
+
+.. list-table:: PL330 DMAC
+   :header-rows: 1
+   :widths: 10 14 14 42 20
+
+   * - Controller
+     - Window
+     - IRQs (event / abort)
+     - Notes
+     - Model
+   * - DMAC0
+     - ``0xfea10000``
+     - 86 / 87
+     - 0x4000 AMBA window (0x1000 register bank aliased at +0x3000)
+     - ``pl330``
+   * - DMAC1
+     - ``0xfea30000``
+     - 88 / 89
+     - 0x4000 AMBA window (0x1000 register bank aliased at +0x3000)
+     - ``pl330``
+   * - DMAC2
+     - ``0xfed10000``
+     - 90 / 91
+     - 0x4000 AMBA window (0x1000 register bank aliased at +0x3000)
+     - ``pl330``
+
+Each DMAC is exposed as a QOM child ``dmac0`` through ``dmac2`` below
+``/machine/soc``.  Every controller is configured with 8 channels, 32
+peripheral request lines, 16 event-interrupt resources (all OR-ed into the
+controller's event SPI), and non-secure event/peripheral permissions
+(``INS=0xffff``, ``PNS=0xffffffff``) so both secure and non-secure memory-to-
+memory programs execute cleanly.  Peripheral hardware DMA handshake lines
+from other SoC devices are not wired yet.
+
+From an ``aarch64-softmmu`` build directory, the DMAC test is run with::
+
+  ninja tests/qtest/rk3588-dmac-test
+  QTEST_QEMU_BINARY=./qemu-system-aarch64 ./tests/qtest/rk3588-dmac-test
 
 .. list-table:: SPI
    :header-rows: 1
