@@ -88,6 +88,46 @@ The controller advertises a 52 MHz base clock, four-bit 3.3 V operation,
 SD High Speed (up to 50 MHz), and ADMA2.  It does not advertise 1.8 V
 signaling or UHS modes.
 
+Contiguous DDR variant
+----------------------
+
+The ``k3-pico-itx-ddr`` machine uses the same CPU topology and peripheral
+models as ``k3-pico-itx`` and maps a single 8 GiB RAM region starting at
+``0x100000000``. The RAM size is fixed, with ``-m 8G`` supplied by default.
+
+OpenSBI is loaded at the DDR base. The first 32 MiB are used as the
+firmware loading window, and kernel and initrd payloads start at or above
+``0x102000000``.
+
+The external DTB must describe the full 8 GiB DDR region. With two address
+cells and two size cells, the memory node is:
+
+.. code-block:: dts
+
+   memory@100000000 {
+       device_type = "memory";
+       reg = <0x1 0x00000000 0x2 0x00000000>;
+   };
+
+The DTB must also provide the K3 CPU topology and platform devices required
+by OpenSBI and the guest operating system.
+
+The following example boots a Zephyr ELF image using the bundled OpenSBI
+firmware and a corresponding K3 device tree:
+
+.. code-block:: bash
+
+   $ qemu-system-riscv64 \
+       -machine k3-pico-itx-ddr \
+       -m 8G \
+       -bios default \
+       -kernel zephyr.elf \
+       -dtb k3-pico-itx-ddr-8g.dtb \
+       -nographic -no-reboot
+
+The original ``k3-pico-itx`` machine retains its existing memory layout
+and DTB requirements.
+
 Limitations
 -----------
 
