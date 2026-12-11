@@ -90,5 +90,7 @@ int main(int argc, char **argv)
     qtest_add_data_func("/rknpu-difftest/matmul", "matmul", test_fixture);
     qtest_add_data_func("/rknpu-difftest/dpu-add", "dpu-add",
                         test_fixture);
+    qtest_add_data_func("/rknpu-difftest/w4a4", "w4a4", test_fixture);
+    qtest_add_data_func("/rknpu-difftest/w4a8", "w4a8", test_fixture);
     return g_test_run();
 }

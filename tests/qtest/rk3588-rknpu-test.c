@@ -2185,6 +2185,209 @@ static void rk3588_rknn_assert_pc(QTestState *qts, uint32_t task_status,
                     raw_status);
 }
 
+static void rk3588_rknn_make_int4_regcmd(uint64_t commands[])
+{
+    unsigned int width = 3;
+    unsigned int height = 1;
+    unsigned int m = width * height;
+
+    rk3588_rknn_make_matmul_regcmd(commands, true);
+#define PATCH_I4(target, reg, value) \
+    rk3588_rknn_patch_regcmd(commands, RK3588_RKNN_MATMUL_COMMANDS, \
+                             target, reg, value)
+    PATCH_I4(0x0201, 0x100c, 0x360);
+    PATCH_I4(0x0201, 0x1020, (width << 16) | height);
+    PATCH_I4(0x0201, 0x1028, width);
+    PATCH_I4(0x0201, 0x102c, m);
+    PATCH_I4(0x0201, 0x1030, 64 * 64 / 2);
+    PATCH_I4(0x0201, 0x1034, 64 / 2);
+    PATCH_I4(0x0201, 0x1038, 0x01010040);
+    PATCH_I4(0x0201, 0x107c, 4 * m);
+    PATCH_I4(0x0201, 0x1080, (-3 * m) & 0xfffffff);
+    PATCH_I4(0x0201, 0x1084, (width << 16) | height);
+    PATCH_I4(0x0801, 0x3010, 0x601);
+    PATCH_I4(0x0801, 0x3014, ((height - 1) << 16) | (width - 1));
+    PATCH_I4(0x0801, 0x3018, 63);
+    PATCH_I4(0x1001, 0x4010, 0x38000006);
+    PATCH_I4(0x1001, 0x4024, 16 * m);
+    PATCH_I4(0x1001, 0x4030, m - 1);
+    PATCH_I4(0x1001, 0x4034, 0);
+    PATCH_I4(0x1001, 0x403c, (63 << 16) | 63);
+    PATCH_I4(0x1001, 0x4050, 0x7fe);
+    PATCH_I4(0x1001, 0x4058, 63);
+    PATCH_I4(0x1001, 0x405c, m - 1);
+    PATCH_I4(0x1001, 0x4084, 1);
+    PATCH_I4(0x1001, 0x40c0, 128 * m);
+#undef PATCH_I4
+}
+
+static void test_rk3588_rknpu_int4_convolution(void)
+{
+    /* 3x2 convolution, stride 2, left padding 1, all K32 lanes active. */
+    static const uint8_t pixels[] = { 1, 2, 3, 4, 7, 1, 2, 3, 4, 7 };
+    static const int sums[] = { 192, 576, 704 };
+    static const struct { uint32_t target, reg, value; } regs[] = {
+        { 0x0201, 0x1014, 10 },
+        { 0x0201, 0x1020, (5 << 16) | 2 },
+        { 0x0201, 0x1024, (16 << 16) | 32 }, /* valid K does not mask lanes */
+        { 0x0201, 0x1030, 6 * 64 * 16 },
+        { 0x0201, 0x1034, 6 * 16 },
+        { 0x0201, 0x1038, 0x03020040 },
+        { 0x0201, 0x1044, 2 }, /* two CBUF entries per five-pixel row */
+        { 0x0201, 0x1068, 0x10 },
+        { 0x0201, 0x107c, 20 },
+        { 0x0201, 0x1080, (-10) & 0xfffffff },
+        { 0x0201, 0x1084, (5 << 16) | 2 },
+        { 0x0201, 0x1088, 32 },
+        { 0x1001, 0x4050, 0x7ee }, /* write four N8 groups per N64 block */
+        { 0x1001, 0x4070, 0x20380 }, /* EW register addition */
+    };
+    uint64_t commands[RK3588_RKNN_MATMUL_COMMANDS];
+    uint8_t input[10 * 16], weights[6 * 64 * 16];
+    uint16_t output[3 * 64];
+    QTestState *qts = rk3588_qtest_start_rknpu();
+
+    rk3588_rknn_prepare_matmul(qts, true, 0xa5);
+    rk3588_rknn_make_int4_regcmd(commands);
+    for (size_t i = 0; i < ARRAY_SIZE(regs); i++) {
+        rk3588_rknn_patch_regcmd(commands, ARRAY_SIZE(commands),
+                                 regs[i].target, regs[i].reg, regs[i].value);
+    }
+    for (unsigned int i = 0; i < 8; i++) {
+        rk3588_rknn_patch_regcmd(commands, ARRAY_SIZE(commands),
+                                 0x1001, 0x4090 + i * 4, 5 + i);
+    }
+    for (size_t x = 0; x < ARRAY_SIZE(pixels); x++) {
+        memset(input + x * 16, pixels[x] * 17, 16);
+    }
+    memset(weights, 0x11, sizeof(weights));
+    qtest_memwrite(qts, RK3588_RKNN_MATMUL_REGCMD_ADDR,
+                   commands, sizeof(commands));
+    qtest_memwrite(qts, RK3588_RKNN_MATMUL_INPUT_ADDR, input, sizeof(input));
+    qtest_memwrite(qts, RK3588_RKNN_MATMUL_WEIGHT_ADDR,
+                   weights, sizeof(weights));
+    rk3588_rknn_run_matmul(qts);
+    g_assert_cmphex(rk3588_rknn_read_pc(qts, RKNN_PC_TASK_STATUS), ==,
+                    RKNN_TASK_STATUS_SUCCESS);
+    qtest_memread(qts, RK3588_RKNN_MATMUL_OUTPUT_ADDR0 + 0x800,
+                  output, sizeof(output));
+    for (unsigned int x = 0; x < ARRAY_SIZE(sums); x++) {
+        for (unsigned int n = 0; n < 64; n++) {
+            unsigned int index = (n / 8 * 3 + x) * 8 + n % 8;
+            int expected = n < 32 ? sums[x] + 5 + n / 8 : (int16_t)0xa5a5;
+
+            g_assert_cmpint((int16_t)le16_to_cpu(output[index]), ==, expected);
+        }
+    }
+    qtest_quit(qts);
+}
+
+static void test_rk3588_rknpu_int4_output_conversion(void)
+{
+    /* Hardware probes: signed scale, rounding, offset order and saturation. */
+    static const struct {
+        int input, weight, scale, offset;
+        uint32_t shift;
+        int clip, expected;
+        bool single;
+    } cases[] = {
+        { -8, -8, 16, 0, 0, 0, 32767, false },
+        { -8, 7, 16, 0, 0, 0, -32768, false },
+        { -3, 1, -3, 1, 1, 0, 6, true },
+        { 1, 1, 1, 1, 1, 0, 2, true },
+        { -5, 1, 1, 0, 0, 1, -2, true },
+        { 3, 1, 1, 0, 0, 1, 2, true },
+        { 3, 1, 3, 5, BIT(31), 0, 24, true },
+        { -3, 1, 3, 5, BIT(31), 0, 6, true },
+        { 1, 1, 1, 0, BIT(30) | 1, 0, 1, true },
+        { -5, 1, 1, 0, BIT(30) | 1, 0, -3, true },
+    };
+    QTestState *qts = rk3588_qtest_start_rknpu();
+
+    for (size_t i = 0; i < ARRAY_SIZE(cases); i++) {
+        uint64_t commands[RK3588_RKNN_MATMUL_COMMANDS];
+        uint8_t input[3 * 64 / 2], weights[64 * 64 / 2];
+        uint16_t output[3 * 64];
+
+        rk3588_rknpu_reset_fixture(qts);
+        rk3588_rknn_prepare_matmul(qts, true, 0xa5);
+        rk3588_rknn_make_int4_regcmd(commands);
+        rk3588_rknn_patch_regcmd(commands, ARRAY_SIZE(commands),
+                                 0x0801, 0x301c, cases[i].clip);
+        rk3588_rknn_patch_regcmd(commands, ARRAY_SIZE(commands),
+                                 0x1001, 0x4080, cases[i].offset);
+        rk3588_rknn_patch_regcmd(commands, ARRAY_SIZE(commands),
+                                 0x1001, 0x4084, (uint16_t)cases[i].scale);
+        rk3588_rknn_patch_regcmd(commands, ARRAY_SIZE(commands),
+                                 0x1001, 0x4088, cases[i].shift);
+        memset(input, (cases[i].input & 15) * 17, sizeof(input));
+        if (cases[i].single) {
+            memset(input, 0, sizeof(input));
+            for (int row = 0; row < 3; row++) {
+                input[row * 16] = (cases[i].input & 15) << 4;
+            }
+        }
+        memset(weights, (cases[i].weight & 15) * 17, sizeof(weights));
+        qtest_memwrite(qts, RK3588_RKNN_MATMUL_REGCMD_ADDR,
+                       commands, sizeof(commands));
+        qtest_memwrite(qts, RK3588_RKNN_MATMUL_INPUT_ADDR,
+                       input, sizeof(input));
+        qtest_memwrite(qts, RK3588_RKNN_MATMUL_WEIGHT_ADDR,
+                       weights, sizeof(weights));
+        rk3588_rknn_run_matmul(qts);
+        g_assert_cmphex(rk3588_rknn_read_pc(qts, RKNN_PC_TASK_STATUS), ==,
+                        RKNN_TASK_STATUS_SUCCESS);
+        qtest_memread(qts, RK3588_RKNN_MATMUL_OUTPUT_ADDR0 + 0x800,
+                      output, sizeof(output));
+        for (size_t j = 0; j < ARRAY_SIZE(output); j++) {
+            g_assert_cmpint((int16_t)le16_to_cpu(output[j]), ==,
+                            cases[i].expected);
+        }
+    }
+    qtest_quit(qts);
+}
+
+static void test_rk3588_rknpu_int4_errors_reset(void)
+{
+    static const struct { uint32_t target, reg, value; } mutations[] = {
+        { 0x0801, 0x3010, 0x200 },      /* mismatched CORE precision */
+        { 0x1001, 0x4024, 0 },          /* invalid output stride */
+        { 0x0201, 0x1070, 0xfffffff0 }, /* input address wrap */
+        { 0x1001, 0x4020, 0xfffffff0 }, /* output address wrap */
+    };
+    QTestState *qts = rk3588_qtest_start_rknpu();
+
+    for (size_t i = 0; i <= ARRAY_SIZE(mutations); i++) {
+        uint64_t commands[RK3588_RKNN_MATMUL_COMMANDS];
+        uint8_t output[3 * 64 * 2], expected[sizeof(output)];
+
+        rk3588_rknpu_reset_fixture(qts);
+        rk3588_rknn_prepare_matmul(qts, true, 0xa5);
+        rk3588_rknn_make_int4_regcmd(commands);
+        if (i < ARRAY_SIZE(mutations)) {
+            rk3588_rknn_patch_regcmd(commands, ARRAY_SIZE(commands),
+                                     mutations[i].target, mutations[i].reg,
+                                     mutations[i].value);
+        }
+        qtest_memwrite(qts, RK3588_RKNN_MATMUL_REGCMD_ADDR,
+                       commands, sizeof(commands));
+        if (i == ARRAY_SIZE(mutations)) {
+            rk3588_rknn_start_matmul(qts);
+            rk3588_rknpu_reset_fixture(qts);
+            qtest_clock_step(qts, RKNN_COMPLETE_DELAY_NS);
+            rk3588_rknn_assert_pc(qts, 0, 0);
+        } else {
+            rk3588_rknn_run_matmul(qts);
+            rk3588_rknn_assert_pc(qts, RKNN_TASK_STATUS_FETCH_ERROR | 1, 0);
+        }
+        qtest_memread(qts, RK3588_RKNN_MATMUL_OUTPUT_ADDR0 + 0x800,
+                      output, sizeof(output));
+        memset(expected, 0xa5, sizeof(expected));
+        g_assert_cmpmem(output, sizeof(output), expected, sizeof(expected));
+    }
+    qtest_quit(qts);
+}
+
 static void test_rk3588_rknpu_dpu_rdma_int8_to_fp16(void)
 {
     uint64_t commands[RK3588_RKNN_DPU_RDMA_FP16_COMMANDS];
@@ -10708,5 +10911,11 @@ int main(int argc, char **argv)
     qtest_add_func("/rk3588/rknpu-dpu-rdma-fp16-reshape",
                    test_rk3588_rknpu_dpu_rdma_fp16_reshape);
 
+    qtest_add_func("/rk3588/rknpu-int4-convolution",
+                   test_rk3588_rknpu_int4_convolution);
+    qtest_add_func("/rk3588/rknpu-int4-output-conversion",
+                   test_rk3588_rknpu_int4_output_conversion);
+    qtest_add_func("/rk3588/rknpu-int4-errors-reset",
+                   test_rk3588_rknpu_int4_errors_reset);
     return g_test_run();
 }

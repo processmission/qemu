@@ -54,6 +54,7 @@ typedef struct RockchipRKNNSocConfig {
 #define ROCKCHIP_RKNN_REGCMD_DOMAIN_COUNT 7
 #define ROCKCHIP_RKNN_PRESENT_R_MAX 32
 #define ROCKCHIP_RKNN_CORE_COUNT 3
+#define ROCKCHIP_RKNN_CBUF_SIZE (12 * 32768)
 #define ROCKCHIP_RKNN_AMOUNT_WINDOW_OFFSET 0x8000
 #define ROCKCHIP_RKNN_AMOUNT_COUNTERS 3
 #define ROCKCHIP_RKNN_PENDING_WRITE_R_MAX \
@@ -126,6 +127,7 @@ struct RockchipRKNNCoreState {
     MemoryRegion global_reg_array;
     RockchipRKNNRegisterFile slave_file;
     RockchipRKNNRegisterFile pending_file;
+    uint8_t cbuf[ROCKCHIP_RKNN_CBUF_SIZE];
     uint32_t pending_register_writes[ROCKCHIP_RKNN_PENDING_WRITE_R_MAX];
 
     QEMUTimer complete_timer;
