@@ -56,6 +56,8 @@ REG32(PPU_RDMA_S_POINTER, 0x0004)
 #define ROCKCHIP_RKNN_PC_VERSION 0x46495245
 #define ROCKCHIP_RKNN_PC_VERSION_NUM 0x00000000
 #define ROCKCHIP_RKNN_DPU_INTERRUPT_BITS 0x00000300
+#define ROCKCHIP_RKNN_DPU_BANK0_INTERRUPT BIT(8)
+#define ROCKCHIP_RKNN_DPU_BANK1_INTERRUPT BIT(9)
 #define ROCKCHIP_RKNN_PIPELINE_BANK0_INTERRUPT 0x000002aa
 #define ROCKCHIP_RKNN_PIPELINE_BANK1_INTERRUPT 0x00000155
 #define ROCKCHIP_RKNN_INTERRUPT_VALID_BITS 0x0001ffff
@@ -8205,11 +8207,13 @@ static void rockchip_rknn_complete(void *opaque)
     bool task_finished = false;
     bool completed_success;
     bool final_pipeline_attempted;
+    bool final_dpu_rdma_attempted;
     bool final_ppu_attempted;
     bool final_ppu_success;
     bool ppu_stage_attempted;
     bool depthwise_stage_attempted;
     unsigned int final_ppu_bank;
+    unsigned int final_dpu_bank;
     uint32_t dma_error_bits;
 
     if (s->pending_task_index < s->pending_task_count &&
@@ -8328,6 +8332,11 @@ static void rockchip_rknn_complete(void *opaque)
         !s->pending_execution_error && task_finished &&
         s->pending_task_count;
     final_pipeline_attempted = s->pending_final_pipeline_attempted;
+    final_dpu_rdma_attempted = s->pending_pipeline_decoded &&
+        s->pending_pipeline->enabled_blocks ==
+        (ROCKCHIP_RKNN_BLOCK_DPU | ROCKCHIP_RKNN_BLOCK_DPU_RDMA);
+    final_dpu_bank =
+        s->pending_domain_runtime[ROCKCHIP_RKNN_DOMAIN_DPU].executor_bank;
     final_ppu_attempted = s->pending_final_ppu_attempted;
     final_ppu_success = s->pending_final_ppu_success;
     ppu_stage_attempted = s->pending_ppu_stage_attempted;
@@ -8364,6 +8373,10 @@ static void rockchip_rknn_complete(void *opaque)
                 s->domain_runtime[ROCKCHIP_RKNN_DOMAIN_DPU].executor_bank ?
                 ROCKCHIP_RKNN_PIPELINE_BANK1_INTERRUPT :
                 ROCKCHIP_RKNN_PIPELINE_BANK0_INTERRUPT;
+        } else if (final_dpu_rdma_attempted) {
+            interrupt_bits = final_dpu_bank ?
+                ROCKCHIP_RKNN_DPU_BANK1_INTERRUPT :
+                ROCKCHIP_RKNN_DPU_BANK0_INTERRUPT;
         } else if (final_ppu_attempted) {
             interrupt_bits = ROCKCHIP_RKNN_STAGE_RAW_STATUS_BITS;
             if (final_ppu_success) {
