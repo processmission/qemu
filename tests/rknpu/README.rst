@@ -22,8 +22,8 @@ samples from the QEMU source directory::
   meson test -C build qtest-aarch64/rknpu-difftest-test --print-errorlogs
 
 The samples cover FP16 matrix multiplication (``D = A * B``), fused DPU
-addition (``D = A * B + C``), and W4A4/W4A8 Split-K partials. They compare
-tensors and completion registers
+addition (``D = A * B + C``), W4A4/W4A8 Split-K partials, and BF16/TF32
+matrix multiplication. They compare tensors and completion registers
 against recordings from an Orange Pi 5 Plus using vendor rknpu 0.9.6.
 These tests run on the host without a board or guest image.
 
@@ -182,6 +182,36 @@ fixtures::
   sudo python3 capture.py --output /path/to/w4a8 \
       --preload ./capture-rknpu.so -- \
       env PANEL8=1 ./rknpu2-lowbit a8 9 65 65 32
+
+BF16 and TF32 matmul
+~~~~~~~~~~~~~~~~~~~
+
+``rknpu2-float.c`` uses the same library and revision as the low-bit workload.
+Build from ``board/``::
+
+  cc -std=gnu11 -O2 -I/path/to/rknpu2_matmul_open/include \
+      workloads/rknpu2-float.c -L/path/to/rknpu2_matmul_open/build \
+      -Wl,-rpath,/path/to/rknpu2_matmul_open/build \
+      -lrk_npu_matmul -o rknpu2-float
+
+The arguments are ``bf16|tf32 DIRECTORY M N K LAYOUT``. Layout 0 selects
+ordinary rows and layout 1 selects native atoms. These commands reproduce
+the checked-in fixtures and write ``checks.json`` for export::
+
+  sudo python3 capture.py --output /path/to/bf16 \
+      --preload ./capture-rknpu.so -- \
+      ./rknpu2-float bf16 /path/to/bf16 5 33 65 0
+  sudo python3 capture.py --output /path/to/tf32 \
+      --preload ./capture-rknpu.so -- \
+      ./rknpu2-float tf32 /path/to/tf32 3 17 33 1
+
+The inputs use exact binary fractions and the samples compare output bits
+exactly. For boundary probes, use M=16, N=32, K=32, layout 1 and pass
+``env PROBE=1`` before the program for signed zero, subnormal, extreme and
+special values; ``PROBE=2`` checks half-way rounding and ``PROBE=3`` checks
+overflow.
+CBUF reuse and NaN probes must capture the preceding submissions that
+initialize their state; a device reset retains CBUF contents.
 
 RKNN Runtime
 ~~~~~~~~~~~~
