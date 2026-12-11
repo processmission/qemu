@@ -1018,6 +1018,18 @@ rather than being interpreted as a known workload profile.  Host-memory and
 work limits bound functional execution so malformed guest jobs cannot block or
 exhaust QEMU.
 
+RKNPU differential testing
+~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+The tools in ``tests/rknpu/`` capture NPU operations on an RK3588 board and
+replay them through qtest to compare QEMU's results with hardware. Capture
+supports the vendor rknpu and mainline Rocket drivers. The checked-in samples
+cover FP16 matrix multiplication and DPU addition::
+
+  meson test -C build qtest-aarch64/rknpu-difftest-test --print-errorlogs
+
+See ``tests/rknpu/README.rst`` for capture, replay and new sample instructions.
+
 Common IP boundaries
 ~~~~~~~~~~~~~~~~~~~~
 
