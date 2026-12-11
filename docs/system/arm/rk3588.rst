@@ -1029,14 +1029,16 @@ The functional backend is register-driven and does not identify model names,
 task numbers, or fixed tensor shapes.  The implemented subset covers INT8 and
 FP16 CNA/CORE/DPU pipelines for matrix multiplication and direct or depthwise
 convolution, DPU-RDMA data movement and arithmetic, conversion and LUT stages,
-and PPU identity and max-pooling operations.  Tensor dimensions, strides,
-valid and storage channels, layouts, and DMA addresses are decoded from the
-submitted register state.
+and PPU identity and max-pooling operations.  Signed INT4 supports W4A4/W4A8
+matrix multiplication and dense convolution with INT16 output.  Tensor
+dimensions, strides, valid and storage channels, layouts, and DMA addresses
+are decoded from the submitted register state.
 
 The model has been exercised with unmodified ``rocket`` and vendor ``rknpu``
 drivers and with RKNN Runtime workloads.  This validates the implemented
 formats and stage combinations, but does not imply complete RK3588 NPU or
-model coverage.  Unsupported active controls and layouts fail explicitly
+model coverage.  CBUF reuse is modeled for resident INT4 feature data.
+Unsupported active controls and layouts fail explicitly
 rather than being interpreted as a known workload profile.  Host-memory and
 work limits bound functional execution so malformed guest jobs cannot block or
 exhaust QEMU.
