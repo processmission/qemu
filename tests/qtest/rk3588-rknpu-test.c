@@ -209,8 +209,8 @@
 #define RKNN_POINTER 0x0004
 #define RKNN_PC_OPERATION_ENABLE_OP_EN 0x00000001
 #define RKNN_DPU_INTERRUPT_BITS 0x00000300
-#define RKNN_DPU_BANK0_INTERRUPT 0x00000200
-#define RKNN_DPU_BANK1_INTERRUPT 0x00000100
+#define RKNN_DPU_BANK0_INTERRUPT BIT(8)
+#define RKNN_DPU_BANK1_INTERRUPT BIT(9)
 #define RKNN_PIPELINE_BANK0_INTERRUPT 0x000002aa
 #define RKNN_PIPELINE_BANK1_INTERRUPT 0x00000155
 #define RKNN_PC_INTERRUPT_VALID_BITS 0x0001ffff
@@ -1493,7 +1493,7 @@ static void test_rk3588_rknpu_fp16_compact_large_broadcast(void)
                                   STORAGE_OUTPUTS - 1);
     rk3588_rknn_patch_fp16_regcmd(commands, 0x1001, 0x400c, 0x1e4);
     rk3588_rknn_patch_fp16_regcmd(commands, 0x1001, 0x4020, output_iova);
-    rk3588_rknn_patch_fp16_regcmd(commands, 0x1001, 0x4024, 0);
+    rk3588_rknn_patch_fp16_regcmd(commands, 0x1001, 0x4024, 16);
     rk3588_rknn_patch_fp16_regcmd(commands, 0x1001, 0x4030, 0);
     rk3588_rknn_patch_fp16_regcmd(commands, 0x1001, 0x4034, 0);
     rk3588_rknn_patch_fp16_regcmd(
@@ -2246,7 +2246,7 @@ static void test_rk3588_rknpu_dpu_rdma_int8_to_fp16(void)
         }
     }
     rk3588_rknn_assert_pc(qts, RKNN_TASK_STATUS_SUCCESS,
-                             RKNN_DPU_INTERRUPT_BITS);
+                             RKNN_DPU_BANK0_INTERRUPT);
 
     qtest_quit(qts);
 }
@@ -2603,7 +2603,7 @@ static void test_rk3588_rknpu_dpu_rdma_int8_binary(void)
     g_assert_cmphex(qtest_readb(
         qts, RK3588_RKNN_MATMUL_OUTPUT_ADDR0 + 0x800), ==, 0xa5);
     g_assert_cmphex(rk3588_rknn_read_pc(qts, RKNN_PC_INTERRUPT_RAW_STATUS), ==,
-                    RKNN_DPU_INTERRUPT_BITS | RKNN_DMA_READ_ERROR);
+                    RKNN_DPU_BANK0_INTERRUPT | RKNN_DMA_READ_ERROR);
     qtest_quit(qts);
 }
 
@@ -2710,7 +2710,7 @@ static void test_rk3588_rknpu_dpu_rdma_int16_unpool_odd_height(void)
         }
     }
     rk3588_rknn_assert_pc(qts, RKNN_TASK_STATUS_SUCCESS,
-                             RKNN_DPU_INTERRUPT_BITS);
+                             RKNN_DPU_BANK0_INTERRUPT);
     qtest_quit(qts);
 }
 
@@ -2981,7 +2981,7 @@ static void test_rk3588_rknpu_dpu_rdma_int8_to_fp16_iommu(void)
         qts, RK3588_RKNN_MATMUL_OUTPUT_ADDR0 + 0x800), ==,
         rk3588_rknn_half_from_int8(input[0]));
     g_assert_cmphex(rk3588_rknn_read_pc(qts, RKNN_PC_INTERRUPT_RAW_STATUS), ==,
-                    RKNN_DPU_INTERRUPT_BITS);
+                    RKNN_DPU_BANK0_INTERRUPT);
     qtest_quit(qts);
 
     qts = rk3588_qtest_start_rknpu();
@@ -2996,7 +2996,7 @@ static void test_rk3588_rknpu_dpu_rdma_int8_to_fp16_iommu(void)
         g_assert_cmphex(output[index], ==, 0xa5);
     }
     g_assert_cmphex(rk3588_rknn_read_pc(qts, RKNN_PC_INTERRUPT_RAW_STATUS), ==,
-                    RKNN_DPU_INTERRUPT_BITS | RKNN_DMA_READ_ERROR);
+                    RKNN_DPU_BANK0_INTERRUPT | RKNN_DMA_READ_ERROR);
     qtest_quit(qts);
 
     qts = rk3588_qtest_start_rknpu();
@@ -3011,7 +3011,7 @@ static void test_rk3588_rknpu_dpu_rdma_int8_to_fp16_iommu(void)
         g_assert_cmphex(output[index], ==, 0xa5);
     }
     g_assert_cmphex(rk3588_rknn_read_pc(qts, RKNN_PC_INTERRUPT_RAW_STATUS), ==,
-                    RKNN_DPU_INTERRUPT_BITS | RKNN_DMA_WRITE_ERROR);
+                    RKNN_DPU_BANK0_INTERRUPT | RKNN_DMA_WRITE_ERROR);
     qtest_quit(qts);
 }
 
@@ -4055,7 +4055,7 @@ static void test_rk3588_rknpu_matmul(void)
     g_assert_cmphex(rk3588_rknn_read_pc(qts, RKNN_PC_INTERRUPT_RAW_STATUS), ==,
                     RKNN_PIPELINE_BANK1_INTERRUPT);
     g_assert_cmphex(rk3588_rknn_read_pc(qts, RKNN_PC_INTERRUPT_STATUS), ==,
-                    RKNN_DPU_BANK1_INTERRUPT);
+                    RKNN_DPU_BANK0_INTERRUPT);
     g_assert_true(qtest_get_irq(qts, RK3588_RKNN0_SPI));
 
     rk3588_rknn_prepare_matmul(qts, true, 0x5a);
@@ -4498,7 +4498,7 @@ static void test_rk3588_rknpu_matmul_slave(void)
     rk3588_rknn_assert_matmul_output(qts);
     rk3588_rknn_assert_pc(qts, 0x5000, RKNN_PIPELINE_BANK1_INTERRUPT);
     g_assert_cmphex(rk3588_rknn_read_pc(qts, RKNN_PC_INTERRUPT_STATUS), ==,
-                    RKNN_DPU_BANK1_INTERRUPT);
+                    RKNN_DPU_BANK0_INTERRUPT);
     g_assert_cmphex(qtest_readl(qts, RK3588_RKNN0_CNA_BASE +
                                 RKNN_POINTER), ==, 0x0001000e);
     g_assert_cmphex(qtest_readl(qts, RK3588_RKNN0_CORE_BASE +
@@ -4512,7 +4512,7 @@ static void test_rk3588_rknpu_matmul_slave(void)
     rk3588_rknn_assert_matmul_output(qts);
     rk3588_rknn_assert_pc(qts, 0x5000, RKNN_PIPELINE_BANK0_INTERRUPT);
     g_assert_cmphex(rk3588_rknn_read_pc(qts, RKNN_PC_INTERRUPT_STATUS), ==,
-                    RKNN_DPU_BANK0_INTERRUPT);
+                    RKNN_DPU_BANK1_INTERRUPT);
     g_assert_cmphex(qtest_readl(qts, RK3588_RKNN0_CNA_BASE +
                                 RKNN_POINTER), ==, 0x0000000f);
     g_assert_cmphex(qtest_readl(qts, RK3588_RKNN0_CORE_BASE +
