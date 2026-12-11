@@ -1,0 +1,229 @@
+{
+  "format": "rk3588-npu-trace",
+  "version": 1,
+  "initial_state": "reset",
+  "buffers": [
+    {
+      "id": 1,
+      "size": 4096
+    },
+    {
+      "id": 2,
+      "size": 4096
+    },
+    {
+      "id": 3,
+      "size": 4096
+    },
+    {
+      "id": 4,
+      "size": 8192
+    },
+    {
+      "id": 5,
+      "size": 4096
+    }
+  ],
+  "operations": [
+    {
+      "op": "map",
+      "space": 0,
+      "buffer": 1,
+      "offset": 0,
+      "iova": 4294938624,
+      "size": 4096,
+      "permissions": "rw"
+    },
+    {
+      "op": "write-memory",
+      "buffer": 1,
+      "offset": 0,
+      "data": {
+        "file": "data/46dbc41d6b62befd424cca49fd365003bfe7d29d596b47d7ecef7f6f25454635.bin",
+        "size": 4096,
+        "sha256": "46dbc41d6b62befd424cca49fd365003bfe7d29d596b47d7ecef7f6f25454635"
+      }
+    },
+    {
+      "op": "map",
+      "space": 0,
+      "buffer": 2,
+      "offset": 0,
+      "iova": 4294942720,
+      "size": 4096,
+      "permissions": "rw"
+    },
+    {
+      "op": "write-memory",
+      "buffer": 2,
+      "offset": 0,
+      "data": {
+        "file": "data/b6beef9531e7c02b1ed654b392b8fff9c491ed74682f71df446a7be5c93f6750.bin",
+        "size": 4096,
+        "sha256": "b6beef9531e7c02b1ed654b392b8fff9c491ed74682f71df446a7be5c93f6750"
+      }
+    },
+    {
+      "op": "map",
+      "space": 0,
+      "buffer": 3,
+      "offset": 0,
+      "iova": 4294926336,
+      "size": 4096,
+      "permissions": "rw"
+    },
+    {
+      "op": "write-memory",
+      "buffer": 3,
+      "offset": 0,
+      "data": {
+        "file": "data/9160ca94218a1f09a5356a0560d8c6e09b55c763604f96acc3c3a25f7ddaf46b.bin",
+        "size": 4096,
+        "sha256": "9160ca94218a1f09a5356a0560d8c6e09b55c763604f96acc3c3a25f7ddaf46b"
+      }
+    },
+    {
+      "op": "map",
+      "space": 0,
+      "buffer": 4,
+      "offset": 0,
+      "iova": 4294631424,
+      "size": 8192,
+      "permissions": "rw"
+    },
+    {
+      "op": "write-memory",
+      "buffer": 4,
+      "offset": 0,
+      "data": {
+        "file": "data/ce4d8c7c0e4dbf7f92fc01a0cb44fe7e7ff21088ff1cefd8f3681ea7bf84da73.bin",
+        "size": 8192,
+        "sha256": "ce4d8c7c0e4dbf7f92fc01a0cb44fe7e7ff21088ff1cefd8f3681ea7bf84da73"
+      }
+    },
+    {
+      "op": "map",
+      "space": 0,
+      "buffer": 5,
+      "offset": 0,
+      "iova": 4294930432,
+      "size": 4096,
+      "permissions": "rw"
+    },
+    {
+      "op": "write-memory",
+      "buffer": 5,
+      "offset": 0,
+      "data": {
+        "file": "data/f600eca824e84a43f0691b267bd620e462c50da165c5b80e17aecb7a924f1fa8.bin",
+        "size": 4096,
+        "sha256": "f600eca824e84a43f0691b267bd620e462c50da165c5b80e17aecb7a924f1fa8"
+      }
+    },
+    {
+      "op": "set-space",
+      "core": 0,
+      "space": 0
+    },
+    {
+      "op": "write32",
+      "address": 4255842320,
+      "value": 1
+    },
+    {
+      "op": "write32",
+      "address": 4255846404,
+      "value": 14
+    },
+    {
+      "op": "write32",
+      "address": 4255854596,
+      "value": 14
+    },
+    {
+      "op": "write32",
+      "address": 4255842320,
+      "value": 4294938624
+    },
+    {
+      "op": "write32",
+      "address": 4255842324,
+      "value": 55
+    },
+    {
+      "op": "write32",
+      "address": 4255842336,
+      "value": 768
+    },
+    {
+      "op": "write32",
+      "address": 4255842340,
+      "value": 768
+    },
+    {
+      "op": "write32",
+      "address": 4255842352,
+      "value": 28673
+    },
+    {
+      "op": "write32",
+      "address": 4255842356,
+      "value": 0
+    },
+    {
+      "op": "write32",
+      "address": 4255842312,
+      "value": 1
+    },
+    {
+      "op": "write32",
+      "address": 4255842312,
+      "value": 0
+    },
+    {
+      "op": "wait32",
+      "address": 4255842344,
+      "mask": 131071,
+      "value": 256
+    },
+    {
+      "op": "check32",
+      "address": 4255842344,
+      "mask": 131071,
+      "value": 256,
+      "label": "submit-1-core-0-status"
+    },
+    {
+      "op": "write32",
+      "address": 4255842340,
+      "value": 131071
+    },
+    {
+      "op": "check-memory",
+      "buffer": 5,
+      "spans": [
+        [
+          0,
+          384
+        ]
+      ],
+      "data": {
+        "file": "data/e3395ea65fa97b3962186ed6f64805d7df06dd0978284db8e94f9743ab024047.bin",
+        "size": 384,
+        "sha256": "e3395ea65fa97b3962186ed6f64805d7df06dd0978284db8e94f9743ab024047"
+      },
+      "compare": {
+        "type": "bytes"
+      },
+      "label": "submit-1-buffer-5"
+    }
+  ],
+  "provenance": {
+    "workload": "rknpu2-float tf32 DIRECTORY 3 17 33 1",
+    "hardware": "RK3588 OPi 5 Plus",
+    "captured_at": "2026-12-11T20:02:34.743639+00:00",
+    "driver": "RKNPU driver: v0.9.6",
+    "runtime": "rknpu2_matmul_open 9535ae0c738b8629d76590eb9bc8d0ee27436513",
+    "license": "GPL-2.0-or-later"
+  }
+}

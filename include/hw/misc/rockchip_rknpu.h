@@ -128,6 +128,7 @@ struct RockchipRKNNCoreState {
     RockchipRKNNRegisterFile slave_file;
     RockchipRKNNRegisterFile pending_file;
     uint8_t cbuf[ROCKCHIP_RKNN_CBUF_SIZE];
+    uint16_t mac_exponent[16];
     uint32_t pending_register_writes[ROCKCHIP_RKNN_PENDING_WRITE_R_MAX];
 
     QEMUTimer complete_timer;
