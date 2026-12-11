@@ -1128,6 +1128,8 @@ F: tests/functional/aarch64/test_rk3588_rknpu.py
 F: tests/functional/aarch64/test_rock5b_plus.py
 F: tests/qtest/rk3588*
 F: tests/qtest/rock5b-plus-test.c
+F: tests/rknpu/
+F: tests/qtest/rknpu-difftest-test.c
 F: hw/arm/rock-5b.c
 F: include/hw/arm/rk3588.h
 F: hw/misc/rockchip_cru.c
