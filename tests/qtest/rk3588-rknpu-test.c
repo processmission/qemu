@@ -1493,7 +1493,7 @@ static void test_rk3588_rknpu_fp16_compact_large_broadcast(void)
                                   STORAGE_OUTPUTS - 1);
     rk3588_rknn_patch_fp16_regcmd(commands, 0x1001, 0x400c, 0x1e4);
     rk3588_rknn_patch_fp16_regcmd(commands, 0x1001, 0x4020, output_iova);
-    rk3588_rknn_patch_fp16_regcmd(commands, 0x1001, 0x4024, 0);
+    rk3588_rknn_patch_fp16_regcmd(commands, 0x1001, 0x4024, 16);
     rk3588_rknn_patch_fp16_regcmd(commands, 0x1001, 0x4030, 0);
     rk3588_rknn_patch_fp16_regcmd(commands, 0x1001, 0x4034, 0);
     rk3588_rknn_patch_fp16_regcmd(
