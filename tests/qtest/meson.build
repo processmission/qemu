@@ -324,6 +324,7 @@ qtests_aarch64 = \
    ['iommu-smmuv3-test'] : []) + \
   (config_all_devices.has_key('CONFIG_RK3588_EVB') ? ['rk3588-evb-test'] : []) + \
   (config_all_devices.has_key('CONFIG_RK3588_EVB') ? ['rk3588-rknpu-test'] : []) + \
+  (config_all_devices.has_key('CONFIG_RK3588_EVB') ? ['rknpu-difftest-test'] : []) + \
   (config_all_devices.has_key('CONFIG_RK3588S_ROC_PC') ? ['rk3588s-roc-pc-test'] : []) + \
   (config_all_devices.has_key('CONFIG_MICRODUCK') ? ['rk3566-machine-test',
                                                  'rk3566-rga2-test',
@@ -469,6 +470,8 @@ if get_option('replication').allowed()
 endif
 
 qtests = {
+  'rknpu-difftest-test': files('../rknpu/trace.c', '../rknpu/compare.c',
+                              '../rknpu/replay.c'),
   'aspeed_hace-test': files('aspeed-hace-utils.c', 'aspeed_hace-test.c'),
   'aspeed_smc-test': files('aspeed-smc-utils.c', 'aspeed_smc-test.c'),
   'ast2700-hace-test': files('aspeed-hace-utils.c', 'ast2700-hace-test.c'),
@@ -576,6 +579,9 @@ foreach dir : target_dirs
   endif
 
   qtest_env.set('PYTHON', python.full_path())
+
+  qtest_env.set('RKNPU_FIXTURE_DIR',
+                meson.project_source_root() / 'tests/rknpu/fixtures')
 
   foreach test : target_qtests
     # Executables are shared across targets, declare them only the first time we

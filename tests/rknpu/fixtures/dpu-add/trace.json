@@ -1,0 +1,316 @@
+{
+  "format": "rk3588-npu-trace",
+  "version": 1,
+  "initial_state": "reset",
+  "buffers": [
+    {
+      "id": 1,
+      "size": 4096
+    },
+    {
+      "id": 2,
+      "size": 4096
+    },
+    {
+      "id": 3,
+      "size": 4096
+    },
+    {
+      "id": 4,
+      "size": 4096
+    },
+    {
+      "id": 5,
+      "size": 4096
+    },
+    {
+      "id": 6,
+      "size": 4096
+    }
+  ],
+  "operations": [
+    {
+      "op": "map",
+      "space": 0,
+      "buffer": 1,
+      "offset": 0,
+      "iova": 4294942720,
+      "size": 4096,
+      "permissions": "rw"
+    },
+    {
+      "op": "write-memory",
+      "buffer": 1,
+      "offset": 0,
+      "data": {
+        "file": "data/e65bb72d15febb8183e9930bd1131a5c9f6eac93409793b59e2f14df4c929b37.bin",
+        "size": 4096,
+        "sha256": "e65bb72d15febb8183e9930bd1131a5c9f6eac93409793b59e2f14df4c929b37"
+      }
+    },
+    {
+      "op": "map",
+      "space": 0,
+      "buffer": 2,
+      "offset": 0,
+      "iova": 4294938624,
+      "size": 4096,
+      "permissions": "rw"
+    },
+    {
+      "op": "write-memory",
+      "buffer": 2,
+      "offset": 0,
+      "data": {
+        "file": "data/c5ead6506180d8b6e3da29077c2ef042d8a869bfdf764c7f48a28bc9d143c6ab.bin",
+        "size": 4096,
+        "sha256": "c5ead6506180d8b6e3da29077c2ef042d8a869bfdf764c7f48a28bc9d143c6ab"
+      }
+    },
+    {
+      "op": "map",
+      "space": 0,
+      "buffer": 3,
+      "offset": 0,
+      "iova": 4294934528,
+      "size": 4096,
+      "permissions": "rw"
+    },
+    {
+      "op": "write-memory",
+      "buffer": 3,
+      "offset": 0,
+      "data": {
+        "file": "data/f600eca824e84a43f0691b267bd620e462c50da165c5b80e17aecb7a924f1fa8.bin",
+        "size": 4096,
+        "sha256": "f600eca824e84a43f0691b267bd620e462c50da165c5b80e17aecb7a924f1fa8"
+      }
+    },
+    {
+      "op": "map",
+      "space": 0,
+      "buffer": 4,
+      "offset": 0,
+      "iova": 4294930432,
+      "size": 4096,
+      "permissions": "rw"
+    },
+    {
+      "op": "write-memory",
+      "buffer": 4,
+      "offset": 0,
+      "data": {
+        "file": "data/488071e7ed250558b96a70a4103d0b770467d740a31a3a8b3456e2ed94ce81ee.bin",
+        "size": 4096,
+        "sha256": "488071e7ed250558b96a70a4103d0b770467d740a31a3a8b3456e2ed94ce81ee"
+      }
+    },
+    {
+      "op": "map",
+      "space": 0,
+      "buffer": 5,
+      "offset": 0,
+      "iova": 4294926336,
+      "size": 4096,
+      "permissions": "rw"
+    },
+    {
+      "op": "write-memory",
+      "buffer": 5,
+      "offset": 0,
+      "data": {
+        "file": "data/caec028cbdd282f34b7fb661cbe5513d8537e27b62ac7b01f6397d231b012040.bin",
+        "size": 4096,
+        "sha256": "caec028cbdd282f34b7fb661cbe5513d8537e27b62ac7b01f6397d231b012040"
+      }
+    },
+    {
+      "op": "map",
+      "space": 0,
+      "buffer": 6,
+      "offset": 0,
+      "iova": 4294922240,
+      "size": 4096,
+      "permissions": "rw"
+    },
+    {
+      "op": "write-memory",
+      "buffer": 6,
+      "offset": 0,
+      "data": {
+        "file": "data/f269efdd5a5d128b305c03f03d530dfdb6302ffb7c2b2d805053c5ea5f4ecdd5.bin",
+        "size": 4096,
+        "sha256": "f269efdd5a5d128b305c03f03d530dfdb6302ffb7c2b2d805053c5ea5f4ecdd5"
+      }
+    },
+    {
+      "op": "set-space",
+      "core": 0,
+      "space": 0
+    },
+    {
+      "op": "write32",
+      "address": 4255842320,
+      "value": 1
+    },
+    {
+      "op": "write32",
+      "address": 4255846404,
+      "value": 14
+    },
+    {
+      "op": "write32",
+      "address": 4255854596,
+      "value": 14
+    },
+    {
+      "op": "write32",
+      "address": 4255842320,
+      "value": 4294926336
+    },
+    {
+      "op": "write32",
+      "address": 4255842324,
+      "value": 35
+    },
+    {
+      "op": "write32",
+      "address": 4255842336,
+      "value": 768
+    },
+    {
+      "op": "write32",
+      "address": 4255842340,
+      "value": 768
+    },
+    {
+      "op": "write32",
+      "address": 4255842352,
+      "value": 28673
+    },
+    {
+      "op": "write32",
+      "address": 4255842356,
+      "value": 0
+    },
+    {
+      "op": "write32",
+      "address": 4255842312,
+      "value": 1
+    },
+    {
+      "op": "write32",
+      "address": 4255842312,
+      "value": 0
+    },
+    {
+      "op": "wait32",
+      "address": 4255842344,
+      "mask": 131071,
+      "value": 256
+    },
+    {
+      "op": "check32",
+      "address": 4255842344,
+      "mask": 131071,
+      "value": 256,
+      "label": "submit-1-core-0-status"
+    },
+    {
+      "op": "write32",
+      "address": 4255842340,
+      "value": 131071
+    },
+    {
+      "op": "check-memory",
+      "buffer": 3,
+      "spans": [
+        [
+          0,
+          32
+        ],
+        [
+          64,
+          32
+        ],
+        [
+          128,
+          32
+        ],
+        [
+          192,
+          32
+        ],
+        [
+          256,
+          32
+        ],
+        [
+          320,
+          32
+        ],
+        [
+          384,
+          32
+        ],
+        [
+          448,
+          32
+        ]
+      ],
+      "data": {
+        "file": "data/134635327dd50a37c0306c447b66e6a2f45fc8e2ad610591df44c45e6a6572f5.bin",
+        "size": 256,
+        "sha256": "134635327dd50a37c0306c447b66e6a2f45fc8e2ad610591df44c45e6a6572f5"
+      },
+      "compare": {
+        "type": "f16",
+        "atol": 0,
+        "rtol": 0
+      },
+      "label": "submit-1-buffer-3",
+      "tensor": {
+        "shape": [
+          4,
+          32
+        ],
+        "quantization": null
+      }
+    }
+  ],
+  "provenance": {
+    "workload": "matmul-f16",
+    "runtime": "rknpu2_matmul_open",
+    "runtime_commit": "9535ae0c738b8629d76590eb9bc8d0ee27436513",
+    "hardware": "RK3588 OPi 5 Plus",
+    "capture_session": {
+      "format": "rknpu-capture-session",
+      "version": 1,
+      "started_at": "2023-11-25T08:35:08.125096+00:00",
+      "command": [
+        "env",
+        "SAMPLE_CORE=0",
+        "SAMPLE_M=4",
+        "SAMPLE_REPEATS=1",
+        "./matmul-f16",
+        "/home/orangepi/mfcp-371/generic-add-01",
+        "add"
+      ],
+      "cwd": "/home/orangepi/mfcp-371",
+      "device": "/dev/dri/renderD128",
+      "preload_sha256": "3e28a772df945c22401b6c06b59a9444db05bcce8797fa63767ed3b57f64d9ca",
+      "capture_sha256": "e6f26d362b54cc58128e8fc6fe6112b68b5e1c747203ef12b9b1aeac5ebb38f1",
+      "hardware": "RK3588 OPi 5 Plus",
+      "finished_at": "2023-11-25T08:35:08.578583+00:00",
+      "exit_status": 0
+    },
+    "kernel": "Linux orangepi5plus 6.1.57-mfcp371-capture #1 SMP Fri Dec 11 13:17:12 CST 2026 aarch64 aarch64",
+    "driver": "RKNPU driver: v0.9.6",
+    "mmio_source": "measured rknpu tracepoints",
+    "source_files": {
+      "acquisition.jsonl": "981d5a8689158fef97f94c639bdf2e04431e55bc65f70e5be51c8911c5f66ea0",
+      "kernel-trace.txt": "b5d34c29b0f854347f0c91a76d3cfad575e4e69c1b4129637f006a069728ad1c"
+    },
+    "check_description_sha256": "17e1a15ea9b1753ef903810b7a45bf0a7d7a405b468d32825e68f5233c367204"
+  }
+}
