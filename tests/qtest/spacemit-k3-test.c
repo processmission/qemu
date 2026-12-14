@@ -40,6 +40,8 @@
 #define K3_FIRMWARE_SIZE              UINT64_C(0x2000000)
 #define K3_DRAM_BASE                  UINT64_C(0x102000000)
 #define K3_DRAM_SIZE                  UINT64_C(0x80000000)
+#define K3_DDR_BASE                   UINT64_C(0x100000000)
+#define K3_DDR_SIZE                   (8 * GiB)
 
 #define ACLINT_MTIME                  UINT64_C(0xbff8)
 
@@ -158,16 +160,19 @@ static QTestState *k3_qtest_init(void)
                       "-nodefaults");
 }
 
-static char *k3_create_fdt(const void *compatible, size_t compatible_len)
+static char *k3_create_fdt_for_memory(const void *compatible,
+                                      size_t compatible_len,
+                                      uint64_t base, uint64_t size)
 {
     g_autofree uint8_t *fdt = g_malloc0(K3_FDT_MAX_SIZE);
     const fdt32_t memory_reg[] = {
-        cpu_to_fdt32((uint32_t)(K3_DRAM_BASE >> 32)),
-        cpu_to_fdt32((uint32_t)K3_DRAM_BASE),
-        cpu_to_fdt32((uint32_t)(K3_DRAM_SIZE >> 32)),
-        cpu_to_fdt32((uint32_t)K3_DRAM_SIZE),
+        cpu_to_fdt32((uint32_t)(base >> 32)),
+        cpu_to_fdt32((uint32_t)base),
+        cpu_to_fdt32((uint32_t)(size >> 32)),
+        cpu_to_fdt32((uint32_t)size),
     };
     g_autoptr(GError) error = NULL;
+    g_autofree char *memory_name = g_strdup_printf("memory@%" PRIx64, base);
     char *path = g_strdup("spacemit-k3-fdt-XXXXXX");
     int cpus;
     int memory;
@@ -187,7 +192,7 @@ static char *k3_create_fdt(const void *compatible, size_t compatible_len)
         g_assert_cmpint(fdt_add_subnode(fdt, cpus, name), >=, 0);
     }
 
-    memory = fdt_add_subnode(fdt, 0, "memory@102000000");
+    memory = fdt_add_subnode(fdt, 0, memory_name);
     g_assert_cmpint(memory, >=, 0);
     g_assert_cmpint(fdt_setprop(fdt, memory, "reg", memory_reg,
                                 sizeof(memory_reg)), ==, 0);
@@ -201,6 +206,12 @@ static char *k3_create_fdt(const void *compatible, size_t compatible_len)
     g_assert_no_error(error);
 
     return path;
+}
+
+static char *k3_create_fdt(const void *compatible, size_t compatible_len)
+{
+    return k3_create_fdt_for_memory(compatible, compatible_len,
+                                    K3_DRAM_BASE, K3_DRAM_SIZE);
 }
 
 static void test_fdt_compatible_list(void)
@@ -464,6 +475,112 @@ static void test_address_map(void)
                     0);
 
     qtest_quit(qts);
+}
+
+static void test_ddr_address_map(void)
+{
+    static const uint8_t boundary_pattern[] = {
+        0x01, 0x23, 0x45, 0x67, 0x89, 0xab, 0xcd, 0xef,
+        0xfe, 0xdc, 0xba, 0x98, 0x76, 0x54, 0x32, 0x10,
+    };
+    uint8_t actual[sizeof(boundary_pattern)];
+    const uint64_t first = UINT64_C(0x0123456789abcdef);
+    const uint64_t last = UINT64_C(0xfedcba9876543210);
+    const uint64_t end = K3_DDR_BASE + K3_DDR_SIZE;
+    QTestState *qts = qtest_init("-M k3-pico-itx-ddr -bios none "
+                                 "-display none -nodefaults");
+
+    qtest_writeq(qts, K3_DDR_BASE, first);
+    qtest_writeq(qts, end - 8, last);
+
+    /* A single transfer crosses the former firmware/DRAM boundary. */
+    qtest_memwrite(qts, K3_DRAM_BASE - 8, boundary_pattern,
+                   sizeof(boundary_pattern));
+    qtest_memread(qts, K3_DRAM_BASE - 8, actual, sizeof(actual));
+    g_assert_cmpmem(actual, sizeof(actual),
+                    boundary_pattern, sizeof(boundary_pattern));
+
+    g_assert_cmphex(qtest_readq(qts, K3_DDR_BASE), ==, first);
+    g_assert_cmphex(qtest_readq(qts, end - 8), ==, last);
+    qtest_writeq(qts, end, first);
+    g_assert_cmphex(qtest_readq(qts, end), ==, 0);
+    g_assert_cmphex(qtest_readq(qts, K3_DDR_BASE), ==, first);
+    g_assert_cmphex(qtest_readq(qts, end - 8), ==, last);
+
+    qtest_quit(qts);
+}
+
+static void test_ddr_fdt(void)
+{
+    static const char compatible[] = "spacemit,k3-pico-itx";
+    g_autofree char *dtb_path = k3_create_fdt_for_memory(
+        compatible, sizeof(compatible), K3_DDR_BASE, K3_DDR_SIZE);
+    QTestState *qts = qtest_initf(
+        "-M k3-pico-itx-ddr -m 8G -bios none -display none "
+        "-nodefaults -dtb %s", dtb_path);
+
+    qtest_quit(qts);
+    g_assert_cmpint(g_unlink(dtb_path), ==, 0);
+}
+
+static void test_ddr_fdt_size_mismatch(void)
+{
+    static const char compatible[] = "spacemit,k3-pico-itx";
+    g_autofree char *dtb_path = k3_create_fdt_for_memory(
+        compatible, sizeof(compatible), K3_DDR_BASE, K3_DRAM_SIZE);
+    g_autofree char *stderr_buf = NULL;
+    g_autoptr(GError) error = NULL;
+    const char *argv[] = {
+        qtest_qemu_binary(NULL),
+        "-M", "k3-pico-itx-ddr",
+        "-m", "8G",
+        "-bios", "none",
+        "-display", "none",
+        "-nodefaults",
+        "-dtb", dtb_path,
+        "-device", "spacemit-k3-test-invalid",
+        NULL,
+    };
+    int exit_status;
+    bool spawned;
+
+    spawned = g_spawn_sync(NULL, (char **)argv, NULL,
+                           G_SPAWN_STDOUT_TO_DEV_NULL, NULL, NULL, NULL,
+                           &stderr_buf, &exit_status, &error);
+    g_assert_true(spawned);
+    g_assert_no_error(error);
+    g_assert_false(g_spawn_check_exit_status(exit_status, NULL));
+    g_assert_nonnull(strstr(stderr_buf,
+                           "k3-pico-itx-ddr DTB memory must be 8 GiB at "
+                           "0x100000000"));
+    g_assert_cmpint(g_unlink(dtb_path), ==, 0);
+}
+
+static void test_ddr_invalid_ram_size(void)
+{
+    g_autofree char *stderr_buf = NULL;
+    g_autoptr(GError) error = NULL;
+    const char *argv[] = {
+        qtest_qemu_binary(NULL),
+        "-M", "k3-pico-itx-ddr",
+        "-m", "2G",
+        "-bios", "none",
+        "-display", "none",
+        "-nodefaults",
+        "-device", "spacemit-k3-test-invalid",
+        NULL,
+    };
+    int exit_status;
+    bool spawned;
+
+    spawned = g_spawn_sync(NULL, (char **)argv, NULL,
+                           G_SPAWN_STDOUT_TO_DEV_NULL, NULL, NULL, NULL,
+                           &stderr_buf, &exit_status, &error);
+    g_assert_true(spawned);
+    g_assert_no_error(error);
+    g_assert_false(g_spawn_check_exit_status(exit_status, NULL));
+    g_assert_nonnull(strstr(stderr_buf,
+                           "k3-pico-itx-ddr requires exactly 8 GiB of RAM"));
 }
 
 static void test_timer_and_sstc(void)
@@ -835,6 +952,15 @@ int main(int argc, char **argv)
                        test_sd_boot_registers);
         qtest_add_func("spacemit-k3/sd-adma-aplic-imsic",
                        test_sd_adma_aplic_imsic);
+    }
+
+    if (qtest_has_machine("k3-pico-itx-ddr")) {
+        qtest_add_func("spacemit-k3-ddr/address-map", test_ddr_address_map);
+        qtest_add_func("spacemit-k3-ddr/fdt", test_ddr_fdt);
+        qtest_add_func("spacemit-k3-ddr/fdt-size-mismatch",
+                       test_ddr_fdt_size_mismatch);
+        qtest_add_func("spacemit-k3-ddr/invalid-ram-size",
+                       test_ddr_invalid_ram_size);
     }
 
     return g_test_run();
