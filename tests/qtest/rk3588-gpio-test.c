@@ -16,6 +16,11 @@
 
 #define ROCK5B_GPIO_VERSION_V2  0x01000c2b
 
+#define CRU_BASE                0xfd7c0000ULL
+#define CRU_CLKGATE16           0x840
+#define CRU_SOFTRST16           0xa40
+#define CRU_GPIO1_PCLK          BIT(14)
+
 enum {
     GPIO_SWPORT_DR_L = 0x00,
     GPIO_SWPORT_DR_H = 0x04,
@@ -506,6 +511,38 @@ static void test_gpio_reset(void)
     test_gpio_reset_one(false);
 }
 
+static void test_gpio_cru_reset_isolation(void)
+{
+    QTestState *qts = rock5b_gpio_qtest_start();
+    const Rock5BGPIOBank *gpio = &rock5b_gpio_banks[1];
+    const uint32_t mask = CRU_GPIO1_PCLK << 16;
+
+    qtest_irq_intercept_in(qts, "/machine/soc/gic");
+    gpio_write16(qts, gpio->base, GPIO_SWPORT_DR_L, BIT(0), BIT(0));
+    gpio_write16(qts, rock5b_gpio_banks[2].base, GPIO_SWPORT_DR_L,
+                 BIT(0), BIT(0));
+
+    qtest_writel(qts, CRU_BASE + CRU_CLKGATE16, mask | CRU_GPIO1_PCLK);
+    gpio_write16(qts, gpio->base, GPIO_SWPORT_DR_L, BIT(0), 0);
+    qtest_writel(qts, CRU_BASE + CRU_CLKGATE16, mask);
+    assert_gpio_bit(qts, 1, GPIO_SWPORT_DR_L, 0, true);
+
+    gpio_configure_irq(qts, 1, 1, true, true, false, false);
+    gpio_set_input(qts, 1, 1, 0);
+    gpio_set_input(qts, 1, 1, 1);
+    assert_gic_spi_level(qts, gpio->spi, true);
+
+    qtest_writel(qts, CRU_BASE + CRU_SOFTRST16, mask | CRU_GPIO1_PCLK);
+    qtest_writel(qts, CRU_BASE + CRU_SOFTRST16, mask);
+    assert_gpio_bit(qts, 1, GPIO_SWPORT_DR_L, 0, false);
+    assert_gpio_bit(qts, 1, GPIO_INT_EN_L, 1, false);
+    assert_gpio_bit(qts, 1, GPIO_EXT_PORT_L, 1, true);
+    assert_gic_spi_level(qts, gpio->spi, false);
+    assert_gpio_bit(qts, 2, GPIO_SWPORT_DR_L, 0, true);
+
+    qtest_quit(qts);
+}
+
 static void test_gpio_not_unimplemented(void)
 {
     g_autofree char *log_path =
@@ -590,6 +627,8 @@ int main(int argc, char **argv)
                    test_gpio_mask_and_unmask);
     qtest_add_func("/rk3588-gpio/gic-routing", test_gpio_gic_routing);
     qtest_add_func("/rk3588-gpio/reset", test_gpio_reset);
+    qtest_add_func("/rk3588-gpio/cru-reset-isolation",
+                   test_gpio_cru_reset_isolation);
     qtest_add_func("/rk3588-gpio/not-unimplemented",
                    test_gpio_not_unimplemented);
     qtest_add_func("/rk3588-gpio/legacy-banks", test_gpio_legacy_banks);

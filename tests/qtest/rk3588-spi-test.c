@@ -20,6 +20,11 @@
 #define ROCK5B_SPI3_BASE        0xfeb30000ULL
 #define ROCK5B_SPI4_BASE        0xfecb0000ULL
 
+#define CRU_BASE                0xfd7c0000ULL
+#define CRU_CLKGATE14           0x838
+#define CRU_SOFTRST14           0xa38
+#define CRU_SPI0_SCLK           BIT(11)
+
 /* SPI interrupts, as wired in the RK3588 device tree. */
 #define ROCK5B_SPI0_SPI         326
 #define ROCK5B_SPI1_SPI         327
@@ -45,6 +50,7 @@ enum {
 #define SPI_INT_TF_EMPTY        BIT(0)
 #define SPI_INT_TF_OVER         BIT(1)
 #define SPI_INT_RF_UNDER        BIT(2)
+#define SPI_INT_RF_FULL         BIT(4)
 
 #define SPI_READ(base, reg)     qtest_readl(qts, (base) + (reg))
 #define SPI_WRITE(base, reg, v) qtest_writel(qts, (base) + (reg), (v))
@@ -180,6 +186,63 @@ static void test_spi_interrupt_lines(void)
         SPI_WRITE(base, SPI_IMR, 0);
         g_assert_false(qtest_get_irq(qts, spi));
     }
+
+    qtest_quit(qts);
+}
+
+static void test_spi_cru_gate_reset(void)
+{
+    QTestState *qts = rock5b_spi_start();
+    const uint64_t base = ROCK5B_SPI0_BASE;
+    const uint32_t mask = CRU_SPI0_SCLK << 16;
+
+    qtest_irq_intercept_in(qts, "/machine/soc/gic");
+    qtest_set_irq_in(qts, "/machine/soc/spi0", "miso", 0, 1);
+    SPI_WRITE(ROCK5B_SPI1_BASE, SPI_BAUDR, 14);
+    qtest_writel(qts, CRU_BASE + CRU_CLKGATE14, mask | CRU_SPI0_SCLK);
+    SPI_WRITE(base, SPI_CTRLR0, 1); /* 8-bit frames */
+    SPI_WRITE(base, SPI_BAUDR, 2);
+    SPI_WRITE(base, SPI_SER, 1);
+    SPI_WRITE(base, SPI_SSIENR, 1);
+    SPI_WRITE(base, SPI_IMR, SPI_INT_RF_FULL);
+    SPI_WRITE(base, SPI_TXDR, 0xa5);
+    qtest_clock_step(qts, 10000);
+    g_assert_cmphex(SPI_READ(base, SPI_TXFLR), ==, 1);
+    g_assert_cmphex(SPI_READ(base, SPI_RXFLR), ==, 0);
+    g_assert_false(qtest_get_irq(qts, ROCK5B_SPI0_SPI));
+
+    qtest_writel(qts, CRU_BASE + CRU_CLKGATE14, mask);
+    /* One 8-bit frame at 200 MHz / 2 takes 80 ns of running time. */
+    qtest_clock_step(qts, 40);
+    qtest_writel(qts, CRU_BASE + CRU_CLKGATE14, mask | CRU_SPI0_SCLK);
+    qtest_clock_step(qts, 10000);
+    g_assert_cmphex(SPI_READ(base, SPI_RXFLR), ==, 0);
+    qtest_writel(qts, CRU_BASE + CRU_CLKGATE14, mask);
+    qtest_clock_step(qts, 39);
+    g_assert_cmphex(SPI_READ(base, SPI_RXFLR), ==, 0);
+    qtest_clock_step(qts, 1);
+    g_assert_cmphex(SPI_READ(base, SPI_TXFLR), ==, 0);
+    g_assert_cmphex(SPI_READ(base, SPI_RXFLR), ==, 1);
+    g_assert_true(qtest_get_irq(qts, ROCK5B_SPI0_SPI));
+
+    qtest_writel(qts, CRU_BASE + CRU_SOFTRST14, mask | CRU_SPI0_SCLK);
+    SPI_WRITE(base, SPI_BAUDR, 42);
+    SPI_WRITE(base, SPI_TXDR, 0xa5);
+    g_assert_cmphex(SPI_READ(base, SPI_TXFLR), ==, 0);
+    qtest_writel(qts, CRU_BASE + CRU_SOFTRST14, mask);
+    g_assert_cmphex(SPI_READ(base, SPI_BAUDR), ==, 0);
+    g_assert_cmphex(SPI_READ(base, SPI_RXFLR), ==, 0);
+    g_assert_false(qtest_get_irq(qts, ROCK5B_SPI0_SPI));
+    g_assert_cmphex(SPI_READ(ROCK5B_SPI1_BASE, SPI_BAUDR), ==, 14);
+
+    /* Resetting the controller must preserve the externally driven MISO. */
+    SPI_WRITE(base, SPI_CTRLR0, 1);
+    SPI_WRITE(base, SPI_BAUDR, 2);
+    SPI_WRITE(base, SPI_SER, 1);
+    SPI_WRITE(base, SPI_SSIENR, 1);
+    SPI_WRITE(base, SPI_TXDR, 0x5a);
+    qtest_clock_step(qts, 100);
+    g_assert_cmphex(SPI_READ(base, SPI_RXDR), ==, 0xff);
 
     qtest_quit(qts);
 }
@@ -375,6 +438,7 @@ int main(int argc, char **argv)
 
     qtest_add_func("/rk3588-spi/reset-values", test_spi_reset_values);
     qtest_add_func("/rk3588-spi/register-access", test_spi_register_access);
+    qtest_add_func("/rk3588-spi/cru-gate-reset", test_spi_cru_gate_reset);
     qtest_add_func("/rk3588-spi/fifo-and-irq", test_spi_fifo_and_irq);
     qtest_add_func("/rk3588-spi/interrupt-lines",
                    test_spi_interrupt_lines);
