@@ -28,13 +28,13 @@
  */
 
 #include "qemu/osdep.h"
-#include "qemu/host-utils.h"
 #include "qemu/log.h"
 #include "qemu/module.h"
 #include "qemu/timer.h"
 #include "qemu/units.h"
 #include "hw/adc/rk3588_saradc.h"
 #include "hw/core/irq.h"
+#include "hw/core/qdev-clock.h"
 #include "hw/core/qdev-properties.h"
 #include "hw/core/sysbus.h"
 #include "migration/vmstate.h"
@@ -80,16 +80,54 @@ static void rk3588_saradc_complete(void *opaque)
         MIN(code / s->reference_uv, RK3588_SARADC_DATA_MASK);
 
     /* START is self-clearing once the sample has been taken. */
+    s->remaining_work = 0;
     s->regs[SARADC_CONV_CON >> 2] &= ~SARADC2_START;
     s->regs[SARADC_END_INT_ST >> 2] |= SARADC2_EN_END_INT;
     rk3588_saradc_update_irq(s);
+}
+
+static uint64_t rk3588_saradc_clock_hz(const RK3588SARADCState *s)
+{
+    return clock_has_source(s->clock) ? clock_get_hz(s->clock) : s->clock_hz;
+}
+
+static void rk3588_saradc_schedule(RK3588SARADCState *s, int64_t now)
+{
+    uint64_t hz = rk3588_saradc_clock_hz(s);
+
+    if (hz && s->remaining_work) {
+        s->conversion_start_ns = now;
+        timer_mod(s->timer, now + DIV_ROUND_UP(s->remaining_work, hz));
+    }
+}
+
+static void rk3588_saradc_clock_update(void *opaque, ClockEvent event)
+{
+    RK3588SARADCState *s = opaque;
+    int64_t now = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
+
+    if (event == ClockUpdate) {
+        rk3588_saradc_schedule(s, now);
+    } else if (timer_pending(s->timer)) {
+        int64_t remaining_ns = timer_expire_time_ns(s->timer) - now;
+        uint64_t hz = rk3588_saradc_clock_hz(s);
+
+        timer_del(s->timer);
+        if (remaining_ns <= 0) {
+            rk3588_saradc_complete(s);
+        } else if (s->remaining_work) {
+            s->remaining_work -= (now - s->conversion_start_ns) * hz;
+        } else {
+            /* Version 1 saved the timer deadline without a tick count. */
+            s->remaining_work = remaining_ns * hz;
+        }
+    }
 }
 
 static void rk3588_saradc_start(RK3588SARADCState *s)
 {
     uint32_t conv_con = s->regs[SARADC_CONV_CON >> 2];
     unsigned int ch = conv_con & SARADC2_CONV_CHANNELS;
-    uint64_t clocks, delay_ns;
 
     if (ch >= RK3588_SARADC_NUM_CHANNELS) {
         /*
@@ -113,16 +151,19 @@ static void rk3588_saradc_start(RK3588SARADCState *s)
      * is ready after T_PD_SOC + T_DAS_SOC + 12 clocks.  With the values
      * Linux programs (32 and 12) and a 1 MHz clock that is 56 us.
      */
-    clocks = (uint64_t)s->regs[SARADC_T_PD_SOC >> 2] +
-             s->regs[SARADC_T_DAS_SOC >> 2] + RK3588_SARADC_RESOLUTION;
-    delay_ns = muldiv64(clocks, NANOSECONDS_PER_SECOND, s->clock_hz);
-
-    timer_mod(s->timer, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) + delay_ns);
+    s->remaining_work = ((uint64_t)s->regs[SARADC_T_PD_SOC >> 2] +
+                         s->regs[SARADC_T_DAS_SOC >> 2] +
+                         RK3588_SARADC_RESOLUTION) * NANOSECONDS_PER_SECOND;
+    rk3588_saradc_schedule(s, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL));
 }
 
 static uint64_t rk3588_saradc_read(void *opaque, hwaddr offset, unsigned size)
 {
     RK3588SARADCState *s = opaque;
+
+    if (!clock_is_enabled(s->pclk)) {
+        return 0;
+    }
 
     if (offset >= SARADC_DATA_BASE &&
         offset < SARADC_DATA_BASE + RK3588_SARADC_NUM_CHANNELS * 4) {
@@ -137,7 +178,8 @@ static uint64_t rk3588_saradc_read(void *opaque, hwaddr offset, unsigned size)
     case SARADC_ST_CON:
         return s->regs[offset >> 2];
     case SARADC_STATUS:
-        return timer_pending(s->timer) ? SARADC2_STATUS_BUSY : 0;
+        return timer_pending(s->timer) || s->remaining_work ?
+               SARADC2_STATUS_BUSY : 0;
     case SARADC_END_INT_ST:
         return s->regs[offset >> 2] & SARADC2_EN_END_INT;
     default:
@@ -151,6 +193,10 @@ static void rk3588_saradc_write(void *opaque, hwaddr offset, uint64_t value,
     RK3588SARADCState *s = opaque;
     uint32_t val = value;
     uint32_t mask;
+
+    if (s->reset_asserted || !clock_is_enabled(s->pclk)) {
+        return;
+    }
 
     switch (offset) {
     case SARADC_CONV_CON:
@@ -219,9 +265,20 @@ static void rk3588_saradc_reset(DeviceState *dev)
     RK3588SARADCState *s = RK3588_SARADC(dev);
 
     timer_del(s->timer);
+    s->remaining_work = 0;
     memset(s->regs, 0, sizeof(s->regs));
     s->conv_ch = 0;
     qemu_set_irq(s->irq, 0);
+}
+
+static void rk3588_saradc_cru_reset(void *opaque, int n, int level)
+{
+    RK3588SARADCState *s = opaque;
+
+    s->reset_asserted = level;
+    if (level) {
+        device_cold_reset(DEVICE(s));
+    }
 }
 
 static void rk3588_saradc_realize(DeviceState *dev, Error **errp)
@@ -249,6 +306,12 @@ static void rk3588_saradc_init(Object *obj)
     RK3588SARADCState *s = RK3588_SARADC(obj);
 
     s->timer = timer_new_ns(QEMU_CLOCK_VIRTUAL, rk3588_saradc_complete, s);
+    s->clock = qdev_init_clock_in(DEVICE(obj), "adcclk",
+                                  rk3588_saradc_clock_update, s,
+                                  ClockPreUpdate | ClockUpdate);
+    s->pclk = qdev_init_clock_in(DEVICE(obj), "pclk", NULL, NULL, 0);
+    qdev_init_gpio_in_named(DEVICE(obj), rk3588_saradc_cru_reset,
+                            "cru-reset", 1);
 }
 
 static void rk3588_saradc_finalize(Object *obj)
@@ -262,13 +325,16 @@ static int rk3588_saradc_post_load(void *opaque, int version_id)
 {
     RK3588SARADCState *s = opaque;
 
+    if (version_id < 4) {
+        s->remaining_work *= NANOSECONDS_PER_SECOND;
+    }
     rk3588_saradc_update_irq(s);
     return 0;
 }
 
 static const VMStateDescription vmstate_rk3588_saradc = {
     .name = TYPE_RK3588_SARADC,
-    .version_id = 1,
+    .version_id = 4,
     .minimum_version_id = 1,
     .post_load = rk3588_saradc_post_load,
     .fields = (const VMStateField[]) {
@@ -276,6 +342,11 @@ static const VMStateDescription vmstate_rk3588_saradc = {
                              RK3588_SARADC_MMIO_SIZE / 4),
         VMSTATE_UINT32(conv_ch, RK3588SARADCState),
         VMSTATE_TIMER_PTR(timer, RK3588SARADCState),
+        VMSTATE_CLOCK_V(clock, RK3588SARADCState, 2),
+        VMSTATE_UINT64_V(remaining_work, RK3588SARADCState, 2),
+        VMSTATE_INT64_V(conversion_start_ns, RK3588SARADCState, 2),
+        VMSTATE_BOOL_V(reset_asserted, RK3588SARADCState, 2),
+        VMSTATE_CLOCK_V(pclk, RK3588SARADCState, 3),
         VMSTATE_END_OF_LIST()
     },
 };

@@ -16,6 +16,8 @@
 #include "hw/core/irq.h"
 #include "hw/core/register.h"
 #include "hw/core/sysbus.h"
+#include "hw/misc/rockchip_cru.h"
+#include "migration/vmstate.h"
 #include "qom/object.h"
 
 #define TYPE_ROCKCHIP_CRU "rockchip-cru"
@@ -28,7 +30,16 @@ OBJECT_DECLARE_SIMPLE_TYPE(RockchipCRUState, ROCKCHIP_CRU)
                              ROCKCHIP_CRU_NUM_DDR_REGS)
 #define ROCKCHIP_CRU_NUM_WORDS (ROCKCHIP_CRU_SIZE / 4)
 #define ROCKCHIP_CRU_RKNPU_RESET_COUNT 3
+#define ROCKCHIP_CRU_RESET_COUNT (ROCKCHIP_CRU_WDT + 1)
+#define CRU_CPLL_CON0 0x1a0
+#define CRU_GPLL_CON0 0x1c0
+#define CRU_MODE_CON0 0x280
+#define CRU_CLKSEL_CON(n) (0x300 + (n) * 4)
+#define CRU_CLKGATE_CON(n) (0x800 + (n) * 4)
 #define CRU_SOFTRST_CON(n) (0xa00 + (n) * 4)
+#define CRU_PMU1 0x30000
+#define CRU_XIN24M_HZ 24000000
+#define CRU_XIN32K_HZ 32768
 
 struct RockchipCRUState {
     SysBusDevice parent_obj;
@@ -38,9 +49,13 @@ struct RockchipCRUState {
     /* Other registers use storage with a high-word write mask. */
     uint32_t generic[ROCKCHIP_CRU_NUM_WORDS];
     qemu_irq rknpu_reset[ROCKCHIP_CRU_RKNPU_RESET_COUNT];
+    Clock *clocks[ROCKCHIP_CRU_CLOCK_COUNT];
+    qemu_irq peripheral_reset[ROCKCHIP_CRU_RESET_COUNT];
+    bool reset_levels[ROCKCHIP_CRU_RESET_COUNT];
 };
 
 #define PLL_POWER_DOWN BIT(13)
+#define PLL_BYPASS BIT(15)
 #define PLL_LOCKED BIT(15)
 
 static const struct {
@@ -53,12 +68,16 @@ static const struct {
 };
 
 static void rockchip_cru_update_rknpu_reset(RockchipCRUState *s, hwaddr offset,
-                                           uint32_t value)
+                                           uint32_t old, uint32_t value)
 {
     for (unsigned int i = 0; i < ARRAY_SIZE(rockchip_cru_rknpu_resets); i++) {
         if (offset == rockchip_cru_rknpu_resets[i].offset) {
-            qemu_set_irq(s->rknpu_reset[i],
-                         !!(value & rockchip_cru_rknpu_resets[i].mask));
+            uint32_t mask = rockchip_cru_rknpu_resets[i].mask;
+            bool asserted = value & mask;
+
+            if (asserted != (bool)(old & mask)) {
+                qemu_set_irq(s->rknpu_reset[i], asserted);
+            }
             return;
         }
     }
@@ -82,19 +101,22 @@ static RegisterInfo *rockchip_cru_register(RockchipCRUState *s, hwaddr offset)
     return NULL;
 }
 
+static bool rockchip_cru_pll_ready(uint32_t con0, uint32_t con1)
+{
+    return !(con1 & PLL_POWER_DOWN) && extract32(con0, 0, 10) >= 64 &&
+           extract32(con1, 0, 6) && extract32(con1, 6, 3) <= 6;
+}
+
 static uint64_t rockchip_cru_pll_lock(RegisterInfo *reg, uint64_t value)
 {
     RockchipCRUState *s = ROCKCHIP_CRU(reg->opaque);
     hwaddr base = reg->access->addr - 0x18;
     uint32_t con0 = *(uint32_t *)rockchip_cru_register(s, base)->data;
     uint32_t con1 = *(uint32_t *)rockchip_cru_register(s, base + 4)->data;
-    bool powered = !(con1 & PLL_POWER_DOWN);
-    bool configured = (con0 & 0x3ff) >= 64 &&
-                      (con1 & 0x3f) &&
-                      extract32(con1, 6, 3) <= 6;
 
     /* PLL settling is synchronous after configuration and power-up. */
-    return (value & ~PLL_LOCKED) | (powered && configured ? PLL_LOCKED : 0);
+    return (value & ~PLL_LOCKED) |
+           (rockchip_cru_pll_ready(con0, con1) ? PLL_LOCKED : 0);
 }
 
 #define CRU_PLL_CON0(label, base) \
@@ -328,6 +350,296 @@ static bool rockchip_cru_reserved(hwaddr offset)
     }
 }
 
+/*
+ * Clock routing follows the RK3588 TRM CRU register descriptions and the
+ * clock/reset IDs in the Linux RK3588 CRU driver.
+ *
+ * A slot is a gate or soft-reset bit number in either the main or PMU1
+ * CRU. The upper half of each corresponding register is the write mask.
+ */
+#define PMU_SLOT_FLAG BIT(15)
+#define CRU_SLOT(reg, bit) ((reg) * 16 + (bit))
+#define PMU_SLOT(reg, bit) (PMU_SLOT_FLAG | CRU_SLOT(reg, bit))
+#define CRU_NO_SLOT UINT16_MAX
+
+typedef struct RockchipCRUPort {
+    const char *name;
+    uint16_t pclk;
+    uint16_t clock;
+    /* Secondary clock outputs share their controller's reset. */
+    RockchipCRUClock reset;
+} RockchipCRUPort;
+
+#define UART(n) [ROCKCHIP_CRU_UART0 + (n)] = { "uart" #n, \
+    CRU_SLOT(12, 1 + (n)), CRU_SLOT(12, 13 + 3 * ((n) - 1)) }
+#define I2C(n) [ROCKCHIP_CRU_I2C0 + (n)] = { "i2c" #n, CRU_SLOT(10, 7 + (n)), \
+                                            CRU_SLOT(11, (n) - 1) }
+#define SPI(n) [ROCKCHIP_CRU_SPI0 + (n)] = { "spi" #n, CRU_SLOT(14, 6 + (n)), \
+                                            CRU_SLOT(14, 11 + (n)) }
+#define PWM(n) [ROCKCHIP_CRU_PWM0 + (n)] = { "pwm" #n, \
+    CRU_SLOT(15, 3 * (n)), CRU_SLOT(15, 3 * (n) + 1) }
+#define PWM_OSC(n) [ROCKCHIP_CRU_PWM0_OSC + (n)] = { "pwm" #n "-osc", \
+    CRU_NO_SLOT, CRU_SLOT(15, 3 * (n) + 2), ROCKCHIP_CRU_PWM0 + (n) }
+#define PWM_BUS(n) [ROCKCHIP_CRU_PWM0_BUS + (n)] = { "pwm" #n "-bus", \
+    CRU_NO_SLOT, CRU_SLOT(15, 3 * (n)), ROCKCHIP_CRU_PWM0 + (n) }
+#define TIMER(n) [ROCKCHIP_CRU_TIMER0 + (n)] = { "timer" #n, CRU_NO_SLOT, \
+                                                CRU_SLOT(15, 15 + (n)) }
+
+static const RockchipCRUPort rockchip_cru_ports[ROCKCHIP_CRU_CLOCK_COUNT] = {
+    [ROCKCHIP_CRU_GPIO0] = { "gpio0", PMU_SLOT(5, 5), PMU_SLOT(5, 6) },
+    [ROCKCHIP_CRU_GPIO0 + 1] = { "gpio1", CRU_SLOT(16, 14), CRU_SLOT(16, 15) },
+    [ROCKCHIP_CRU_GPIO0 + 2] = { "gpio2", CRU_SLOT(17, 0), CRU_SLOT(17, 1) },
+    [ROCKCHIP_CRU_GPIO0 + 3] = { "gpio3", CRU_SLOT(17, 2), CRU_SLOT(17, 3) },
+    [ROCKCHIP_CRU_GPIO0 + 4] = { "gpio4", CRU_SLOT(17, 4), CRU_SLOT(17, 5) },
+    [ROCKCHIP_CRU_UART0] = { "uart0", PMU_SLOT(2, 6), PMU_SLOT(2, 5) },
+    UART(1), UART(2), UART(3), UART(4), UART(5), UART(6), UART(7), UART(8),
+    UART(9),
+    [ROCKCHIP_CRU_I2C0] = { "i2c0", PMU_SLOT(2, 1), PMU_SLOT(2, 2) },
+    I2C(1), I2C(2), I2C(3), I2C(4), I2C(5), I2C(6), I2C(7), I2C(8),
+    SPI(0), SPI(1), SPI(2), SPI(3), SPI(4),
+    [ROCKCHIP_CRU_PWM0] = { "pwm0", PMU_SLOT(1, 12), PMU_SLOT(1, 13) },
+    PWM(1), PWM(2), PWM(3),
+    [ROCKCHIP_CRU_SARADC] = { "saradc", CRU_SLOT(11, 14), CRU_SLOT(11, 15) },
+    TIMER(0), TIMER(1), TIMER(2), TIMER(3), TIMER(4), TIMER(5),
+    TIMER(6), TIMER(7), TIMER(8), TIMER(9), TIMER(10), TIMER(11),
+    [ROCKCHIP_CRU_TIMER_BUS0] = { "timer-bus0", CRU_NO_SLOT, CRU_SLOT(15, 12) },
+    [ROCKCHIP_CRU_TIMER_BUS1] = { "timer-bus1", CRU_NO_SLOT, CRU_SLOT(15, 13) },
+    [ROCKCHIP_CRU_WDT] = { "wdt", CRU_SLOT(15, 0), CRU_SLOT(15, 1) },
+    [ROCKCHIP_CRU_PWM0_OSC] = { "pwm0-osc", CRU_NO_SLOT, PMU_SLOT(1, 14),
+                                ROCKCHIP_CRU_PWM0 },
+    PWM_OSC(1), PWM_OSC(2), PWM_OSC(3),
+    [ROCKCHIP_CRU_PWM0_BUS] = { "pwm0-bus", CRU_NO_SLOT, PMU_SLOT(1, 12),
+                                ROCKCHIP_CRU_PWM0 },
+    PWM_BUS(1), PWM_BUS(2), PWM_BUS(3),
+    [ROCKCHIP_CRU_WDT_BUS] = { "wdt-bus", CRU_NO_SLOT, CRU_SLOT(15, 0),
+                               ROCKCHIP_CRU_WDT },
+    [ROCKCHIP_CRU_SARADC_BUS] = { "saradc-bus", CRU_NO_SLOT, CRU_SLOT(11, 14),
+                                  ROCKCHIP_CRU_SARADC },
+};
+
+Clock *rockchip_cru_get_clock(DeviceState *dev, RockchipCRUClock id)
+{
+    return ROCKCHIP_CRU(dev)->clocks[id];
+}
+
+static uint32_t *rockchip_cru_storage(RockchipCRUState *s, hwaddr offset)
+{
+    RegisterInfo *reg = rockchip_cru_register(s, offset);
+
+    return reg ? reg->data : &s->generic[offset / 4];
+}
+
+static uint32_t rockchip_cru_sel(RockchipCRUState *s, hwaddr bank, unsigned n)
+{
+    return *rockchip_cru_storage(s, bank + CRU_CLKSEL_CON(n));
+}
+
+static bool rockchip_cru_slot_set(RockchipCRUState *s, uint16_t slot,
+                                   hwaddr base)
+{
+    hwaddr bank = (slot & PMU_SLOT_FLAG) ? CRU_PMU1 : 0;
+    unsigned bit = slot & ~PMU_SLOT_FLAG;
+
+    return slot != CRU_NO_SLOT &&
+           (*rockchip_cru_storage(s, bank + base + (bit / 16) * 4) &
+            BIT(bit % 16));
+}
+
+static bool rockchip_cru_clock_gated(RockchipCRUState *s, uint16_t slot)
+{
+    return rockchip_cru_slot_set(s, slot, CRU_CLKGATE_CON(0));
+}
+
+static bool rockchip_cru_in_reset(RockchipCRUState *s, RockchipCRUClock id)
+{
+    const RockchipCRUPort *port = &rockchip_cru_ports[id];
+
+    return rockchip_cru_slot_set(s, port->pclk, CRU_SOFTRST_CON(0)) ||
+           (id != ROCKCHIP_CRU_SARADC &&
+            rockchip_cru_slot_set(s, port->clock, CRU_SOFTRST_CON(0)));
+}
+
+static void rockchip_cru_update_peripheral_resets(RockchipCRUState *s,
+                                                   bool propagate)
+{
+    for (unsigned i = 0; i < ARRAY_SIZE(s->reset_levels); i++) {
+        bool level = rockchip_cru_in_reset(s, i);
+
+        if (propagate && s->reset_levels[i] != level) {
+            qemu_set_irq(s->peripheral_reset[i], level);
+        }
+        s->reset_levels[i] = level;
+    }
+}
+
+static uint64_t rockchip_cru_pll_hz(RockchipCRUState *s, hwaddr base,
+                                    unsigned shift)
+{
+    uint32_t mode = extract32(*rockchip_cru_storage(s, CRU_MODE_CON0),
+                              shift, 2);
+    uint32_t con0 = *rockchip_cru_storage(s, base);
+    uint32_t con1 = *rockchip_cru_storage(s, base + 4);
+    uint32_t m = extract32(con0, 0, 10);
+    uint32_t p = extract32(con1, 0, 6);
+    uint32_t postdiv = extract32(con1, 6, 3);
+    int32_t frac = sextract32(*rockchip_cru_storage(s, base + 8), 0, 16);
+
+    if (mode == 0 || (mode == 1 && (con0 & PLL_BYPASS))) {
+        return CRU_XIN24M_HZ;
+    }
+    if (mode == 2) {
+        return CRU_XIN32K_HZ;
+    }
+    if (mode != 1 || !rockchip_cru_pll_ready(con0, con1)) {
+        return 0;
+    }
+
+    return CRU_XIN24M_HZ * (((int64_t)m << 16) + frac) /
+           ((uint64_t)p << (16 + postdiv));
+}
+
+static uint64_t rockchip_cru_uart_hz(RockchipCRUState *s, unsigned n,
+                                     uint64_t gpll, uint64_t cpll)
+{
+    hwaddr bank = n ? 0 : CRU_PMU1;
+    unsigned frac_reg = n ? 40 + n * 2 : 4;
+    unsigned div_shift = n > 1 ? 2 : n ? 9 : 7;
+    uint32_t selector = rockchip_cru_sel(s, bank, frac_reg - 1);
+    uint32_t mux = rockchip_cru_sel(s, bank, frac_reg + 1) & 3;
+    uint16_t gate = rockchip_cru_ports[ROCKCHIP_CRU_UART0 + n].clock;
+    uint64_t rate;
+
+    if (mux == 2) {
+        return CRU_XIN24M_HZ;
+    }
+    if (mux == 3 || rockchip_cru_clock_gated(s, gate - 2)) {
+        return 0;
+    }
+    rate = (!n || extract32(selector, div_shift + 5, 1) ? cpll : gpll) /
+           (extract32(selector, div_shift, 5) + 1);
+    if (mux == 1) {
+        uint32_t fraction = rockchip_cru_sel(s, bank, frac_reg);
+        uint32_t denominator = extract32(fraction, 0, 16);
+
+        if (!denominator || rockchip_cru_clock_gated(s, gate - 1)) {
+            return 0;
+        }
+        rate = rate * extract32(fraction, 16, 16) / denominator;
+    }
+    return rate;
+}
+
+static void rockchip_cru_update_clocks(RockchipCRUState *s, bool propagate)
+{
+    static const unsigned source_gate[] = { 0, 1, 2, 3, 7 };
+    uint64_t gpll = rockchip_cru_pll_hz(s, CRU_GPLL_CON0, 2);
+    uint64_t cpll = rockchip_cru_pll_hz(s, CRU_CPLL_CON0, 8);
+    uint64_t sources[ARRAY_SIZE(source_gate)];
+    uint64_t rates[ROCKCHIP_CRU_CLOCK_COUNT];
+    uint64_t pclk, pmu_pclk, pmu400, timer;
+    uint32_t pmusel0 = rockchip_cru_sel(s, CRU_PMU1, 0);
+    uint32_t pmusel1 = rockchip_cru_sel(s, CRU_PMU1, 1);
+    uint32_t sel38 = rockchip_cru_sel(s, 0, 38);
+    uint32_t sel59 = rockchip_cru_sel(s, 0, 59);
+    uint32_t sel60 = rockchip_cru_sel(s, 0, 60);
+    uint32_t saradc = rockchip_cru_sel(s, 0, 40);
+
+    /* Main CRU's GPLL/CPLL-derived 50/100/150/200/400 MHz roots. */
+    for (unsigned i = 0; i < ARRAY_SIZE(source_gate); i++) {
+        unsigned n = source_gate[i];
+        uint32_t sel = rockchip_cru_sel(s, 0, n / 2);
+        unsigned shift = (n % 2) * 6;
+        uint64_t pll = extract32(sel, shift + 5, 1) ? cpll : gpll;
+
+        sources[i] = rockchip_cru_clock_gated(s, CRU_SLOT(0, n)) ? 0 :
+                     pll / (extract32(sel, shift, 5) + 1);
+    }
+    const uint64_t pwm[] = { sources[1], sources[0], CRU_XIN24M_HZ, 0 };
+    const uint64_t spi[] = { sources[3], sources[2], CRU_XIN24M_HZ, 0 };
+
+    pclk = rockchip_cru_clock_gated(s, CRU_SLOT(1, 1)) ? 0 :
+           pwm[extract32(rockchip_cru_sel(s, 0, 8), 7, 2)];
+    pmu400 = rockchip_cru_clock_gated(s, PMU_SLOT(0, 4)) ? 0 :
+             (extract32(pmusel1, 5, 1) ? CRU_XIN24M_HZ : sources[4]) /
+             (extract32(pmusel1, 0, 5) + 1);
+    const uint64_t pmu[] = {
+        rockchip_cru_clock_gated(s, PMU_SLOT(0, 1)) ? 0 :
+            pmu400 / (extract32(pmusel0, 4, 3) + 1),
+        rockchip_cru_clock_gated(s, PMU_SLOT(0, 0)) ? 0 :
+            pmu400 / (extract32(pmusel0, 0, 4) + 1),
+        CRU_XIN24M_HZ, 0,
+    };
+
+    pmu_pclk = rockchip_cru_clock_gated(s, PMU_SLOT(0, 7)) ||
+               rockchip_cru_clock_gated(s, PMU_SLOT(5, 0)) ? 0 :
+               pmu[extract32(pmusel1, 8, 2)];
+
+    rates[ROCKCHIP_CRU_GPIO0] = pmu_pclk;
+    for (unsigned i = 1; i < 5; i++) {
+        rates[ROCKCHIP_CRU_GPIO0 + i] = pclk;
+    }
+    rates[ROCKCHIP_CRU_I2C0] = extract32(rockchip_cru_sel(s, CRU_PMU1, 3), 6, 1)
+        ? pmu[0]
+        : (rockchip_cru_clock_gated(s, PMU_SLOT(0, 2)) ? 0 :
+           pmu400 / (extract32(pmusel0, 7, 3) + 1));
+    for (unsigned i = 1; i < 9; i++) {
+        rates[ROCKCHIP_CRU_I2C0 + i] = extract32(sel38, 5 + i, 1) ?
+                                      sources[1] : sources[3];
+    }
+    for (unsigned i = 0; i < 10; i++) {
+        rates[ROCKCHIP_CRU_UART0 + i] = rockchip_cru_uart_hz(s, i, gpll, cpll);
+    }
+    for (unsigned i = 0; i < 5; i++) {
+        rates[ROCKCHIP_CRU_SPI0 + i] = spi[extract32(sel59, 2 + i * 2, 2)];
+    }
+    rates[ROCKCHIP_CRU_PWM0] = pmu[extract32(rockchip_cru_sel(s, CRU_PMU1, 2),
+                                             9, 2)];
+    rates[ROCKCHIP_CRU_PWM0 + 1] = pwm[extract32(sel59, 12, 2)];
+    rates[ROCKCHIP_CRU_PWM0 + 2] = pwm[extract32(sel59, 14, 2)];
+    rates[ROCKCHIP_CRU_PWM0 + 3] = pwm[extract32(sel60, 0, 2)];
+    for (unsigned i = 0; i < 4; i++) {
+        rates[ROCKCHIP_CRU_PWM0_OSC + i] = CRU_XIN24M_HZ;
+        rates[ROCKCHIP_CRU_PWM0_BUS + i] = i == 0 ? pmu_pclk : pclk;
+    }
+    rates[ROCKCHIP_CRU_SARADC] = (extract32(saradc, 14, 1) ?
+                                 CRU_XIN24M_HZ : gpll) /
+                                (extract32(saradc, 6, 8) + 1);
+    rates[ROCKCHIP_CRU_SARADC_BUS] = pclk;
+
+    timer = rockchip_cru_clock_gated(s, CRU_SLOT(15, 14)) ? 0 :
+            (extract32(sel60, 2, 1) ? sources[1] : CRU_XIN24M_HZ);
+    for (unsigned i = 0; i < 12; i++) {
+        rates[ROCKCHIP_CRU_TIMER0 + i] = timer;
+    }
+    rates[ROCKCHIP_CRU_TIMER_BUS0] = pclk;
+    rates[ROCKCHIP_CRU_TIMER_BUS1] = pclk;
+    rates[ROCKCHIP_CRU_WDT] = CRU_XIN24M_HZ;
+    rates[ROCKCHIP_CRU_WDT_BUS] = pclk;
+
+    for (unsigned i = 0; i < ARRAY_SIZE(rockchip_cru_ports); i++) {
+        const RockchipCRUPort *port = &rockchip_cru_ports[i];
+        RockchipCRUClock reset = i < ARRAY_SIZE(s->reset_levels) ?
+                                 i : port->reset;
+        uint16_t gate = i < ROCKCHIP_CRU_UART0 ? port->pclk : port->clock;
+        uint64_t bus_hz = port->pclk & PMU_SLOT_FLAG ? pmu_pclk : pclk;
+        uint64_t hz = rates[i];
+
+        /*
+         * UART, I2C and SPI combine the APB and functional clocks.
+         * GPIO exposes its APB clock; debounce is register storage.
+         */
+        if (rockchip_cru_clock_gated(s, gate) ||
+            (i >= ROCKCHIP_CRU_UART0 && i < ROCKCHIP_CRU_PWM0 &&
+             (rockchip_cru_clock_gated(s, port->pclk) || !bus_hz)) ||
+            s->reset_levels[reset]) {
+            hz = 0;
+        }
+        if (clock_set_hz(s->clocks[i], hz) && propagate) {
+            clock_propagate(s->clocks[i]);
+        }
+    }
+}
+
 static uint64_t rockchip_cru_read(void *opaque, hwaddr offset, unsigned size)
 {
     RockchipCRUState *s = opaque;
@@ -354,27 +666,42 @@ static void rockchip_cru_write(void *opaque, hwaddr offset, uint64_t value,
 {
     RockchipCRUState *s = opaque;
     RegisterInfo *reg = rockchip_cru_register(s, offset);
+    bool pmu = offset >= CRU_PMU1;
+    hwaddr addr = pmu ? offset - CRU_PMU1 : offset;
 
     if (reg) {
         register_write(reg, value, UINT32_MAX, TYPE_ROCKCHIP_CRU, false);
+    } else if (rockchip_cru_reserved(offset)) {
         return;
-    }
-    if (rockchip_cru_reserved(offset)) {
-        return;
-    }
-    if ((offset & (sizeof(uint32_t) - 1)) == 0 &&
-        offset + sizeof(uint32_t) <= ROCKCHIP_CRU_SIZE) {
+    } else if ((offset & (sizeof(uint32_t) - 1)) == 0 &&
+               offset + sizeof(uint32_t) <= ROCKCHIP_CRU_SIZE) {
         uint32_t *slot = &s->generic[offset / sizeof(uint32_t)];
+        uint32_t old = *slot;
         uint16_t mask = value >> 16;
 
         /* Rockchip high-word write mask: only masked low bits are written. */
-        *slot = (*slot & ~mask) | (value & mask);
-        rockchip_cru_update_rknpu_reset(s, offset, *slot);
+        *slot = (old & ~mask) | (value & mask);
+        rockchip_cru_update_rknpu_reset(s, offset, old, *slot);
+    } else {
+        qemu_log_mask(LOG_GUEST_ERROR,
+                      "rockchip-cru: invalid write at 0x%" HWADDR_PRIx
+                      " = 0x%" PRIx64 " size %u\n", offset, value, size);
         return;
     }
-    qemu_log_mask(LOG_GUEST_ERROR,
-                  "rockchip-cru: invalid write at 0x%" HWADDR_PRIx
-                  " = 0x%" PRIx64 " size %u\n", offset, value, size);
+
+    if (addr >= CRU_SOFTRST_CON(pmu ? 1 : 10) &&
+        addr <= CRU_SOFTRST_CON(pmu ? 5 : 17)) {
+        rockchip_cru_update_peripheral_resets(s, true);
+    } else if (!((addr >= CRU_CLKSEL_CON(0) &&
+                  addr <= CRU_CLKSEL_CON(pmu ? 17 : 61)) ||
+                 (addr >= CRU_CLKGATE_CON(0) &&
+                  addr <= CRU_CLKGATE_CON(pmu ? 5 : 17)) ||
+                 (!pmu && (offset == CRU_MODE_CON0 ||
+                           (offset >= CRU_CPLL_CON0 &&
+                            offset <= CRU_GPLL_CON0 + 8))))) {
+        return;
+    }
+    rockchip_cru_update_clocks(s, true);
 }
 
 static const MemoryRegionOps rockchip_cru_ops = {
@@ -385,18 +712,70 @@ static const MemoryRegionOps rockchip_cru_ops = {
     .valid.max_access_size = 4,
 };
 
-static void rockchip_cru_reset(DeviceState *dev)
+static void rockchip_cru_reset_registers(RockchipCRUState *s)
 {
-    RockchipCRUState *s = ROCKCHIP_CRU(dev);
-
     for (unsigned int i = 0; i < ARRAY_SIZE(s->regs_info); i++) {
         register_reset(&s->regs_info[i]);
     }
     memset(s->generic, 0, sizeof(s->generic));
+
+    /*
+     * The machine supports booting Linux without a firmware stage. Start
+     * with nominal firmware clocks while preserving the device models'
+     * 24 MHz UART/PWM/timer and 1 MHz SARADC inputs.
+     */
+    *rockchip_cru_storage(s, CRU_MODE_CON0) = BIT(8) | BIT(2);
+    *rockchip_cru_storage(s, CRU_CPLL_CON0) = 250;
+    *rockchip_cru_storage(s, CRU_CPLL_CON0 + 4) = (1 << 6) | 2;
+    *rockchip_cru_storage(s, CRU_GPLL_CON0) = 200;
+    *rockchip_cru_storage(s, CRU_GPLL_CON0 + 4) = (1 << 6) | 2;
+    *rockchip_cru_storage(s, CRU_CLKSEL_CON(0)) = (11 << 6) | 23;
+    *rockchip_cru_storage(s, CRU_CLKSEL_CON(1)) = (5 << 6) | 7;
+    *rockchip_cru_storage(s, CRU_CLKSEL_CON(3)) = 2 << 6;
+    *rockchip_cru_storage(s, CRU_CLKSEL_CON(40)) = BIT(14) | (23 << 6);
+    for (unsigned i = 0; i < 9; i++) {
+        *rockchip_cru_storage(s, CRU_CLKSEL_CON(43 + i * 2)) = 2;
+    }
+    *rockchip_cru_storage(s, CRU_CLKSEL_CON(59)) |= (2 << 14) | (2 << 12);
+    *rockchip_cru_storage(s, CRU_CLKSEL_CON(60)) = 2;
+    *rockchip_cru_storage(s, CRU_PMU1 + CRU_CLKSEL_CON(0)) =
+        (1 << 7) | (3 << 4) | 7;
+    *rockchip_cru_storage(s, CRU_PMU1 + CRU_CLKSEL_CON(2)) = 2 << 9;
+    *rockchip_cru_storage(s, CRU_PMU1 + CRU_CLKSEL_CON(5)) = 2;
+}
+
+static void rockchip_cru_reset(DeviceState *dev)
+{
+    RockchipCRUState *s = ROCKCHIP_CRU(dev);
+
+    rockchip_cru_reset_registers(s);
     for (unsigned int i = 0; i < ARRAY_SIZE(s->rknpu_reset); i++) {
         qemu_set_irq(s->rknpu_reset[i], 0);
     }
+    rockchip_cru_update_peripheral_resets(s, true);
+    rockchip_cru_update_clocks(s, true);
 }
+
+static int rockchip_cru_post_load(void *opaque, int version_id)
+{
+    RockchipCRUState *s = opaque;
+
+    rockchip_cru_update_peripheral_resets(s, false);
+    rockchip_cru_update_clocks(s, false);
+    return 0;
+}
+
+static const VMStateDescription vmstate_rockchip_cru = {
+    .name = TYPE_ROCKCHIP_CRU,
+    .version_id = 1,
+    .minimum_version_id = 1,
+    .post_load = rockchip_cru_post_load,
+    .fields = (const VMStateField[]) {
+        VMSTATE_UINT32_ARRAY(regs, RockchipCRUState, ROCKCHIP_CRU_NUM_REGS),
+        VMSTATE_UINT32_ARRAY(generic, RockchipCRUState, ROCKCHIP_CRU_NUM_WORDS),
+        VMSTATE_END_OF_LIST()
+    },
+};
 
 static void rockchip_cru_init(Object *obj)
 {
@@ -427,6 +806,15 @@ static void rockchip_cru_init(Object *obj)
     sysbus_init_mmio(SYS_BUS_DEVICE(obj), &s->iomem);
     qdev_init_gpio_out_named(DEVICE(obj), s->rknpu_reset, "rknpu-reset",
                              ARRAY_SIZE(s->rknpu_reset));
+    qdev_init_gpio_out_named(DEVICE(obj), s->peripheral_reset,
+                             "peripheral-reset",
+                             ARRAY_SIZE(s->peripheral_reset));
+    for (unsigned i = 0; i < ARRAY_SIZE(rockchip_cru_ports); i++) {
+        s->clocks[i] = qdev_init_clock_out(DEVICE(obj),
+                                           rockchip_cru_ports[i].name);
+    }
+    rockchip_cru_reset_registers(s);
+    rockchip_cru_update_clocks(s, false);
 }
 
 static void rockchip_cru_class_init(ObjectClass *oc, const void *data)
@@ -434,6 +822,7 @@ static void rockchip_cru_class_init(ObjectClass *oc, const void *data)
     DeviceClass *dc = DEVICE_CLASS(oc);
 
     device_class_set_legacy_reset(dc, rockchip_cru_reset);
+    dc->vmsd = &vmstate_rockchip_cru;
 }
 
 static const TypeInfo rockchip_cru_type_info = {

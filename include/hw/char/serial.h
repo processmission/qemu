@@ -70,6 +70,8 @@ struct SerialState {
     uint64_t tx_last_ns;
     uint64_t rx_timeout_ticks;
     bool tx_busy;
+    bool block_io_when_gated;
+    bool reset_asserted;
     uint32_t tsr_retry;
     guint watch_tag;
     bool wakeup;
@@ -101,5 +103,6 @@ extern const MemoryRegionOps serial_io_ops;
 #define TYPE_SERIAL "serial"
 OBJECT_DECLARE_SIMPLE_TYPE(SerialState, SERIAL)
 void serial_update_tx(SerialState *s);
+void serial_set_reset(void *opaque, int n, int level);
 
 #endif

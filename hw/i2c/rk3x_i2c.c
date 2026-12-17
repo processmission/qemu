@@ -46,6 +46,7 @@
 #include "hw/i2c/i2c.h"
 #include "hw/i2c/rk3x_i2c.h"
 #include "hw/core/irq.h"
+#include "hw/core/qdev-clock.h"
 #include "migration/vmstate.h"
 #include "qemu/module.h"
 #include "qom/object.h"
@@ -104,6 +105,7 @@ struct Rk3xI2CState {
 
     MemoryRegion iomem;
     I2CBus *bus;
+    Clock *clock;
     qemu_irq irq;
     qemu_irq scl_low;
     qemu_irq sda_low;
@@ -126,6 +128,7 @@ struct Rk3xI2CState {
     uint8_t state;
     bool addr_sent;
     bool xfer_active;
+    bool reset_asserted;
 
     bool scl_released;
     bool sda_released;
@@ -385,8 +388,12 @@ static void rk3x_i2c_write(void *opaque, hwaddr offset, uint64_t value,
 {
     Rk3xI2CState *s = opaque;
     uint32_t val = value;
+    bool clocked = !clock_has_source(s->clock) || clock_is_enabled(s->clock);
     unsigned int i;
 
+    if (s->reset_asserted) {
+        return;
+    }
     if (offset >= RK3X_I2C_TXBUFFER &&
         offset < RK3X_I2C_TXBUFFER + RK3X_I2C_BUFFER_SIZE) {
         for (i = 0; i < 4; i++) {
@@ -402,7 +409,9 @@ static void rk3x_i2c_write(void *opaque, hwaddr offset, uint64_t value,
 
     switch (offset) {
     case RK3X_I2C_CON:
-        rk3x_i2c_write_con(s, val);
+        if (clocked || !(val & RK3X_I2C_CON_EN)) {
+            rk3x_i2c_write_con(s, val);
+        }
         return;
     case RK3X_I2C_CLKDIV:
         s->clkdiv = val;
@@ -415,13 +424,14 @@ static void rk3x_i2c_write(void *opaque, hwaddr offset, uint64_t value,
         return;
     case RK3X_I2C_MTXCNT:
         s->mtxcnt = val & RK3X_I2C_COUNT_MASK;
-        if ((s->con & RK3X_I2C_CON_EN) && s->state == RK3X_I2C_STATE_TX) {
+        if (clocked && (s->con & RK3X_I2C_CON_EN) &&
+            s->state == RK3X_I2C_STATE_TX) {
             rk3x_i2c_transfer_tx(s);
         }
         return;
     case RK3X_I2C_MRXCNT:
         s->mrxcnt = val & RK3X_I2C_COUNT_MASK;
-        if ((s->con & RK3X_I2C_CON_EN) &&
+        if (clocked && (s->con & RK3X_I2C_CON_EN) &&
             (s->state == RK3X_I2C_STATE_RX ||
              s->state == RK3X_I2C_STATE_RX_DATA)) {
             rk3x_i2c_transfer_rx(s);
@@ -534,8 +544,19 @@ static void rk3x_i2c_reset(DeviceState *dev)
     s->state = RK3X_I2C_STATE_IDLE;
     s->addr_sent = false;
     s->xfer_active = false;
+    s->reset_asserted = false;
     rk3x_i2c_set_wire_release(s, true, true);
     rk3x_i2c_update_irq(s);
+}
+
+static void rk3x_i2c_soft_reset(void *opaque, int n, int level)
+{
+    Rk3xI2CState *s = RK3X_I2C(opaque);
+
+    if (level) {
+        rk3x_i2c_reset(DEVICE(s));
+    }
+    s->reset_asserted = level;
 }
 
 static void rk3x_i2c_realize(DeviceState *dev, Error **errp)
@@ -562,6 +583,8 @@ static void rk3x_i2c_instance_init(Object *obj)
 
     s->scl_released = true;
     s->sda_released = true;
+    s->clock = qdev_init_clock_in(dev, "i2cclk", NULL, NULL, 0);
+    qdev_init_gpio_in_named(dev, rk3x_i2c_soft_reset, "cru-reset", 1);
     qdev_init_gpio_out_named(dev, &s->scl_low, "scl-low", 1);
     qdev_init_gpio_out_named(dev, &s->sda_low, "sda-low", 1);
 }
@@ -584,7 +607,7 @@ static int rk3x_i2c_post_load(void *opaque, int version_id)
 
 static const VMStateDescription vmstate_rk3x_i2c = {
     .name = "rk3x-i2c",
-    .version_id = 3,
+    .version_id = 5,
     .minimum_version_id = 1,
     .post_load = rk3x_i2c_post_load,
     .fields = (const VMStateField[]) {
@@ -606,6 +629,8 @@ static const VMStateDescription vmstate_rk3x_i2c = {
         VMSTATE_BOOL_V(xfer_active, Rk3xI2CState, 2),
         VMSTATE_BOOL_V(scl_released, Rk3xI2CState, 3),
         VMSTATE_BOOL_V(sda_released, Rk3xI2CState, 3),
+        VMSTATE_CLOCK_V(clock, Rk3xI2CState, 4),
+        VMSTATE_BOOL_V(reset_asserted, Rk3xI2CState, 5),
         VMSTATE_END_OF_LIST()
     }
 };

@@ -7,6 +7,7 @@
  */
 
 #include "qemu/osdep.h"
+#include "hw/core/qdev-clock.h"
 #include "hw/core/registerfields.h"
 #include "hw/gpio/rockchip_gpio.h"
 #include "migration/vmstate.h"
@@ -182,13 +183,22 @@ static void rockchip_gpio_set_input(void *opaque, int n, int level)
 
 static uint64_t rockchip_gpio_read(void *opaque, hwaddr addr, unsigned size)
 {
+    RockchipGPIOState *s = ROCKCHIP_GPIO(register_array_get_owner(opaque));
+
+    if (clock_has_source(s->pclk) && !clock_is_enabled(s->pclk)) {
+        return 0;
+    }
     return register_read_memory(opaque, addr, size);
 }
 
 static void rockchip_gpio_write(void *opaque, hwaddr addr, uint64_t value,
                                 unsigned size)
 {
-    register_write_memory(opaque, addr, value, size);
+    RockchipGPIOState *s = ROCKCHIP_GPIO(register_array_get_owner(opaque));
+
+    if (!clock_has_source(s->pclk) || clock_is_enabled(s->pclk)) {
+        register_write_memory(opaque, addr, value, size);
+    }
 }
 
 static const MemoryRegionOps rockchip_gpio_ops = {
@@ -242,17 +252,28 @@ static const RegisterAccessInfo rockchip_gpio_regs_info[] = {
 #undef RO_REG
 #undef WE16
 
+static void rockchip_gpio_reset_registers(RockchipGPIOState *s)
+{
+    for (unsigned int i = 0; i < ARRAY_SIZE(s->regs_info); i++) {
+        register_reset(&s->regs_info[i]);
+    }
+    rockchip_gpio_update_outputs(s);
+    rockchip_gpio_update_irq(s);
+}
+
 static void rockchip_gpio_reset(DeviceState *dev)
 {
     RockchipGPIOState *s = ROCKCHIP_GPIO(dev);
 
-    for (unsigned int i = 0; i < ARRAY_SIZE(s->regs_info); i++) {
-        register_reset(&s->regs_info[i]);
-    }
-
     s->input_level = 0;
-    rockchip_gpio_update_outputs(s);
-    rockchip_gpio_update_irq(s);
+    rockchip_gpio_reset_registers(s);
+}
+
+static void rockchip_gpio_soft_reset(void *opaque, int n, int level)
+{
+    if (level) {
+        rockchip_gpio_reset_registers(ROCKCHIP_GPIO(opaque));
+    }
 }
 
 static void rockchip_gpio_init(Object *obj)
@@ -268,6 +289,8 @@ static void rockchip_gpio_init(Object *obj)
                                          ROCKCHIP_GPIO_MMIO_SIZE);
     sysbus_init_mmio(sbd, &s->reg_array->mem);
     sysbus_init_irq(sbd, &s->irq);
+    s->pclk = qdev_init_clock_in(dev, "pclk", NULL, NULL, 0);
+    qdev_init_gpio_in_named(dev, rockchip_gpio_soft_reset, "cru-reset", 1);
     qdev_init_gpio_in(dev, rockchip_gpio_set_input, ROCKCHIP_GPIO_PINS);
     qdev_init_gpio_out_named(dev, s->output, "gpio-out", ROCKCHIP_GPIO_PINS);
     qdev_init_gpio_out_named(dev, s->output_oe, "gpio-oe",
@@ -288,12 +311,13 @@ static int rockchip_gpio_post_load(void *opaque, int version_id)
 
 static const VMStateDescription vmstate_rockchip_gpio = {
     .name = TYPE_ROCKCHIP_GPIO,
-    .version_id = 1,
+    .version_id = 2,
     .minimum_version_id = 1,
     .post_load = rockchip_gpio_post_load,
     .fields = (const VMStateField[]) {
         VMSTATE_UINT32_ARRAY(regs, RockchipGPIOState, ROCKCHIP_GPIO_NR_REGS),
         VMSTATE_UINT32(input_level, RockchipGPIOState),
+        VMSTATE_CLOCK_V(pclk, RockchipGPIOState, 2),
         VMSTATE_END_OF_LIST(),
     }
 };
