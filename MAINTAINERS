@@ -1131,6 +1131,7 @@ F: tests/qtest/rock5b-plus-test.c
 F: hw/arm/rock-5b.c
 F: include/hw/arm/rk3588.h
 F: hw/misc/rockchip_cru.c
+F: include/hw/misc/rockchip_cru.h
 F: hw/misc/rockchip_otp.c
 F: hw/ssi/rockchip_sfc.c
 F: hw/usb/dwc3-udc.c

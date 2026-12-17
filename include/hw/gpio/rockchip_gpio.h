@@ -27,6 +27,7 @@ struct RockchipGPIOState {
     RegisterInfoArray *reg_array;
     RegisterInfo regs_info[ROCKCHIP_GPIO_NR_REGS];
     uint32_t regs[ROCKCHIP_GPIO_NR_REGS];
+    Clock *pclk;
 
     qemu_irq irq;
     qemu_irq output[ROCKCHIP_GPIO_PINS];

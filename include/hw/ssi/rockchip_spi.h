@@ -37,6 +37,7 @@ struct RockchipSPIState {
     Clock *clock;
     uint32_t clock_hz;
     bool mirror_cs;
+    bool reset_asserted;
     uint32_t sclk_level;
     uint32_t mosi_level;
     uint32_t miso_level;
@@ -69,6 +70,9 @@ struct RockchipSPIState {
     };
     uint32_t remaining;
     uint32_t scheduled_frames;
+    /* Remaining input clocks times 10^9 at the start of the interval. */
+    uint64_t batch_work;
+    int64_t batch_start_ns;
 
     uint16_t tx_fifo[ROCKCHIP_SPI_FIFO_DEPTH];
     uint16_t rx_fifo[ROCKCHIP_SPI_FIFO_DEPTH];
