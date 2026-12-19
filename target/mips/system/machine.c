@@ -372,6 +372,60 @@ static const VMStateDescription mips_vmstate_octeon_crypto = {
     }
 };
 
+static int get_tlb_r5900(QEMUFile *f, void *pv, size_t size,
+                         const VMStateField *field)
+{
+    r4k_tlb_t *v = pv;
+
+    v->S = qemu_get_byte(f) & 1;
+    return 0;
+}
+
+static int put_tlb_r5900(QEMUFile *f, void *pv, size_t size,
+                         const VMStateField *field, JSONWriter *vmdesc)
+{
+    r4k_tlb_t *v = pv;
+
+    qemu_put_byte(f, v->S);
+    return 0;
+}
+
+static const VMStateInfo vmstate_info_tlb_r5900 = {
+    .name = "tlb_entry_r5900",
+    .get  = get_tlb_r5900,
+    .put  = put_tlb_r5900,
+};
+
+static const VMStateDescription vmstate_tlb_r5900 = {
+    .name = "cpu/tlb/r5900",
+    .version_id = 1,
+    .minimum_version_id = 1,
+    .fields = (const VMStateField[]) {
+        VMSTATE_ARRAY(mmu.r4k.tlb, CPUMIPSTLBContext, MIPS_TLB_MAX, 0,
+                      vmstate_info_tlb_r5900, r4k_tlb_t),
+        VMSTATE_END_OF_LIST()
+    }
+};
+
+static bool mips_r5900_needed(void *opaque)
+{
+    MIPSCPU *cpu = opaque;
+
+    return cpu->env.insn_flags & INSN_R5900;
+}
+
+static const VMStateDescription mips_vmstate_r5900 = {
+    .name = "cpu/r5900",
+    .version_id = 1,
+    .minimum_version_id = 1,
+    .needed = mips_r5900_needed,
+    .fields = (const VMStateField[]) {
+        VMSTATE_STRUCT_POINTER(env.tlb, MIPSCPU, vmstate_tlb_r5900,
+                               CPUMIPSTLBContext),
+        VMSTATE_END_OF_LIST()
+    }
+};
+
 static bool mips_mips1_breakpoints_needed(void *opaque)
 {
     MIPSCPU *cpu = opaque;
@@ -513,6 +567,7 @@ const VMStateDescription vmstate_mips_cpu = {
         &mips_vmstate_octeon_multiplier,
         &mips_vmstate_octeon_crypto,
         &mips_vmstate_mips1_breakpoints,
+        &mips_vmstate_r5900,
         NULL
     }
 };

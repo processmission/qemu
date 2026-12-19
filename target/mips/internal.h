@@ -145,6 +145,8 @@ struct r4k_tlb_t {
     unsigned int RI0:1;
     unsigned int RI1:1;
     unsigned int EHINV:1;
+    /* R5900: maps the 16 KiB scratchpad; V, D and PageMask are ignored. */
+    unsigned int S:1;
     uint64_t PFN[2];
 };
 
