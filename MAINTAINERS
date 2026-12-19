@@ -1781,6 +1781,7 @@ F: include/hw/misc/ps2_sif.h
 F: include/hw/misc/ps2_sio2.h
 F: include/hw/timer/ps2_iop_rcnt.h
 F: include/hw/timer/ps2_timer.h
+F: pc-bios/ps2-lite-bios.bin
 F: pc-bios/ps2-lite-bios/
 F: target/mips/tcg/system/r5900_cop2_helper.c
 F: target/mips/tcg/system/tx79*

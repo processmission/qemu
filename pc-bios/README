@@ -100,3 +100,13 @@
   They are built form the SeaBIOS-hppa sources, which is a fork of SeaBIOS
   adapted for hppa.
   SeaBIOS-hppa is available at https://github.com/hdeller/seabios-hppa
+
+- ps2-lite-bios.bin is a small boot ROM (GPL-2.0-or-later, Copyright
+  Process Mission and Mig Yang) for -machine ps2 that starts a 32-bit
+  little-endian ELF kernel given with -kernel. Its sources are in
+  pc-bios/ps2-lite-bios/.
+  The checked-in image (24672 bytes, SHA256
+  d24d555079b51341bc4d4a29240db7f2369de81ddb50063c3299fa47cc95d313) was
+  built with mipsel-linux-muslsf-gcc 13.3.0 and GNU Binutils 2.44 via
+  "make -f pc-bios/ps2-lite-bios/Makefile" (see pc-bios/ps2-lite-bios/README
+  for rebuild instructions; normal QEMU builds do not overwrite this blob).

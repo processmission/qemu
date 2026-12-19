@@ -81,6 +81,7 @@ blobs = [
   'opensbi-riscv64-generic-fw_dynamic.bin',
   'npcm7xx_bootrom.bin',
   'npcm8xx_bootrom.bin',
+  'ps2-lite-bios.bin',
   'vof.bin',
   'vof-nvram.bin',
 ]
