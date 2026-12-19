@@ -91,3 +91,7 @@ config SF32LB52X_PWM
 config PS2_TIMER
     bool
     select REGISTER
+
+config PS2_IOP_RCNT
+    bool
+    select REGISTER

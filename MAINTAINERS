@@ -1751,6 +1751,7 @@ F: hw/mips/ps2_ee.c
 F: hw/mips/ps2_iop.c
 F: hw/misc/ps2_mch.c
 F: hw/misc/ps2_sif.c
+F: hw/timer/ps2_iop_rcnt.c
 F: hw/timer/ps2_timer.c
 F: include/hw/char/ps2_sio.h
 F: include/hw/display/ps2_dve.h
@@ -1768,6 +1769,7 @@ F: include/hw/mips/ps2_iop.h
 F: include/hw/mips/r5900_cop2.h
 F: include/hw/misc/ps2_mch.h
 F: include/hw/misc/ps2_sif.h
+F: include/hw/timer/ps2_iop_rcnt.h
 F: include/hw/timer/ps2_timer.h
 F: target/mips/tcg/system/r5900_cop2_helper.c
 F: target/mips/tcg/system/tx79*

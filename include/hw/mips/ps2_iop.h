@@ -15,6 +15,7 @@
 #include "hw/cpu/cluster.h"
 #include "hw/dma/ps2_iop_dma.h"
 #include "hw/intc/ps2_iop_intc.h"
+#include "hw/timer/ps2_iop_rcnt.h"
 #include "target/mips/cpu.h"
 #include "qom/object.h"
 
@@ -35,6 +36,7 @@ struct PS2IOPState {
     MemoryRegion ram_mirror[PS2_IOP_RAM_MIRRORS - 1];
     PS2IOPINTCState intc;
     PS2IOPDMAState dma;
+    PS2IOPRcntState rcnt;
 
     MemoryRegion *memory;
 };
