@@ -79,6 +79,11 @@ across all desired hosts.
 ``VR5432``
     MIPS64 Processor (VR, 1998)
 
+``R5900``
+    Toshiba TX79 / Emotion Engine MIPS III Processor (R5900, 1999) with
+    128-bit multimedia instructions, single-precision FPU, and COP2
+    interface, as in the PlayStation 2
+
 ``R4000``
     MIPS64 Processor (MIPS III, 1991)
 
