@@ -1093,11 +1093,14 @@ void tlb_set_page_full(CPUState *cpu, int mmu_idx,
         /* I/O or ROMD */
         iotlb = xlat;
         /*
-         * Writes to romd devices must go through MMIO to enable write.
-         * Reads to romd devices go through the ram_ptr found above,
-         * but of course reads to I/O must go through MMIO.
+         * Writes to romd devices must go through MMIO to enable write,
+         * unless the target requested writes to be discarded (e.g. MIPS I
+         * cache isolation).  Pure I/O pages (!is_romd) have no host RAM
+         * backing, so both reads and writes must keep TLB_MMIO.
          */
-        write_flags |= TLB_MMIO;
+        if (!is_romd || !(write_flags & TLB_DISCARD_WRITE)) {
+            write_flags |= TLB_MMIO;
+        }
         if (!is_romd) {
             read_flags = write_flags;
         }
