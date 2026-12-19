@@ -581,3 +581,12 @@ ps2_mch_reset(void) ""
 ps2_mch_ricm_write(uint32_t value, uint32_t sdevid) "value 0x%08" PRIx32 " sdevid %" PRIu32
 ps2_mch_drd_write(uint32_t value) "value 0x%08" PRIx32
 ps2_mch_read(uint32_t addr, uint32_t value, uint32_t sdevid) "addr 0x%02" PRIx32 " value 0x%08" PRIx32 " sdevid %" PRIu32
+
+# ps2_sif.c
+ps2_sif_read(uint64_t addr, uint32_t value) "addr 0x%02" PRIx64 " value 0x%08" PRIx32
+ps2_sif_write(uint64_t addr, uint64_t value) "addr 0x%02" PRIx64 " value 0x%08" PRIx64
+ps2_sif_iop_reg_read(uint64_t addr, uint32_t value) "addr 0x%02" PRIx64 " value 0x%08" PRIx32
+ps2_sif_iop_reg_write(uint64_t addr, uint64_t value) "addr 0x%02" PRIx64 " value 0x%08" PRIx64
+ps2_sif0_tag(uint32_t tadr, uint32_t addr, uint32_t words, bool end) "tadr 0x%06" PRIx32 " addr 0x%06" PRIx32 " words %" PRIu32 " end %d"
+ps2_sif1_tag(uint32_t addr, uint32_t words, bool end) "addr 0x%06" PRIx32 " words %" PRIu32 " end %d"
+ps2_sif_runaway(int ch) "SIF%d chain exceeded step limit"
