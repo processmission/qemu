@@ -39,6 +39,12 @@
 #define VU_RSQRT_LATENCY        13
 #define VU_EFU_LATENCY          12
 
+/* VU0 data addresses with this bit hold the VU1 registers. */
+#define VU0_VU1_REGS            0x400
+
+/* The STATUS flags that follow each instruction, below the sticky ones. */
+#define VU_STATUS_FLAGS         0x3f
+
 /* The arithmetic of upper instructions. */
 enum {
     VU_ADD,
@@ -189,11 +195,48 @@ void ps2_vu_write_reg(PS2VU *vu, unsigned int reg, uint32_t v)
     }
 }
 
+void ps2_vu_write_ctrl_reg(PS2VU *vu, unsigned int reg, uint32_t v)
+{
+    switch (reg) {
+    case 0:
+    case PS2_VU_REG_MAC:
+    case PS2_VU_REG_TPC:
+    case PS2_VU_REG_VPU_STAT:
+        /* Read-only */
+        break;
+    case PS2_VU_REG_STATUS:
+        /* Only the sticky flags can be written. */
+        vu->status = (vu->status & VU_STATUS_FLAGS) |
+                     (v & 0xfff & ~VU_STATUS_FLAGS);
+        break;
+    case PS2_VU_REG_R:
+        vu->r = (v & 0x7fffff) | 0x3f800000;
+        break;
+    default:
+        ps2_vu_write_reg(vu, reg, v);
+        break;
+    }
+}
+
 /* Load a quadword of data memory. */
 static void vu_load(PS2VU *vu, uint32_t addr, uint32_t *v)
 {
-    uint32_t qword = addr & (vu->data_qwords - 1);
-    const uint8_t *mem = vu->data + qword * 16;
+    uint32_t qword;
+    const uint8_t *mem;
+
+    if (vu->vu1 && (addr & VU0_VU1_REGS)) {
+        unsigned int n = addr & 0x3f;
+
+        if (n < 32) {
+            memcpy(v, vu->vu1->vf[n], 16);
+        } else {
+            v[0] = ps2_vu_read_reg(vu->vu1, n - 32);
+            v[1] = v[2] = v[3] = 0;
+        }
+        return;
+    }
+    qword = addr & (vu->data_qwords - 1);
+    mem = vu->data + qword * 16;
 
     for (int f = 0; f < 4; f++) {
         v[f] = ldl_le_p(mem + f * 4);
@@ -204,8 +247,21 @@ static void vu_load(PS2VU *vu, uint32_t addr, uint32_t *v)
 static void vu_store(PS2VU *vu, uint32_t addr, unsigned int dest,
                      const uint32_t *v)
 {
-    uint32_t qword = addr & (vu->data_qwords - 1);
-    uint8_t *mem = vu->data + qword * 16;
+    uint32_t qword;
+    uint8_t *mem;
+
+    if (vu->vu1 && (addr & VU0_VU1_REGS)) {
+        unsigned int n = addr & 0x3f;
+
+        if (n < 32) {
+            vu_set_vf(vu->vu1, n, dest, v);
+        } else if (dest & 8) {
+            ps2_vu_write_ctrl_reg(vu->vu1, n - 32, v[0]);
+        }
+        return;
+    }
+    qword = addr & (vu->data_qwords - 1);
+    mem = vu->data + qword * 16;
 
     for (int f = 0; f < 4; f++) {
         if (dest & (8 >> f)) {
@@ -1006,6 +1062,32 @@ void ps2_vu_run(PS2VU *vu, uint32_t pc)
     qemu_log_mask(LOG_GUEST_ERROR, "%s: program at 0x%x does not end\n",
                   vu->name, pc * 8);
     vu->tpc = pc;
+    vu_flush(vu);
+}
+
+/*
+ * A COP2 macro instruction is a micro upper instruction, or a lower one of
+ * opcode 0x40, in the low 25 bits.  Per PCSX2 R5900OpcodeTables.cpp,
+ * SPECIAL2 rows >= 0x11 (e.g. XITOP, XTOP, XGKICK) are invalid in macro mode.
+ */
+void ps2_vu_macro(PS2VU *vu, uint32_t insn)
+{
+    unsigned int funct = extract32(insn, 0, 6);
+    unsigned int row = extract32(insn, 6, 5);
+    VUResult r;
+
+    assert(is_power_of_2(vu->data_qwords));
+    if (funct < 0x30 || (funct >= 0x3c && row < 0x0c)) {
+        vu_upper(vu, insn & 0x01ffffff, &r);
+        vu_commit(vu, &r);
+    } else if ((funct <= 0x35 && funct != 0x33) ||
+               (funct >= 0x3c && row >= 0x0c && row <= 0x10)) {
+        vu_lower(vu, 0x80000000 | (insn & 0x01ffffff), 0);
+    } else {
+        qemu_log_mask(LOG_GUEST_ERROR, "%s: bad macro 0x%08x\n", vu->name,
+                      insn);
+    }
+    vu->vi[0] = 0;
     vu_flush(vu);
 }
 

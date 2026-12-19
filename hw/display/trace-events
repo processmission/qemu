@@ -242,5 +242,10 @@ ps2_dve_reset(void) ""
 # ps2_vif.c
 ps2_vif_code(const char *vif, uint32_t cmd) "%s code 0x%08x"
 
+# ps2_vu0.c
+ps2_vu0_cfc2(unsigned reg, uint32_t val) "reg %u val 0x%x"
+ps2_vu0_ctc2(unsigned reg, uint32_t val) "reg %u val 0x%x"
+ps2_vu0_start(int vu, uint32_t pc) "VU%d pc 0x%x"
+
 # ps2_vu1.c
 ps2_vu1_xgkick(uint32_t addr, uint32_t qwords) "addr 0x%x qwords %u"

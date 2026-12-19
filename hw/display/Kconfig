@@ -180,3 +180,7 @@ config PS2_VU
 config PS2_VU1
     bool
     select PS2_VU
+
+config PS2_VU0
+    bool
+    select PS2_VU

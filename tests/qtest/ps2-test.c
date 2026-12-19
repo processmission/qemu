@@ -95,12 +95,56 @@
 #define GIF_CTRL        0x10003000
 #define GIF_MODE        0x10003010
 #define GIF_STAT        0x10003020
+#define VIF0_REGS       0x10003800
+#define VIF1_REGS       0x10003c00
 #define VIF1_STAT       0x10003c00
 #define VIF1_FBRST      0x10003c10
 #define VIF1_R0         0x10003d00
+#define VIF0_FIFO       0x10004000
 #define VIF1_FIFO       0x10005000
 #define GIF_FIFO        0x10006000
+#define EE_DMAC_VIF0    0x10008000
+#define EE_DMAC_CHCR    0x00
+#define EE_DMAC_MADR    0x10
+#define EE_DMAC_QWC     0x20
+#define EE_DMAC_TADR    0x30
+#define EE_DMAC_CHCR_TTE 0x040
+#define VIF_STAT        0x00
+#define VIF_FBRST       0x10
+#define VIF_ERR         0x20
+#define VIF_MARK        0x30
+#define VIF_CYCLE       0x40
+#define VIF_ITOPS       0x90
+#define VIF_BASE        0xa0
+#define VIF_OFST        0xb0
+#define VIF_ITOP        0xd0
+#define VIF_STAT_MRK    (1 << 6)
+#define VIF_STAT_INT    (1 << 11)
+#define EE_INTC_VIF0    (1u << 4)
+#define VU0_MICRO       0x11000000
+#define VU0_DATA        0x11004000
+#define VU1_MICRO       0x11008000
 #define VU1_DATA        0x1100c000
+#define EE_VECTOR       0x00000180
+#define COP2_RESULT     0x00200000
+#define COP2_INPUT      0x00210000
+#define COP2_DONE       (COP2_RESULT + 0xa8)
+#define COP2_FAULTS     (COP2_RESULT + 0xc0)
+#define COP2_FAULT      0x48590800 /* cfc2 t9, $vi1 */
+#define COP2_NFAULTS    5
+#define COP2_TIMEOUT_US (5 * G_USEC_PER_SEC)
+#define CAUSE_CE_EXC    0x3000007c
+#define CAUSE_CPU_CE2   (2 << 28 | 11 << 2)
+
+#define F_0_5           0x3f000000
+#define F_1_0           0x3f800000
+#define F_1_5           0x3fc00000
+#define F_2_0           0x40000000
+#define F_2_5           0x40200000
+#define F_3_0           0x40400000
+#define F_3_5           0x40600000
+#define F_4_0           0x40800000
+#define F_4_5           0x40900000
 #define GS_PMODE        0x12000000
 #define GS_SMODE2       0x12000020
 #define GS_DISPFB2      0x12000090
@@ -257,7 +301,9 @@ static const char *const ps2_mtree[] = {
     "0000000010000000-0000000010001fff (prio 0, i/o): ps2-timer",
     "0000000010002000-0000000010002fff (prio -1000, i/o): ps2.ipu",
     "0000000010003000-00000000100030ff (prio 0, i/o): ps2-gs-gif",
+    "0000000010003800-0000000010003bff (prio 0, i/o): ps2.vif0",
     "0000000010003c00-0000000010003fff (prio 0, i/o): ps2.vif1",
+    "0000000010004000-0000000010004fff (prio 0, i/o): ps2.vif0-fifo",
     "0000000010005000-0000000010005fff (prio 0, i/o): ps2.vif1-fifo",
     "0000000010006000-0000000010006fff (prio 0, i/o): ps2-gs-gif-fifo",
     "0000000010007000-0000000010007fff (prio -1000, i/o): ps2.ipu-fifo",
@@ -268,6 +314,16 @@ static const char *const ps2_mtree[] = {
     "000000001000f430-000000001000f44f (prio 0, i/o): ps2-mch",
     "000000001000f500-000000001000f5ff (prio 0, i/o): ps2-dmac-enable",
     "000000001000f000-000000001000ffff (prio -1000, i/o): ps2.ee-sysregs",
+    "0000000011000000-0000000011003fff (prio 0, i/o): ps2.vu0-micro-window",
+    "0000000011000000-0000000011000fff (prio 0, ram): ps2.vu0-micro",
+    "0000000011003000-0000000011003fff (prio 0, ram): "
+        "alias ps2.vu0-micro-mirror3 @ps2.vu0-micro "
+        "0000000000000000-0000000000000fff",
+    "0000000011004000-0000000011007fff (prio 0, i/o): ps2.vu0-data-window",
+    "0000000011004000-0000000011004fff (prio 0, ram): ps2.vu0-data",
+    "0000000011007000-0000000011007fff (prio 0, ram): "
+        "alias ps2.vu0-data-mirror3 @ps2.vu0-data "
+        "0000000000000000-0000000000000fff",
     "0000000011008000-000000001100bfff (prio 0, ram): ps2.vu1-micro",
     "000000001100c000-000000001100ffff (prio 0, ram): ps2.vu1-data",
     "0000000012000000-0000000013ffffff (prio 0, i/o): ps2-gs",
@@ -1248,6 +1304,444 @@ static void test_gs_raster(void)
 }
 #endif
 
+/* VF1, VF2 and a quadword for the GPRs */
+static const uint32_t cop2_input[] = {
+    F_1_0, F_2_0, F_3_0, F_4_0,
+    F_0_5, F_0_5, F_0_5, F_0_5,
+    0x11111111, 0x22222222, 0x33333333, 0x44444444,
+};
+
+/*
+ * VU0 micro: IADDIU VI8, VI0, 0x77 at pair 0, IADDIU VI9, VI0, 0x55 at
+ * pair 2, and DIV Q, VF2x, VF1x at pair 4, written through the first
+ * mirror.  VU1 micro: an empty program at pair 0, then SQ VF1, 0(VI0) and
+ * ISW.x VI3, 1(VI0) at pair 3.  Each lower word comes before its upper
+ * word, and NOP[E] ends a program.
+ */
+static const uint32_t vu0_micro[] = {
+    0x10080077, 0x400002ff, 0x8000033c, 0x000002ff,
+    0x10090055, 0x400002ff, 0x8000033c, 0x000002ff,
+};
+static const uint32_t vu0_micro_div[] = {
+    0x800113bc, 0x400002ff, 0x8000033c, 0x000002ff,
+};
+static const uint32_t vu1_micro[] = {
+    0x8000033c, 0x400002ff, 0x8000033c, 0x000002ff,
+    0x8000033c, 0x000002ff, 0x03e00800, 0x000002ff,
+    0x0b030001, 0x400002ff, 0x8000033c, 0x000002ff,
+};
+
+/* COP2 moves, loads and stores, macros, and VU0 and VU1 micro calls */
+static const uint32_t cop2_code[] = {
+    0x3c10a020, /* lui s0, 0xa020 */
+    0x3c11a021, /* lui s1, 0xa021 */
+    0x0000a025, /* move s4, zero */
+    /* CU2 and CU0 */
+    0x3c085000, /* lui t0, 0x5000 */
+    0x40886000, /* mtc0 t0, Status */
+    0x0000040f, /* sync.p */
+    /* MAC is read-only */
+    0x3409ffff, /* li t1, 0xffff */
+    0x48c98800, /* ctc2 t1, $vi17 */
+    0x484a8800, /* cfc2 t2, $vi17 */
+    0xae0a0000, /* sw t2, 0(s0) */
+    /* VI registers have 16 bits, and VI0 stays 0 */
+    0x3c090001, /* lui t1, 0x1 */
+    0x35292345, /* ori t1, t1, 0x2345 */
+    0x48c90800, /* ctc2 t1, $vi1 */
+    0x484a0800, /* cfc2 t2, $vi1 */
+    0xae0a0004, /* sw t2, 4(s0) */
+    0x48c90000, /* ctc2 t1, $vi0 */
+    0x484a0000, /* cfc2 t2, $vi0 */
+    0xae0a0008, /* sw t2, 8(s0) */
+    /* R keeps 23 bits, FBRST its debug and trap enable bits */
+    0x2409ffff, /* li t1, -1 */
+    0x48c9a000, /* ctc2 t1, $vi20 */
+    0x484aa000, /* cfc2 t2, $vi20 */
+    0xae0a000c, /* sw t2, 12(s0) */
+    0x48c9e000, /* ctc2 t1, $vi28 */
+    0x484ae000, /* cfc2 t2, $vi28 */
+    0xae0a0010, /* sw t2, 16(s0) */
+    /* FBRST reset bits clear the corresponding debug bits */
+    0x34090c0e, /* li t1, 0x0c0e */
+    0x48c9e000, /* ctc2 t1, $vi28 */
+    0x484ae000, /* cfc2 t2, $vi28 */
+    0xae0a00a4, /* sw t2, 164(s0) */
+    0x34090e0c, /* li t1, 0x0e0c */
+    0x48c9e000, /* ctc2 t1, $vi28 */
+    0x484ae000, /* cfc2 t2, $vi28 */
+    0xae0a00ac, /* sw t2, 172(s0) */
+    /* CFC2 sign-extends */
+    0x3c098000, /* lui t1, 0x8000 */
+    0x48c9a800, /* ctc2 t1, $vi21 */
+    0x484aa800, /* cfc2 t2, $vi21 */
+    0xfe0a0018, /* sd t2, 24(s0) */
+    /* QMTC2 and QMFC2 move 128 bits; VF0 stays (0, 0, 0, 1) */
+    0x7a290020, /* lq t1, 32(s1) */
+    0x48a94000, /* qmtc2 t1, $vf8 */
+    0x482a4000, /* qmfc2 t2, $vf8 */
+    0x7e0a0020, /* sq t2, 32(s0) */
+    0x48a90000, /* qmtc2 t1, $vf0 */
+    0x482a0000, /* qmfc2 t2, $vf0 */
+    0x7e0a0030, /* sq t2, 48(s0) */
+    /* LQC2 and SQC2 ignore the low four address bits */
+    0xda210000, /* lqc2 $vf1, 0(s1) */
+    0xda22001c, /* lqc2 $vf2, 28(s1) */
+    0x4be208e8, /* vadd.xyzw $vf3, $vf1, $vf2 */
+    0xfa030040, /* sqc2 $vf3, 64(s0) */
+    0x4be2092c, /* vsub.xyzw $vf4, $vf1, $vf2 */
+    0xfa04005c, /* sqc2 $vf4, 92(s0) */
+    0x4b020968, /* vadd.x $vf5, $vf1, $vf2 */
+    0xfa050060, /* sqc2 $vf5, 96(s0) */
+    /* Integer macros, and Q after a macro VDIV */
+    0x4a0202b2, /* viaddi $vi2, $vi0, 10 */
+    0x4a0208f5, /* vior $vi3, $vi1, $vi2 */
+    0x484a1800, /* cfc2 t2, $vi3 */
+    0xae0a0070, /* sw t2, 112(s0) */
+    0x4a020bbc, /* vdiv $Q, $vf1, $vf2 */
+    0x484ab000, /* cfc2 t2, $vi22 */
+    0xae0a0074, /* sw t2, 116(s0) */
+    /* Micro-only XITOP is rejected in macro mode; vi1 stays 0x2345 */
+    0x4a0106bd, /* bad macro (XITOP encoding) */
+    0x484a0800, /* cfc2 t2, $vi1 */
+    0xae0a00a0, /* sw t2, 160(s0) */
+    /* VU0 data from 0x400 is the VU1 registers */
+    0x34090401, /* li t1, 0x401 */
+    0x48c92000, /* ctc2 t1, $vi4 */
+    0x48c92800, /* ctc2 t1, $vi5 */
+    0x4be41b7d, /* vsqi.xyzw $vf3, ($vi4++) */
+    0x4be72b7c, /* vlqi.xyzw $vf7, ($vi5++) */
+    0xfa070080, /* sqc2 $vf7, 128(s0) */
+    0x484a2000, /* cfc2 t2, $vi4 */
+    0xae0a0078, /* sw t2, 120(s0) */
+    0x34090423, /* li t1, 0x423 */
+    0x48c93000, /* ctc2 t1, $vi6 */
+    0x4b0333ff, /* viswr.x $vi3, ($vi6) */
+    0x4b0733fe, /* vilwr.x $vi7, ($vi6) */
+    0x484a3800, /* cfc2 t2, $vi7 */
+    0xae0a007c, /* sw t2, 124(s0) */
+    /* VU1 MAC via 0x400 stays read-only */
+    0x34090431, /* li t1, 0x431 */
+    0x48c93000, /* ctc2 t1, $vi6 */
+    0x4b0333ff, /* viswr.x $vi3, ($vi6) */
+    0x4b0733fe, /* vilwr.x $vi7, ($vi6) */
+    0x484a3800, /* cfc2 t2, $vi7 */
+    0xae0a009c, /* sw t2, 156(s0) */
+    /* CMSAR1 runs VU1, and VCALLMS and VCALLMSR run VU0 */
+    0x34090003, /* li t1, 0x3 */
+    0x48c9f800, /* ctc2 t1, $vi31 */
+    0x4a000038, /* vcallms 0x0 */
+    0x484a4000, /* cfc2 t2, $vi8 */
+    0xae0a0090, /* sw t2, 144(s0) */
+    0x34090002, /* li t1, 0x2 */
+    0x48c9d800, /* ctc2 t1, $vi27 */
+    0x4a00d839, /* vcallmsr $vi27 */
+    0x484a4800, /* cfc2 t2, $vi9 */
+    0xae0a0094, /* sw t2, 148(s0) */
+    0x484ad800, /* cfc2 t2, $vi27 */
+    0xae0a0098, /* sw t2, 152(s0) */
+    /* Q is ready, and TPC is past the delay slot, when a program ends */
+    0x4a000138, /* vcallms 0x20 */
+    0x484ab000, /* cfc2 t2, $vi22 */
+    0xae0a00b8, /* sw t2, 184(s0) */
+    0x484ad000, /* cfc2 t2, $vi26 */
+    0xae0a00bc, /* sw t2, 188(s0) */
+    /* CTC2 writes only the sticky STATUS flags; CLIP has 24 bits */
+    0x4be10a6c, /* vsub.xyzw $vf9, $vf1, $vf1 */
+    0x34090ffe, /* li t1, 0xffe */
+    0x48c98000, /* ctc2 t1, $vi16 */
+    0x484a8000, /* cfc2 t2, $vi16 */
+    0xae0a00b0, /* sw t2, 176(s0) */
+    0x2409ffff, /* li t1, -1 */
+    0x48c99000, /* ctc2 t1, $vi18 */
+    0x484a9000, /* cfc2 t2, $vi18 */
+    0xae0a00b4, /* sw t2, 180(s0) */
+    /*
+     * Without CU2, COP2 (including BC2F) raises CpU CE=2, even with an
+     * unmapped address.
+     */
+    0x3c081000, /* lui t0, 0x1000 */
+    0x40886000, /* mtc0 t0, Status */
+    0x0000040f, /* sync.p */
+    0x48590800, /* cfc2 t9, $vi1 */
+    0xd80a0000, /* lqc2 $vf10, 0(zero) */
+    0xf8010000, /* sqc2 $vf1, 0(zero) */
+    0x4be20ae8, /* vadd.xyzw $vf11, $vf1, $vf2 */
+    0x49000000, /* bc2f +0 */
+    /* None of them wrote a register */
+    0x3c085000, /* lui t0, 0x5000 */
+    0x40886000, /* mtc0 t0, Status */
+    0x0000040f, /* sync.p */
+    0x482a5000, /* qmfc2 t2, $vf10 */
+    0x7e0a0100, /* sq t2, 256(s0) */
+    0x482a5800, /* qmfc2 t2, $vf11 */
+    0x7e0a0110, /* sq t2, 272(s0) */
+    0x341a0001, /* li k0, 0x1 */
+    0xae1a00a8, /* sw k0, 168(s0) */
+    0x1000ffff, /* b . */
+    0x00000000, /* nop */
+};
+
+/* The general exception vector: record Cause and EPC, and skip the insn */
+static const uint32_t cop2_handler[] = {
+    0x401a6800, /* mfc0 k0, Cause */
+    0x401b7000, /* mfc0 k1, EPC */
+    0x001408c0, /* sll at, s4, 0x3 */
+    0x00300821, /* addu at, at, s0 */
+    0xac3a00c0, /* sw k0, 192(at) */
+    0xac3b00c4, /* sw k1, 196(at) */
+    0x26940001, /* addiu s4, s4, 1 */
+    0x277b0004, /* addiu k1, k1, 4 */
+    0x409b7000, /* mtc0 k1, EPC */
+    0x0000040f, /* sync.p */
+    0x42000018, /* eret */
+};
+
+static void write_words(QTestState *qts, uint64_t addr, const uint32_t *words,
+                        size_t n)
+{
+    for (size_t i = 0; i < n; i++) {
+        qtest_writel(qts, addr + i * 4, words[i]);
+    }
+}
+
+static void assert_qword(QTestState *qts, uint64_t addr, uint32_t x,
+                         uint32_t y, uint32_t z, uint32_t w)
+{
+    g_assert_cmphex(qtest_readl(qts, addr + 0), ==, x);
+    g_assert_cmphex(qtest_readl(qts, addr + 4), ==, y);
+    g_assert_cmphex(qtest_readl(qts, addr + 8), ==, z);
+    g_assert_cmphex(qtest_readl(qts, addr + 12), ==, w);
+}
+
+static void vif_fifo(QTestState *qts, uint64_t fifo, const uint32_t *w,
+                     size_t n)
+{
+    for (size_t i = 0; i < n; i++) {
+        qtest_writel(qts, fifo, w[i]);
+    }
+}
+
+static void test_vif0(void)
+{
+    QTestState *qts = ps2_start();
+    const uint32_t prog[] = {
+        0x4a000000 | 5 << 16 | 0x200,   /* MPG 5, 0x200: wraps to 0 */
+        0x800106bd, 0x000002ff,         /* xitop vi01 */
+        0x10020055, 0x000002ff,         /* iaddiu vi02, vi00, 0x55 */
+        0x800206bc, 0x000002ff,         /* xtop vi02: does nothing */
+        0x0b010000, 0x000002ff,         /* isw.x vi01, 0(vi00) */
+        0x0a820000, 0x400002ff,         /* isw.y vi02, 0(vi00); nop[E] */
+        0x04000000 | 0x1ff,             /* ITOP 0x1ff */
+        0x14000000,                     /* MSCAL 0 */
+    };
+    const uint32_t vif1_only[] = {
+        0x03000005,                     /* BASE 5 */
+        0x02000007,                     /* OFFSET 7 */
+        0x51000001,                     /* DIRECTHL 1: no data on VIF0 */
+        0x50000001,                     /* DIRECT 1 */
+        0x01000203,                     /* STCYCL 3, 2 */
+    };
+    const uint32_t unpack[] = {
+        0x01000101,                     /* STCYCL 1, 1 */
+        0x6c010100,                     /* UNPACK V4-32 1, 0x100: wraps */
+        0x11, 0x22, 0x33, 0x44,
+    };
+    const uint32_t reset[] = {
+        0x30000000, 1, 2,               /* STROW, cut short */
+    };
+
+    /* A VU0 program from VIF0; MSCAL cuts ITOPS to 8 bits for ITOP. */
+    vif_fifo(qts, VIF0_FIFO, prog, ARRAY_SIZE(prog));
+    g_assert_cmphex(qtest_readl(qts, VIF0_REGS + VIF_ITOPS), ==, 0xff);
+    g_assert_cmphex(qtest_readl(qts, VIF0_REGS + VIF_ITOP), ==, 0xff);
+    g_assert_cmphex(qtest_readl(qts, VU0_DATA), ==, 0xff);
+    g_assert_cmphex(qtest_readl(qts, VU0_DATA + 4), ==, 0x55);
+
+    /* The VIFcodes of VIF1 only are dropped. */
+    vif_fifo(qts, VIF0_FIFO, vif1_only, ARRAY_SIZE(vif1_only));
+    g_assert_cmphex(qtest_readl(qts, VIF0_REGS + VIF_BASE), ==, 0);
+    g_assert_cmphex(qtest_readl(qts, VIF0_REGS + VIF_OFST), ==, 0);
+    g_assert_cmphex(qtest_readl(qts, VIF0_REGS + VIF_CYCLE), ==, 0x203);
+
+    /* UNPACK addresses wrap at the 256 qwords of VU0 data. */
+    vif_fifo(qts, VIF0_FIFO, unpack, ARRAY_SIZE(unpack));
+    for (int i = 0; i < 4; i++) {
+        g_assert_cmphex(qtest_readl(qts, VU0_DATA + i * 4), ==, 0x11 * (i + 1));
+    }
+
+    /* FBRST.RST drops the current VIFcode; a 64-bit write is two words. */
+    vif_fifo(qts, VIF0_FIFO, reset, ARRAY_SIZE(reset));
+    qtest_writel(qts, VIF0_REGS + VIF_FBRST, 1);
+    qtest_writeq(qts, VIF0_FIFO, 0x0100030400000000ULL);
+    g_assert_cmphex(qtest_readl(qts, VIF0_REGS + VIF_CYCLE), ==, 0x304);
+
+    /* VIFcode.I raises STAT.INT and EE_INTC_VIF0 (line 4); STC clears it. */
+    qtest_writel(qts, EE_INTC_STAT, EE_INTC_VIF0);
+    qtest_writel(qts, VIF0_FIFO, 0x80000000);
+    g_assert_cmphex(qtest_readl(qts, VIF0_REGS + VIF_STAT) & VIF_STAT_INT,
+                    ==, VIF_STAT_INT);
+    g_assert_cmphex(qtest_readl(qts, EE_INTC_STAT) & EE_INTC_VIF0,
+                    ==, EE_INTC_VIF0);
+    qtest_writel(qts, VIF0_REGS + VIF_FBRST, 8);
+    g_assert_cmphex(qtest_readl(qts, VIF0_REGS + VIF_STAT) & VIF_STAT_INT,
+                    ==, 0);
+    qtest_writel(qts, EE_INTC_STAT, EE_INTC_VIF0);
+
+    /* DMA channel 0, normal: an UNPACK to qword 5 */
+    qtest_writel(qts, 0x100000, 0x6c010005);
+    for (int i = 0; i < 4; i++) {
+        qtest_writel(qts, 0x100004 + i * 4, 0xa0 + i);
+    }
+    for (int i = 5; i < 8; i++) {
+        qtest_writel(qts, 0x100000 + i * 4, 0);
+    }
+    qtest_writel(qts, EE_DMAC_VIF0 + EE_DMAC_MADR, 0x100000);
+    qtest_writel(qts, EE_DMAC_VIF0 + EE_DMAC_QWC, 2);
+    qtest_writel(qts, EE_DMAC_VIF0 + EE_DMAC_CHCR, EE_DMA_CHCR_STR);
+    g_assert_cmphex(qtest_readl(qts, EE_DMAC_VIF0 + EE_DMAC_CHCR) &
+                    EE_DMA_CHCR_STR, ==, 0);
+    for (int i = 0; i < 4; i++) {
+        g_assert_cmphex(qtest_readl(qts, VU0_DATA + 5 * 16 + i * 4), ==,
+                        0xa0 + i);
+    }
+
+    /* Source chain with TTE: the tag's upper half is VIFcodes too. */
+    qtest_writel(qts, 0x100000, 1 | EE_DMA_TAG_END);
+    qtest_writel(qts, 0x100004, 0);
+    qtest_writel(qts, 0x100008, 0x07001234);    /* MARK 0x1234 */
+    qtest_writel(qts, 0x10000c, 0);
+    qtest_writel(qts, 0x100010, 0x01000506);    /* STCYCL 6, 5 */
+    qtest_writel(qts, EE_DMAC_VIF0 + EE_DMAC_TADR, 0x100000);
+    qtest_writel(qts, EE_DMAC_VIF0 + EE_DMAC_CHCR, EE_DMA_CHCR_CHAIN |
+                 EE_DMAC_CHCR_TTE | EE_DMA_CHCR_STR);
+    g_assert_cmphex(qtest_readl(qts, EE_DMAC_VIF0 + EE_DMAC_CHCR) &
+                    EE_DMA_CHCR_STR, ==, 0);
+    g_assert_cmphex(qtest_readl(qts, VIF0_REGS + VIF_MARK), ==, 0x1234);
+    g_assert_cmphex(qtest_readl(qts, VIF0_REGS + VIF_STAT), ==, VIF_STAT_MRK);
+    g_assert_cmphex(qtest_readl(qts, VIF0_REGS + VIF_CYCLE), ==, 0x506);
+
+    /* STAT.FDR is VIF1 only. */
+    qtest_writel(qts, VIF0_REGS + VIF_STAT, 1 << 23);
+    g_assert_cmphex(qtest_readl(qts, VIF0_REGS + VIF_STAT), ==, VIF_STAT_MRK);
+
+    /* ERR keeps its three mask bits. */
+    qtest_writel(qts, VIF0_REGS + VIF_ERR, 0xff);
+    g_assert_cmphex(qtest_readl(qts, VIF0_REGS + VIF_ERR), ==, 7);
+
+    /* FBRST.RST clears ERR; VIF0 keeps STAT.MRK. */
+    qtest_writel(qts, VIF0_REGS + VIF_FBRST, 1);
+    g_assert_cmphex(qtest_readl(qts, VIF0_REGS + VIF_ERR), ==, 0);
+    g_assert_cmphex(qtest_readl(qts, VIF0_REGS + VIF_STAT), ==, VIF_STAT_MRK);
+
+    /* Writing MARK clears STAT.MRK. */
+    qtest_writel(qts, VIF0_REGS + VIF_MARK, 0x42);
+    g_assert_cmphex(qtest_readl(qts, VIF0_REGS + VIF_MARK), ==, 0x42);
+    g_assert_cmphex(qtest_readl(qts, VIF0_REGS + VIF_STAT), ==, 0);
+
+    /* VIF1 RST clears all of STAT. */
+    qtest_writel(qts, VIF1_FIFO, 0x07000001);   /* MARK 1 */
+    qtest_writel(qts, VIF1_REGS + VIF_ERR, 7);
+    qtest_writel(qts, VIF1_REGS + VIF_FBRST, 1);
+    g_assert_cmphex(qtest_readl(qts, VIF1_REGS + VIF_ERR), ==, 0);
+    g_assert_cmphex(qtest_readl(qts, VIF1_REGS + VIF_STAT), ==, 0);
+
+    /* VIF1 takes the same VIFcodes; DIRECTHL takes the rest as data. */
+    vif_fifo(qts, VIF1_FIFO, vif1_only, ARRAY_SIZE(vif1_only));
+    g_assert_cmphex(qtest_readl(qts, VIF1_REGS + VIF_BASE), ==, 5);
+    g_assert_cmphex(qtest_readl(qts, VIF1_REGS + VIF_OFST), ==, 7);
+    g_assert_cmphex(qtest_readl(qts, VIF1_REGS + VIF_CYCLE), ==, 0);
+    qtest_quit(qts);
+}
+
+static void test_cop2(void)
+{
+    QTestState *qts = ps2_boot_args(make_kernel(cop2_code,
+                                                ARRAY_SIZE(cop2_code)),
+                                    "-accel tcg -S");
+    gint64 end = g_get_monotonic_time() + COP2_TIMEOUT_US;
+    uint32_t fault = 0;
+
+    write_words(qts, EE_VECTOR, cop2_handler, ARRAY_SIZE(cop2_handler));
+    write_words(qts, COP2_INPUT, cop2_input, ARRAY_SIZE(cop2_input));
+    write_words(qts, VU0_MICRO, vu0_micro, ARRAY_SIZE(vu0_micro));
+    write_words(qts, VU0_MICRO + 0x1020, vu0_micro_div,
+                ARRAY_SIZE(vu0_micro_div));
+    write_words(qts, VU1_MICRO, vu1_micro, ARRAY_SIZE(vu1_micro));
+    /* Set VIF0.ITOP to 0x77 so an accepted XITOP would clobber $vi1. */
+    qtest_writel(qts, VIF0_FIFO, 0x04000077);
+    qtest_writel(qts, VIF0_FIFO, 0x14000000);
+    qtest_qmp_assert_success(qts, "{ 'execute': 'cont' }");
+    while (qtest_readl(qts, COP2_DONE) != 1) {
+        if (g_get_monotonic_time() > end) {
+            g_autofree char *regs = qtest_hmp(qts, "info registers");
+
+            g_test_message("guest did not finish: %s", regs);
+            g_assert_not_reached();
+        }
+        g_usleep(10 * 1000);
+    }
+
+    /* CTC2 and CFC2 */
+    g_assert_cmphex(qtest_readl(qts, COP2_RESULT + 0x00), ==, 0);
+    g_assert_cmphex(qtest_readl(qts, COP2_RESULT + 0x04), ==, 0x2345);
+    g_assert_cmphex(qtest_readl(qts, COP2_RESULT + 0x08), ==, 0);
+    g_assert_cmphex(qtest_readl(qts, COP2_RESULT + 0x0c), ==, 0x7fffff);
+    /* Writing -1 sets RST0 (bit 1) and RST1 (bit 9), clearing 0x0c0c. */
+    g_assert_cmphex(qtest_readl(qts, COP2_RESULT + 0x10), ==, 0);
+    g_assert_cmphex(qtest_readl(qts, COP2_RESULT + 0xa4), ==, 0x0c00);
+    g_assert_cmphex(qtest_readl(qts, COP2_RESULT + 0xac), ==, 0x000c);
+    g_assert_cmphex(qtest_readq(qts, COP2_RESULT + 0x18), ==,
+                    0xffffffff80000000ULL);
+    /* QMTC2 and QMFC2 */
+    assert_qword(qts, COP2_RESULT + 0x20, 0x11111111, 0x22222222,
+                 0x33333333, 0x44444444);
+    assert_qword(qts, COP2_RESULT + 0x30, 0, 0, 0, F_1_0);
+    /* LQC2, SQC2 and float macros */
+    assert_qword(qts, COP2_RESULT + 0x40, F_1_5, F_2_5, F_3_5, F_4_5);
+    assert_qword(qts, COP2_RESULT + 0x50, F_0_5, F_1_5, F_2_5, F_3_5);
+    assert_qword(qts, COP2_RESULT + 0x60, F_1_5, 0, 0, 0);
+    /* VIOR, VDIV, and rejected XITOP in macro mode */
+    g_assert_cmphex(qtest_readl(qts, COP2_RESULT + 0x70), ==, 0x234f);
+    g_assert_cmphex(qtest_readl(qts, COP2_RESULT + 0x74), ==, F_2_0);
+    g_assert_cmphex(qtest_readl(qts, COP2_RESULT + 0xa0), ==, 0x2345);
+    /* The VU1 registers, through VSQI, VLQI, VISWR and VILWR */
+    g_assert_cmphex(qtest_readl(qts, COP2_RESULT + 0x78), ==, 0x402);
+    g_assert_cmphex(qtest_readl(qts, COP2_RESULT + 0x7c), ==, 0x234f);
+    g_assert_cmphex(qtest_readl(qts, COP2_RESULT + 0x9c), ==, 0);
+    assert_qword(qts, COP2_RESULT + 0x80, F_1_5, F_2_5, F_3_5, F_4_5);
+    assert_qword(qts, VU0_DATA + 0x010, 0, 0, 0, 0);
+    assert_qword(qts, VU0_DATA + 0x230, 0, 0, 0, 0);
+    /* The VU1 program that CMSAR1 ran saw them */
+    assert_qword(qts, VU1_DATA, F_1_5, F_2_5, F_3_5, F_4_5);
+    g_assert_cmphex(qtest_readl(qts, VU1_DATA + 0x10), ==, 0x234f);
+    /* VCALLMS, VCALLMSR and CMSAR0 */
+    g_assert_cmphex(qtest_readl(qts, COP2_RESULT + 0x90), ==, 0x77);
+    g_assert_cmphex(qtest_readl(qts, COP2_RESULT + 0x94), ==, 0x55);
+    g_assert_cmphex(qtest_readl(qts, COP2_RESULT + 0x98), ==, 2);
+    /* Q and TPC after a VU0 program */
+    g_assert_cmphex(qtest_readl(qts, COP2_RESULT + 0xb8), ==, F_0_5);
+    g_assert_cmphex(qtest_readl(qts, COP2_RESULT + 0xbc), ==, 6);
+    /* STATUS keeps Z from VSUB, and CLIP */
+    g_assert_cmphex(qtest_readl(qts, COP2_RESULT + 0xb0), ==, 0xfc1);
+    g_assert_cmphex(qtest_readl(qts, COP2_RESULT + 0xb4), ==, 0xffffff);
+
+    /* With Status.CU2 clear, CFC2, LQC2, SQC2, VADD and BC2F are CpU CE 2 */
+    while (cop2_code[fault] != COP2_FAULT) {
+        fault++;
+    }
+    for (int i = 0; i < COP2_NFAULTS; i++) {
+        g_assert_cmphex(qtest_readl(qts, COP2_FAULTS + i * 8) & CAUSE_CE_EXC,
+                        ==, CAUSE_CPU_CE2);
+        g_assert_cmphex(qtest_readl(qts, COP2_FAULTS + i * 8 + 4), ==,
+                        KSEG0_KERNEL + (fault + i) * 4);
+    }
+    g_assert_cmphex(qtest_readl(qts, COP2_FAULTS + COP2_NFAULTS * 8), ==, 0);
+    assert_qword(qts, COP2_RESULT + 0x100, 0, 0, 0, 0);
+    assert_qword(qts, COP2_RESULT + 0x110, 0, 0, 0, 0);
+    qtest_quit(qts);
+}
+
 static void test_boot_bios(gconstpointer data)
 {
     size_t size = GPOINTER_TO_SIZE(data);
@@ -1371,6 +1865,10 @@ int main(int argc, char **argv)
     qtest_add_func("ps2/gs/gif", test_gs_gif);
     qtest_add_func("ps2/gif", test_gif);
     qtest_add_func("ps2/vif1", test_vif1_vu1);
+    qtest_add_func("ps2/vif0", test_vif0);
+    if (qtest_has_accel("tcg")) {
+        qtest_add_func("ps2/cop2", test_cop2);
+    }
     qtest_add_func("ps2/gs/migrate-idle", test_gs_migrate_idle);
 #ifdef CONFIG_PIXMAN
     qtest_add_func("ps2/gs/field", test_gs_field);

@@ -1,5 +1,6 @@
 mips_system_ss.add(files(
   'cp0_helper.c',
+  'r5900_cop2_helper.c',
   'special_helper.c',
   'tlb_helper.c',
   'tx79_fpu_helper.c',

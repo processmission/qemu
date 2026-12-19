@@ -924,7 +924,118 @@ static bool trans_MTSAH(DisasContext *ctx, arg_MTSAH *a)
     return true;
 }
 
+/*
+ *     COP2 (VU0 macro mode)
+ *     ---------------------
+ * QMFC2   rt, fs            Move a VU0 floating point register to a GPR
+ * CFC2    rt, fs            Move a VU0 integer or control register to a GPR
+ * QMTC2   rt, fs            Move a GPR to a VU0 floating point register
+ * CTC2    rt, fs            Move a GPR to a VU0 integer or control register
+ * BC2     offset            Unimplemented (checks CU2 first)
+ * LQC2    ft, offset(base)  Load a quadword to a VU0 register
+ * SQC2    ft, offset(base)  Store a quadword from a VU0 register
+ *
+ * The remaining COP2 instructions run VU0 upper and lower instructions.
+ * The I (interlock) bit has no effect, as VU0 finishes at once.
+ */
+
 #ifndef CONFIG_USER_ONLY
+static bool trans_QMFC2(DisasContext *ctx, arg_cop2 *a)
+{
+    TCGv_i64 lo = tcg_temp_new_i64();
+    TCGv_i64 hi = tcg_temp_new_i64();
+
+    gen_helper_r5900_vf_read(lo, tcg_env, tcg_constant_i32(a->fs));
+    tcg_gen_ld_i64(hi, tcg_env, offsetof(CPUMIPSState, r5900_cop2_hi));
+    gen_store_gpr(lo, a->rt);
+    gen_store_gpr_hi(hi, a->rt);
+    return true;
+}
+
+static bool trans_QMTC2(DisasContext *ctx, arg_cop2 *a)
+{
+    TCGv_i64 lo = tcg_temp_new_i64();
+    TCGv_i64 hi = tcg_temp_new_i64();
+
+    gen_load_gpr(lo, a->rt);
+    gen_load_gpr_hi(hi, a->rt);
+    gen_helper_r5900_vf_write(tcg_env, tcg_constant_i32(a->fs), lo, hi);
+    return true;
+}
+
+static bool trans_CFC2(DisasContext *ctx, arg_cop2 *a)
+{
+    TCGv_i32 t32 = tcg_temp_new_i32();
+    TCGv t0 = tcg_temp_new();
+
+    gen_helper_r5900_cfc2(t32, tcg_env, tcg_constant_i32(a->fs));
+    tcg_gen_ext_i32_tl(t0, t32);
+    gen_store_gpr(t0, a->rt);
+    return true;
+}
+
+static bool trans_CTC2(DisasContext *ctx, arg_cop2 *a)
+{
+    TCGv_i32 t32 = tcg_temp_new_i32();
+    TCGv t0 = tcg_temp_new();
+
+    gen_load_gpr(t0, a->rt);
+    tcg_gen_trunc_tl_i32(t32, t0);
+    gen_helper_r5900_ctc2(tcg_env, tcg_constant_i32(a->fs), t32);
+    /* CMSAR1 may kick GS and raise an IRQ, so exit the TB outside a slot. */
+    if (!(ctx->hflags & MIPS_HFLAG_BMASK)) {
+        tcg_gen_movi_tl(cpu_PC, ctx->base.pc_next + 4);
+        ctx->base.is_jmp = DISAS_EXIT;
+    }
+    return true;
+}
+
+static bool trans_BC2(DisasContext *ctx, arg_BC2 *a)
+{
+    /* Raise EXCP_CpU(CE=2) when Status.CU2 is clear; BC2* is unimplemented. */
+    gen_helper_r5900_cop2_check(tcg_env);
+    generate_exception_end(ctx, EXCP_RI);
+    return true;
+}
+
+static bool trans_VMACRO(DisasContext *ctx, arg_VMACRO *a)
+{
+    gen_helper_r5900_cop2_macro(tcg_env, tcg_constant_i32(ctx->opcode));
+    return true;
+}
+
+static bool trans_LQC2(DisasContext *ctx, arg_i *a)
+{
+    TCGv_i64 lo = tcg_temp_new_i64();
+    TCGv_i64 hi = tcg_temp_new_i64();
+    TCGv_i64 addr = tcg_temp_new_i64();
+
+    gen_helper_r5900_cop2_check(tcg_env);
+    gen_base_offset_addr(ctx, addr, a->base, a->offset);
+    tcg_gen_andi_i64(addr, addr, ~0xf);
+    tcg_gen_qemu_ld_i64(lo, addr, ctx->mem_idx, mo_endian(ctx) | MO_UQ);
+    tcg_gen_addi_i64(addr, addr, 8);
+    tcg_gen_qemu_ld_i64(hi, addr, ctx->mem_idx, mo_endian(ctx) | MO_UQ);
+    gen_helper_r5900_vf_write(tcg_env, tcg_constant_i32(a->rt), lo, hi);
+    return true;
+}
+
+static bool trans_SQC2(DisasContext *ctx, arg_i *a)
+{
+    TCGv_i64 lo = tcg_temp_new_i64();
+    TCGv_i64 hi = tcg_temp_new_i64();
+    TCGv_i64 addr = tcg_temp_new_i64();
+
+    gen_helper_r5900_vf_read(lo, tcg_env, tcg_constant_i32(a->rt));
+    tcg_gen_ld_i64(hi, tcg_env, offsetof(CPUMIPSState, r5900_cop2_hi));
+    gen_base_offset_addr(ctx, addr, a->base, a->offset);
+    tcg_gen_andi_i64(addr, addr, ~0xf);
+    tcg_gen_qemu_st_i64(lo, addr, ctx->mem_idx, mo_endian(ctx) | MO_UQ);
+    tcg_gen_addi_i64(addr, addr, 8);
+    tcg_gen_qemu_st_i64(hi, addr, ctx->mem_idx, mo_endian(ctx) | MO_UQ);
+    return true;
+}
+
 /*
  *     COP0
  *     ----
@@ -1294,6 +1405,14 @@ static bool trans_##name(DisasContext *ctx, arg_##name * a)     \
     return false;                                               \
 }
 
+GEN_FALSE_TRANS(QMFC2)
+GEN_FALSE_TRANS(QMTC2)
+GEN_FALSE_TRANS(CFC2)
+GEN_FALSE_TRANS(CTC2)
+GEN_FALSE_TRANS(BC2)
+GEN_FALSE_TRANS(VMACRO)
+GEN_FALSE_TRANS(LQC2)
+GEN_FALSE_TRANS(SQC2)
 GEN_FALSE_TRANS(EI)
 GEN_FALSE_TRANS(DI)
 GEN_FALSE_TRANS(BC0)

@@ -31,6 +31,7 @@
 #include "hw/core/qdev-properties.h"
 #include "hw/core/qdev-clock.h"
 #include "fpu_helper.h"
+#include "hw/mips/r5900_cop2.h"
 #ifndef CONFIG_USER_ONLY
 #include "semihosting/semihost.h"
 #endif
@@ -603,6 +604,9 @@ static void mips_cpu_initfn(Object *obj)
     env->cpu_model = mcc->cpu_def;
 #ifndef CONFIG_USER_ONLY
     if (mcc->cpu_def->insn_flags & INSN_R5900) {
+        /* Weak link: the SoC owns both the CPU and the embedded VU0. */
+        object_property_add_link(obj, "cop2", TYPE_R5900_COP2, &cpu->cop2,
+                                 qdev_prop_allow_set_link_before_realize, 0);
         qdev_init_gpio_in_named(DEVICE(obj), tx79_set_cpcond0, "cpcond0", 1);
     }
 #endif
@@ -761,11 +765,22 @@ static void mips_register_cpudef_type(const struct mips_def_t *def)
     g_free(typename);
 }
 
+#ifndef CONFIG_USER_ONLY
+static const TypeInfo r5900_cop2_info = {
+    .name = TYPE_R5900_COP2,
+    .parent = TYPE_INTERFACE,
+    .class_size = sizeof(R5900Cop2Class),
+};
+#endif
+
 static void mips_cpu_register_types(void)
 {
     int i;
 
     type_register_static(&mips_cpu_type_info);
+#ifndef CONFIG_USER_ONLY
+    type_register_static(&r5900_cop2_info);
+#endif
     for (i = 0; i < mips_defs_number; i++) {
         mips_register_cpudef_type(&mips_defs[i]);
     }

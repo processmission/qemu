@@ -84,12 +84,17 @@ static void vif_start_vu(PS2VIF *vif, uint32_t pc)
     uint32_t *regs = vif->regs;
     uint32_t *stat = &regs[VIF_REG(PS2_VIF_STAT)];
 
-    /* Swap the double buffer. */
-    regs[VIF_REG(PS2_VIF_TOP)] = regs[VIF_REG(PS2_VIF_TOPS)];
-    regs[VIF_REG(PS2_VIF_ITOP)] = regs[VIF_REG(PS2_VIF_ITOPS)];
-    *stat ^= PS2_VIF_STAT_DBF;
-    regs[VIF_REG(PS2_VIF_TOPS)] = regs[VIF_REG(PS2_VIF_BASE)] +
-        ((*stat & PS2_VIF_STAT_DBF) ? regs[VIF_REG(PS2_VIF_OFST)] : 0);
+    if (vif->vif1) {
+        /* Swap the double buffer. */
+        regs[VIF_REG(PS2_VIF_TOP)] = regs[VIF_REG(PS2_VIF_TOPS)];
+        regs[VIF_REG(PS2_VIF_ITOP)] = regs[VIF_REG(PS2_VIF_ITOPS)];
+        *stat ^= PS2_VIF_STAT_DBF;
+        regs[VIF_REG(PS2_VIF_TOPS)] = regs[VIF_REG(PS2_VIF_BASE)] +
+            ((*stat & PS2_VIF_STAT_DBF) ? regs[VIF_REG(PS2_VIF_OFST)] : 0);
+    } else {
+        regs[VIF_REG(PS2_VIF_ITOPS)] &= 0xff;
+        regs[VIF_REG(PS2_VIF_ITOP)] = regs[VIF_REG(PS2_VIF_ITOPS)];
+    }
     ps2_vu_run(vif->vu, pc);
 }
 
@@ -147,7 +152,7 @@ static void vif_unpack(PS2VIF *vif)
     uint32_t addr = extract32(cmd, 0, 10);
     uint32_t vec = 0;
 
-    if (extract32(cmd, 15, 1)) {
+    if (vif->vif1 && extract32(cmd, 15, 1)) {
         addr += regs[VIF_REG(PS2_VIF_TOPS)];
     }
 
@@ -264,6 +269,23 @@ static void vif_data(PS2VIF *vif, uint32_t word)
     }
 }
 
+/* The VIFcodes that only VIF1 has */
+static bool vif_vif1_only(unsigned int op)
+{
+    switch (op) {
+    case VIF_OFFSET:
+    case VIF_BASE:
+    case VIF_MSKPATH3:
+    case VIF_FLUSH:
+    case VIF_FLUSHA:
+    case VIF_DIRECT:
+    case VIF_DIRECTHL:
+        return true;
+    default:
+        return false;
+    }
+}
+
 static void vif_command(PS2VIF *vif, uint32_t cmd)
 {
     unsigned int op = extract32(cmd, 24, 7);
@@ -298,6 +320,10 @@ static void vif_command(PS2VIF *vif, uint32_t cmd)
             vif_unpack(vif);
         }
         return;
+    }
+    if (!vif->vif1 && vif_vif1_only(op)) {
+        regs[VIF_REG(PS2_VIF_STAT)] |= PS2_VIF_STAT_ER1;
+        op = 0x7f;
     }
 
     switch (op) {
@@ -378,14 +404,14 @@ void ps2_vif_write(PS2VIF *vif, const uint8_t *buf, uint32_t len)
     }
 }
 
-/* FBRST.RST: drop the current VIFcode and clear STAT/ERR. */
+/* FBRST.RST: drop the current VIFcode; VIF0 keeps STAT.MRK. */
 static void vif_reset_parser(PS2VIF *vif)
 {
     vif->cmd = 0;
     vif->cmd_left = 0;
     vif->cmd_addr = 0;
     vif->unpack_len = 0;
-    vif->regs[VIF_REG(PS2_VIF_STAT)] = 0;
+    vif->regs[VIF_REG(PS2_VIF_STAT)] &= vif->vif1 ? 0 : PS2_VIF_STAT_MRK;
     vif->regs[VIF_REG(PS2_VIF_ERR)] = 0;
     vif_update_irq(vif);
 }
@@ -419,7 +445,10 @@ static uint64_t vif_stat_pre_write(RegisterInfo *reg, uint64_t val)
     PS2VIF *vif = reg->opaque;
     uint32_t old = vif->regs[R_STAT];
 
-    return (old & ~R_STAT_FDR_MASK) | (val & R_STAT_FDR_MASK);
+    if (vif->vif1) {
+        return (old & ~R_STAT_FDR_MASK) | (val & R_STAT_FDR_MASK);
+    }
+    return old;
 }
 
 static uint64_t vif_fbrst_post_read(RegisterInfo *reg, uint64_t val)
@@ -548,12 +577,14 @@ static const MemoryRegionOps vif_fifo_ops = {
     },
 };
 
-void ps2_vif_init(PS2VIF *vif, Object *owner, const char *name, PS2VU *vu)
+void ps2_vif_init(PS2VIF *vif, Object *owner, const char *name, bool vif1,
+                  PS2VU *vu)
 {
     g_autofree char *fifo = g_strdup_printf("%s-fifo", name);
     RegisterInfoArray *reg_array;
 
     vif->name = name;
+    vif->vif1 = vif1;
     vif->owner = DEVICE(owner);
     vif->vu = vu;
     reg_array = register_init_block32(DEVICE(owner), ps2_vif_regs_info,
@@ -599,7 +630,7 @@ int ps2_vif_post_load(PS2VIF *vif)
         break;
     case VIF_DIRECT:
     case VIF_DIRECTHL:
-        max = 0x10000 * 4;
+        max = vif->vif1 ? 0x10000 * 4 : 0;
         break;
     default:
         max = 0;
