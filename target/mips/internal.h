@@ -344,11 +344,15 @@ static inline void compute_hflags(CPUMIPSState *env)
     if ((env->insn_flags & ISA_MIPS3) &&
         (((env->hflags & MIPS_HFLAG_KSU) != MIPS_HFLAG_UM) ||
          (env->CP0_Status & (1 << CP0St_PX)) ||
-         (env->CP0_Status & (1 << CP0St_UX)))) {
+         (env->CP0_Status & (1 << CP0St_UX)) ||
+         /* The R5900 has 64-bit operations in all modes. */
+         (env->insn_flags & INSN_R5900))) {
         env->hflags |= MIPS_HFLAG_64;
     }
 
-    if (!(env->insn_flags & ISA_MIPS3)) {
+    if (!(env->insn_flags & ISA_MIPS3) ||
+        /* The R5900 has 32-bit addresses in all modes. */
+        (env->insn_flags & INSN_R5900)) {
         env->hflags |= MIPS_HFLAG_AWRAP;
     } else if (((env->hflags & MIPS_HFLAG_KSU) == MIPS_HFLAG_UM) &&
                !(env->CP0_Status & (1 << CP0St_UX))) {
