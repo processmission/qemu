@@ -257,6 +257,7 @@ system_ss.add(when: 'CONFIG_PS2_CDVD', if_true: files('ps2_cdvd.c'))
 system_ss.add(when: 'CONFIG_PS2_IOP_SSBUS', if_true: files('ps2_iop_ssbus.c'))
 system_ss.add(when: 'CONFIG_PS2_MCH', if_true: files('ps2_mch.c'))
 system_ss.add(when: 'CONFIG_PS2_SIF', if_true: files('ps2_sif.c'))
+system_ss.add(when: 'CONFIG_PS2_SIO2', if_true: files('ps2_sio2.c'))
 
 system_ss.add(when: 'CONFIG_RK3588', if_true: files(
   'rockchip_cru.c',

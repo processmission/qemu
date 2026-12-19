@@ -24,6 +24,7 @@
 #define PS2_IOP_SSBUS_BASE  0x1f801000
 #define PS2_IOP_SSBUS2_BASE 0x1f801400
 #define PS2_IOP_ICFG_BASE   0x1f801450
+#define PS2_IOP_SIO2_BASE   0x1f808200
 
 #define PS2_IOP_UNIMPLEMENTED(name, base, size, prio) \
     { "unimpl-" name, "ps2." name, base, size, prio }
@@ -60,6 +61,7 @@ static void ps2_iop_init(Object *obj)
     object_initialize_child(obj, "rcnt", &s->rcnt, TYPE_PS2_IOP_RCNT);
     object_initialize_child(obj, "ssbus", &s->ssbus, TYPE_PS2_IOP_SSBUS);
     qdev_pass_gpios(DEVICE(&s->ssbus), DEVICE(obj), "sbus");
+    object_initialize_child(obj, "sio2", &s->sio2, TYPE_PS2_SIO2);
 }
 
 static void ps2_iop_realize(DeviceState *dev, Error **errp)
@@ -149,6 +151,18 @@ static void ps2_iop_realize(DeviceState *dev, Error **errp)
                                 sysbus_mmio_get_region(sbd, 1));
     memory_region_add_subregion(s->memory, PS2_IOP_ICFG_BASE,
                                 sysbus_mmio_get_region(sbd, 2));
+
+    sbd = SYS_BUS_DEVICE(&s->sio2);
+    object_property_set_link(OBJECT(sbd), "iop-memory", OBJECT(s->memory),
+                             &error_abort);
+    object_property_set_link(OBJECT(sbd), "iop-dma", OBJECT(&s->dma),
+                             &error_abort);
+    if (!sysbus_realize(sbd, errp)) {
+        return;
+    }
+    memory_region_add_subregion(s->memory, PS2_IOP_SIO2_BASE,
+                                sysbus_mmio_get_region(sbd, 0));
+    sysbus_connect_irq(sbd, 0, qdev_get_gpio_in(dev, PS2_IOP_INTC_SIO2));
 
     create_unimplemented_devices(OBJECT(s), s->memory, ps2_iop_unimpl_devices);
 }

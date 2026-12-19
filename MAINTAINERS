@@ -1753,6 +1753,7 @@ F: hw/misc/ps2_cdvd.c
 F: hw/misc/ps2_iop_ssbus.c
 F: hw/misc/ps2_mch.c
 F: hw/misc/ps2_sif.c
+F: hw/misc/ps2_sio2.c
 F: hw/timer/ps2_iop_rcnt.c
 F: hw/timer/ps2_timer.c
 F: include/hw/char/ps2_sio.h
@@ -1773,6 +1774,7 @@ F: include/hw/misc/ps2_cdvd.h
 F: include/hw/misc/ps2_iop_ssbus.h
 F: include/hw/misc/ps2_mch.h
 F: include/hw/misc/ps2_sif.h
+F: include/hw/misc/ps2_sio2.h
 F: include/hw/timer/ps2_iop_rcnt.h
 F: include/hw/timer/ps2_timer.h
 F: target/mips/tcg/system/r5900_cop2_helper.c

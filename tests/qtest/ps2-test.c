@@ -92,6 +92,7 @@
 #define EE_IOP_DMA1     0x1f801080
 #define EE_IOP_DMA2     0x1f801500
 #define IOP_DMA_MADR    0x0
+#define IOP_DMA_BCR     0x4
 #define IOP_DMA_CHCR    0x8
 #define IOP_DMA_TADR    0xc
 #define IOP_DMA_DPCR    0x70
@@ -197,6 +198,30 @@
 #define CDVD_IRQ_EJECT  BIT(3)
 #define CDVD_NVM_SIZE   1024
 #define IOP_INTC_CDVD   2
+
+#define EE_SIO2         0x1f808200
+#define SIO2_SEND3(n)   (EE_SIO2 + (n) * 4)
+#define SIO2_SEND1(n)   (EE_SIO2 + 0x40 + (n) * 8)
+#define SIO2_SEND2(n)   (EE_SIO2 + 0x44 + (n) * 8)
+#define SIO2_DATAIN     (EE_SIO2 + 0x60)
+#define SIO2_DATAOUT    (EE_SIO2 + 0x64)
+#define SIO2_CTRL       (EE_SIO2 + 0x68)
+#define SIO2_RECV1      (EE_SIO2 + 0x6c)
+#define SIO2_RECV2      (EE_SIO2 + 0x70)
+#define SIO2_RECV3      (EE_SIO2 + 0x74)
+#define SIO2_FIFO_TX    (EE_SIO2 + 0x78)
+#define SIO2_FIFO_RX    (EE_SIO2 + 0x7c)
+#define SIO2_ISTAT      (EE_SIO2 + 0x80)
+#define SIO2_CMD(len, port) ((len) << 8 | (port))
+#define SIO2_CTRL_RESET 0x3bc
+#define SIO2_CTRL_START 0x3bd
+#define SIO2_NO_PAD     0x1d100
+#define SIO2_PORT2_PAD  0x2d100
+#define SIO2_BOTH_PADS  0x3d200
+#define IOP_INTC_SIO2   17
+#define IOP_DMA_SIO2IN  4   /* channel 11 */
+#define IOP_DMA_SIO2OUT 5   /* channel 12 */
+#define IOP_DMA_SLICE   0x01000200
 
 #define GIF_CTRL        0x10003000
 #define GIF_MODE        0x10003010
@@ -649,6 +674,7 @@ static const char *const ps2_mtree[] = {
     "000000001f802000-000000001f802fff (prio -1001, i/o): ps2.iop-hw2",
     "000000001f803000-000000001f803fff (prio -1001, i/o): ps2.iop-hw3",
     "000000001f808000-000000001f808fff (prio -1001, i/o): ps2.iop-hw8",
+    "000000001f808200-000000001f8082ff (prio 0, i/o): ps2-sio2",
     "000000001f808400-000000001f8085ff (prio -1000, i/o): ps2.ilink",
     "000000001fc00000-000000001fffffff (prio 0, rom): "
         "alias ps2.iop-rom0 @ps2.rom0",
@@ -3303,6 +3329,276 @@ static void test_cdvd_files(void)
     g_assert_cmpint(rmdir(dir), ==, 0);
 }
 
+static void sio2_send(QTestState *qts, const uint8_t *buf, size_t len)
+{
+    for (size_t i = 0; i < len; i++) {
+        qtest_writeb(qts, SIO2_DATAIN, buf[i]);
+    }
+}
+
+static void sio2_ack_iop(QTestState *qts)
+{
+    qtest_writel(qts, EE_IOP_INTC + IOP_INTC_STAT,
+                 (uint32_t)~BIT(IOP_INTC_SIO2));
+    g_assert_cmphex(iop_stat(qts) & BIT(IOP_INTC_SIO2), ==, 0);
+}
+
+static void sio2_assert_reset(QTestState *qts)
+{
+    g_assert_cmphex(qtest_readl(qts, SIO2_CTRL), ==, SIO2_CTRL_RESET);
+    g_assert_cmphex(qtest_readl(qts, SIO2_RECV1), ==, SIO2_NO_PAD);
+    g_assert_cmphex(qtest_readl(qts, SIO2_RECV2), ==, 0xf);
+    g_assert_cmphex(qtest_readl(qts, SIO2_RECV3), ==, 0);
+    g_assert_cmphex(qtest_readl(qts, SIO2_ISTAT), ==, 0);
+    g_assert_cmphex(qtest_readl(qts, SIO2_SEND3(1)), ==, 0);
+    g_assert_cmphex(qtest_readl(qts, SIO2_SEND1(3)), ==, 0);
+}
+
+static const uint8_t sio2_pad_cmd[] = { 0x01, 0x42, 0x00 };
+
+static void test_sio2(void)
+{
+    QTestState *qts = ps2_boot(make_bios(true, BIOS_TEST_SIZE));
+    static const uint8_t memcard_cmd[] = { 0x81, 0x00, 0x00 };
+    static const uint8_t multitap_cmd[] = { 0x21, 0x00 };
+
+    sio2_assert_reset(qts);
+    g_assert_cmphex(qtest_readb(qts, SIO2_DATAOUT), ==, 0xff);
+
+    /* SEND1 and SEND2 interleave; the last SEND3 entry is at 0x3c. */
+    qtest_writel(qts, SIO2_SEND1(0), 0x11);
+    qtest_writel(qts, SIO2_SEND2(0), 0x22);
+    qtest_writel(qts, SIO2_SEND1(3), 0x33);
+    qtest_writel(qts, SIO2_SEND2(3), 0x44);
+    qtest_writel(qts, SIO2_SEND3(15), 0x55);
+    g_assert_cmphex(qtest_readl(qts, SIO2_SEND1(0)), ==, 0x11);
+    g_assert_cmphex(qtest_readl(qts, SIO2_SEND2(0)), ==, 0x22);
+    g_assert_cmphex(qtest_readl(qts, SIO2_SEND1(3)), ==, 0x33);
+    g_assert_cmphex(qtest_readl(qts, SIO2_SEND2(3)), ==, 0x44);
+    g_assert_cmphex(qtest_readl(qts, SIO2_SEND3(15)), ==, 0x55);
+
+    /* FIFO_TX and FIFO_RX store written values. */
+    qtest_writel(qts, SIO2_FIFO_TX, 0x12345678);
+    qtest_writel(qts, SIO2_FIFO_RX, 0x9abcdef0);
+    g_assert_cmphex(qtest_readl(qts, SIO2_FIFO_TX), ==, 0x12345678);
+    g_assert_cmphex(qtest_readl(qts, SIO2_FIFO_RX), ==, 0x9abcdef0);
+
+    /*
+     * No pad answers on either port, and a memory card command finds
+     * nothing.  The queue ends at the first empty entry.
+     */
+    qtest_writel(qts, SIO2_SEND3(1), SIO2_CMD(3, 0));
+    qtest_writel(qts, SIO2_SEND3(2), SIO2_CMD(3, 0));
+    qtest_writel(qts, SIO2_SEND3(3), 0);
+    qtest_writel(qts, SIO2_SEND3(0), SIO2_CMD(3, 1));
+    g_assert_cmphex(qtest_readl(qts, SIO2_RECV1), ==, 0);
+    qtest_writel(qts, SIO2_CTRL, SIO2_CTRL_RESET);
+    sio2_send(qts, sio2_pad_cmd, 3);
+    g_assert_cmphex(qtest_readl(qts, SIO2_RECV1), ==, SIO2_PORT2_PAD);
+    sio2_send(qts, sio2_pad_cmd, 3);
+    g_assert_cmphex(qtest_readl(qts, SIO2_RECV1), ==, SIO2_BOTH_PADS);
+    sio2_send(qts, memcard_cmd, 3);
+    g_assert_cmphex(qtest_readl(qts, SIO2_RECV1), ==, SIO2_NO_PAD);
+    sio2_send(qts, sio2_pad_cmd, 3);
+    g_assert_cmphex(qtest_readl(qts, SIO2_RECV1), ==, SIO2_NO_PAD);
+    for (int i = 0; i < 9; i++) {
+        g_assert_cmphex(qtest_readb(qts, SIO2_DATAOUT), ==, 0xff);
+    }
+
+    /* A multitap probe on the second port */
+    qtest_writel(qts, SIO2_SEND3(1), SIO2_CMD(2, 1));
+    qtest_writel(qts, SIO2_SEND3(0), SIO2_CMD(2, 1));
+    sio2_send(qts, sio2_pad_cmd, 2);
+    sio2_send(qts, multitap_cmd, 2);
+    g_assert_cmphex(qtest_readl(qts, SIO2_RECV1), ==, SIO2_BOTH_PADS);
+
+    /*
+     * Starting the queue keeps it; a CTRL write with the reset bits and
+     * without START goes back to the first entry.
+     */
+    qtest_writel(qts, SIO2_SEND3(1), SIO2_CMD(3, 0));
+    qtest_writel(qts, SIO2_SEND3(2), 0);
+    qtest_writel(qts, SIO2_SEND3(0), SIO2_CMD(3, 1));
+    sio2_send(qts, sio2_pad_cmd, 2);
+    qtest_writel(qts, SIO2_CTRL, SIO2_CTRL_START);
+    sio2_send(qts, sio2_pad_cmd + 2, 1);
+    g_assert_cmphex(qtest_readl(qts, SIO2_RECV1), ==, SIO2_PORT2_PAD);
+    sio2_send(qts, sio2_pad_cmd, 2);
+    qtest_writel(qts, SIO2_CTRL, SIO2_CTRL_RESET);
+    sio2_send(qts, sio2_pad_cmd, 3);
+    sio2_send(qts, sio2_pad_cmd, 3);
+    g_assert_cmphex(qtest_readl(qts, SIO2_RECV1), ==, 0x3d300);
+
+    /* START raises IOP interrupt 17 once until ISTAT is cleared. */
+    g_assert_cmphex(qtest_readl(qts, SIO2_CTRL), ==, SIO2_CTRL_RESET);
+    g_assert_cmphex(qtest_readl(qts, SIO2_ISTAT), ==, 1);
+    g_assert_cmphex(iop_stat(qts) & BIT(IOP_INTC_SIO2), ==,
+                    BIT(IOP_INTC_SIO2));
+    sio2_ack_iop(qts);
+    qtest_writel(qts, SIO2_CTRL, SIO2_CTRL_START);
+    g_assert_cmphex(iop_stat(qts) & BIT(IOP_INTC_SIO2), ==, 0);
+    qtest_writel(qts, SIO2_ISTAT, 2);
+    g_assert_cmphex(qtest_readl(qts, SIO2_ISTAT), ==, 1);
+    qtest_writel(qts, SIO2_ISTAT, 1);
+    g_assert_cmphex(qtest_readl(qts, SIO2_ISTAT), ==, 0);
+    qtest_writel(qts, SIO2_CTRL, SIO2_CTRL_START);
+    g_assert_cmphex(iop_stat(qts) & BIT(IOP_INTC_SIO2), ==,
+                    BIT(IOP_INTC_SIO2));
+    sio2_ack_iop(qts);
+
+    /* Bytes after the sixteenth command are dropped. */
+    for (int i = 15; i >= 0; i--) {
+        qtest_writel(qts, SIO2_SEND3(i), SIO2_CMD(1, 1));
+    }
+    for (int i = 0; i < 16; i++) {
+        sio2_send(qts, sio2_pad_cmd, 1);
+    }
+    g_assert_cmphex(qtest_readl(qts, SIO2_RECV1), ==, 0x2d200);
+    sio2_send(qts, sio2_pad_cmd, 1);
+    g_assert_cmphex(qtest_readl(qts, SIO2_RECV1), ==, 0x2d200);
+
+    /* A command keeps the port that SEND3 gave it when it started. */
+    qtest_writel(qts, SIO2_SEND3(1), SIO2_CMD(3, 0));
+    qtest_writel(qts, SIO2_SEND3(0), SIO2_CMD(3, 1));
+    sio2_send(qts, sio2_pad_cmd, 3);
+    sio2_send(qts, sio2_pad_cmd, 1);
+    qtest_writel(qts, SIO2_SEND3(1), SIO2_CMD(3, 1));
+    sio2_send(qts, sio2_pad_cmd + 1, 2);
+    g_assert_cmphex(qtest_readl(qts, SIO2_RECV1), ==, SIO2_BOTH_PADS);
+
+    /* DATAIN and DATAOUT take bytes, the other registers words. */
+    qtest_writel(qts, SIO2_SEND3(0), SIO2_CMD(3, 1));
+    qtest_writel(qts, SIO2_DATAIN, 0x01);
+    qtest_writew(qts, SIO2_DATAIN, 0x01);
+    qtest_writeb(qts, SIO2_DATAOUT, 0x01);
+    qtest_writew(qts, SIO2_CTRL, 0);
+    g_assert_cmphex(qtest_readl(qts, SIO2_DATAOUT), ==, 0);
+    g_assert_cmphex(qtest_readb(qts, SIO2_DATAIN), ==, 0);
+    g_assert_cmphex(qtest_readw(qts, SIO2_CTRL), ==, 0);
+    g_assert_cmphex(qtest_readl(qts, SIO2_CTRL), ==, SIO2_CTRL_RESET);
+    sio2_send(qts, sio2_pad_cmd, 2);
+    g_assert_cmphex(qtest_readl(qts, SIO2_RECV1), ==, 0);
+    sio2_send(qts, sio2_pad_cmd + 2, 1);
+    g_assert_cmphex(qtest_readl(qts, SIO2_RECV1), ==, SIO2_PORT2_PAD);
+
+    qtest_writel(qts, SIO2_RECV2, 0x1234);
+    qtest_writel(qts, SIO2_RECV3, 0x5678);
+    g_assert_cmphex(qtest_readl(qts, SIO2_RECV2), ==, 0x1234);
+    g_assert_cmphex(qtest_readl(qts, SIO2_RECV3), ==, 0x5678);
+    g_assert_cmphex(qtest_readl(qts, EE_SIO2 + 0x84), ==, 0);
+
+    qtest_system_reset(qts);
+    sio2_assert_reset(qts);
+    g_assert_cmphex(qtest_readl(qts, SIO2_SEND3(0)), ==, 0);
+    qtest_quit(qts);
+}
+
+static void test_sio2_dma(void)
+{
+    QTestState *qts = ps2_boot(make_bios(true, BIOS_TEST_SIZE));
+    uint32_t in = IOP_DMA_CH(EE_IOP_DMA2, IOP_DMA_SIO2IN);
+    uint32_t out = IOP_DMA_CH(EE_IOP_DMA2, IOP_DMA_SIO2OUT);
+    static const uint8_t cmds[] = {
+        0x01, 0x42, 0x00, 0x00, 0x01, 0x42, 0x00, 0x00,
+    };
+    uint8_t reply[12];
+
+    qtest_writel(qts, EE_IOP_DMA2 + IOP_DMA_DPCR,
+                 IOP_DMA_DPCR_RESET | IOP_DPCR_EN(IOP_DMA_SIO2IN) |
+                 IOP_DPCR_EN(IOP_DMA_SIO2OUT));
+
+    /* Each SIO2in block is one command, whatever its length in SEND3. */
+    qtest_memwrite(qts, EE_IOP_RAM_BASE + 0x1000, cmds, sizeof(cmds));
+    qtest_writel(qts, SIO2_SEND3(1), SIO2_CMD(3, 0));
+    qtest_writel(qts, SIO2_SEND3(2), 0);
+    qtest_writel(qts, SIO2_SEND3(0), SIO2_CMD(3, 1));
+    qtest_writel(qts, SIO2_CTRL, SIO2_CTRL_RESET);
+    qtest_writel(qts, in + IOP_DMA_MADR, 0x1000);
+    qtest_writel(qts, in + IOP_DMA_BCR, 2 << 16 | 1);
+    qtest_writel(qts, in + IOP_DMA_CHCR,
+                 IOP_DMA_SLICE | IOP_DMA_CHCR_FROM_RAM);
+    g_assert_cmphex(qtest_readl(qts, in + IOP_DMA_CHCR), ==,
+                    0x200 | IOP_DMA_CHCR_FROM_RAM);
+    g_assert_cmphex(qtest_readl(qts, in + IOP_DMA_MADR), ==, 0x1008);
+    g_assert_cmphex(qtest_readl(qts, SIO2_RECV1), ==, SIO2_BOTH_PADS);
+
+    /* Switching back to CPU DATAIN after DMA11 uses SEND3 length (3, not 4). */
+    qtest_writel(qts, SIO2_RECV1, 0);
+    qtest_writel(qts, SIO2_CTRL, SIO2_CTRL_RESET);
+    sio2_send(qts, sio2_pad_cmd, 3);
+    g_assert_cmphex(qtest_readl(qts, SIO2_RECV1), ==, SIO2_PORT2_PAD);
+
+    /* SIO2out writes 0xff for every reply byte. */
+    memset(reply, 0, sizeof(reply));
+    qtest_memwrite(qts, EE_IOP_RAM_BASE + 0x2000, reply, sizeof(reply));
+    qtest_writel(qts, out + IOP_DMA_MADR, 0x2000);
+    qtest_writel(qts, out + IOP_DMA_BCR, 2 << 16 | 1);
+    qtest_writel(qts, out + IOP_DMA_CHCR, IOP_DMA_SLICE);
+    g_assert_cmphex(qtest_readl(qts, out + IOP_DMA_CHCR), ==, 0x200);
+    g_assert_cmphex(qtest_readl(qts, out + IOP_DMA_MADR), ==, 0x2008);
+    qtest_memread(qts, EE_IOP_RAM_BASE + 0x2000, reply, sizeof(reply));
+    for (int i = 0; i < sizeof(reply); i++) {
+        g_assert_cmphex(reply[i], ==, i < 8 ? 0xff : 0);
+    }
+
+    /* Other sync modes and the wrong direction end without a transfer. */
+    qtest_writel(qts, SIO2_SEND3(0), SIO2_CMD(3, 1));
+    qtest_writel(qts, in + IOP_DMA_MADR, 0x1000);
+    qtest_writel(qts, in + IOP_DMA_CHCR,
+                 IOP_DMA_CHCR_START | IOP_DMA_CHCR_FROM_RAM);
+    qtest_writel(qts, in + IOP_DMA_CHCR, IOP_DMA_SLICE);
+    g_assert_cmphex(qtest_readl(qts, in + IOP_DMA_CHCR), ==, 0x200);
+    g_assert_cmphex(qtest_readl(qts, in + IOP_DMA_MADR), ==, 0x1000);
+    g_assert_cmphex(qtest_readl(qts, SIO2_RECV1), ==, 0);
+    qtest_writel(qts, out + IOP_DMA_MADR, 0x2008);
+    qtest_writel(qts, out + IOP_DMA_CHCR,
+                 IOP_DMA_SLICE | IOP_DMA_CHCR_FROM_RAM);
+    qtest_writel(qts, out + IOP_DMA_CHCR, IOP_DMA_SLICE | 0x400);
+    g_assert_cmphex(qtest_readl(qts, out + IOP_DMA_CHCR), ==, 0x600);
+    g_assert_cmphex(qtest_readl(qts, out + IOP_DMA_MADR), ==, 0x2008);
+    g_assert_cmphex(qtest_readb(qts, EE_IOP_RAM_BASE + 0x2008), ==, 0);
+
+    /* An SIO2in block past the end of the queue is dropped. */
+    qtest_writel(qts, SIO2_SEND3(1), 0);
+    qtest_writel(qts, SIO2_SEND3(0), SIO2_CMD(3, 1));
+    qtest_writel(qts, in + IOP_DMA_MADR, 0x1000);
+    qtest_writel(qts, in + IOP_DMA_CHCR,
+                 IOP_DMA_SLICE | IOP_DMA_CHCR_FROM_RAM);
+    g_assert_cmphex(qtest_readl(qts, in + IOP_DMA_MADR), ==, 0x1008);
+    g_assert_cmphex(qtest_readl(qts, SIO2_RECV1), ==, SIO2_PORT2_PAD);
+
+    /* So is a block after the sixteenth command. */
+    for (int i = 0; i < 17; i++) {
+        qtest_memwrite(qts, EE_IOP_RAM_BASE + 0x3000 + i * 4, cmds, 4);
+    }
+    for (int i = 15; i >= 0; i--) {
+        qtest_writel(qts, SIO2_SEND3(i), SIO2_CMD(1, 1));
+    }
+    qtest_writel(qts, in + IOP_DMA_MADR, 0x3000);
+    qtest_writel(qts, in + IOP_DMA_BCR, 17 << 16 | 1);
+    qtest_writel(qts, in + IOP_DMA_CHCR,
+                 IOP_DMA_SLICE | IOP_DMA_CHCR_FROM_RAM);
+    g_assert_cmphex(qtest_readl(qts, in + IOP_DMA_MADR), ==, 0x3044);
+    g_assert_cmphex(qtest_readl(qts, SIO2_RECV1), ==, 0x2d200);
+
+    /* Oversized BCR and unmapped MADR fail fast with DICR.15 bus error. */
+    qtest_writel(qts, EE_IOP_DMA1 + IOP_DMA_DICR, 0);
+    qtest_writel(qts, out + IOP_DMA_MADR, 0x2000);
+    qtest_writel(qts, out + IOP_DMA_BCR, 0xffffffff);
+    qtest_writel(qts, out + IOP_DMA_CHCR, IOP_DMA_SLICE);
+    g_assert_cmphex(qtest_readl(qts, out + IOP_DMA_CHCR) &
+                    IOP_DMA_CHCR_START, ==, 0);
+    g_assert_cmphex(qtest_readl(qts, EE_IOP_DMA1 + IOP_DMA_DICR) &
+                    IOP_DICR_FORCE, ==, IOP_DICR_FORCE);
+    qtest_writel(qts, EE_IOP_DMA1 + IOP_DMA_DICR, 0);
+    qtest_writel(qts, out + IOP_DMA_MADR, 0x00800000);
+    qtest_writel(qts, out + IOP_DMA_BCR, 1 << 16 | 1);
+    qtest_writel(qts, out + IOP_DMA_CHCR, IOP_DMA_SLICE);
+    g_assert_cmphex(qtest_readl(qts, EE_IOP_DMA1 + IOP_DMA_DICR) &
+                    IOP_DICR_FORCE, ==, IOP_DICR_FORCE);
+    qtest_quit(qts);
+}
+
 int main(int argc, char **argv)
 {
     g_test_init(&argc, &argv, NULL);
@@ -3349,6 +3645,8 @@ int main(int argc, char **argv)
     qtest_add_func("ps2/cdvd/ncmd", test_cdvd_ncmd);
     qtest_add_func("ps2/cdvd/scmd", test_cdvd_scmd);
     qtest_add_func("ps2/cdvd/files", test_cdvd_files);
+    qtest_add_func("ps2/sio2", test_sio2);
+    qtest_add_func("ps2/sio2/dma", test_sio2_dma);
 
     return g_test_run();
 }

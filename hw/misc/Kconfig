@@ -500,3 +500,7 @@ config PS2_IOP_SSBUS
 
 config PS2_CDVD
     bool
+
+config PS2_SIO2
+    bool
+    select PS2_IOP_DMA
