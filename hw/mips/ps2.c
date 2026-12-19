@@ -17,6 +17,7 @@
 #include "hw/core/qdev-properties.h"
 #include "hw/core/split-irq.h"
 #include "hw/core/sysbus.h"
+#include "hw/audio/ps2_spu2.h"
 #include "hw/display/ps2_dve.h"
 #include "hw/mips/mips.h"
 #include "hw/mips/ps2_ee.h"
@@ -46,6 +47,7 @@
 /* IOP physical addresses. */
 #define PS2_IOP_SIF_BASE    0x1d000000
 #define PS2_IOP_CDVD_BASE   0x1f402000
+#define PS2_IOP_SPU2_BASE   0x1f900000
 
 #define PS2_UNIMPLEMENTED(name, base, size) \
     { "unimpl-" name, "ps2." name, base, size, -1000 }
@@ -75,6 +77,8 @@ static const UnimplementedDeviceConfig ps2_unimpl_devices[] = {
 
 static const UnimplementedDeviceConfig ps2_iop_unimpl_devices[] = {
     PS2_UNIMPLEMENTED("iop-exp1", 0x1f000000, 0x10000),
+    /* The second SPU2 window that the BIOS maps through the SSBUS */
+    PS2_UNIMPLEMENTED("spu2-ext", 0x1f900800, 0x800),
     { }
 };
 
@@ -381,6 +385,19 @@ static void ps2_init(MachineState *machine)
                           qdev_get_gpio_in(iop, PS2_IOP_INTC_VBLANK_END));
 
     ps2_init_cdvd(pms, iop_mem, iop, lite_bios, romver);
+
+    dev = qdev_new(TYPE_PS2_SPU2);
+    object_property_add_child(OBJECT(machine), "spu2", OBJECT(dev));
+    object_property_set_link(OBJECT(dev), "iop-memory", OBJECT(iop_mem),
+                             &error_fatal);
+    object_property_set_link(OBJECT(dev), "iop-dma",
+                             OBJECT(&PS2_IOP(iop)->dma), &error_fatal);
+    sysbus_realize_and_unref(SYS_BUS_DEVICE(dev), &error_fatal);
+    memory_region_add_subregion(iop_mem, PS2_IOP_SPU2_BASE,
+                                sysbus_mmio_get_region(SYS_BUS_DEVICE(dev),
+                                                       0));
+    sysbus_connect_irq(SYS_BUS_DEVICE(dev), 0,
+                       qdev_get_gpio_in(iop, PS2_IOP_INTC_SPU2));
 
     sif = qdev_new(TYPE_PS2_SIF);
     object_property_add_child(OBJECT(machine), "sif", OBJECT(sif));

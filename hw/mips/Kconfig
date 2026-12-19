@@ -65,6 +65,7 @@ config PLAYSTATION2
     select PS2_SIF
     select PS2_SIO
     select PS2_SIO2
+    select PS2_SPU2
     select PS2_TIMER
     select PS2_VU0
     select PS2_VU1
