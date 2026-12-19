@@ -1735,10 +1735,12 @@ F: include/hw/pci-host/xilinx-pcie.h
 PlayStation 2
 M: Mig Yang <temashking@foxmail.com>
 S: Odd Fixes
+F: hw/char/ps2_sio.c
 F: hw/intc/ps2_intc.c
 F: hw/mips/ps2.c
 F: hw/mips/ps2_ee.c
 F: hw/timer/ps2_timer.c
+F: include/hw/char/ps2_sio.h
 F: include/hw/intc/ps2_intc.h
 F: include/hw/mips/ps2_ee.h
 F: include/hw/timer/ps2_timer.h

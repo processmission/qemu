@@ -11,6 +11,7 @@
 #define HW_MIPS_PS2_EE_H
 
 #include "hw/core/qdev.h"
+#include "hw/char/ps2_sio.h"
 #include "hw/cpu/cluster.h"
 #include "hw/intc/ps2_intc.h"
 #include "hw/timer/ps2_timer.h"
@@ -31,6 +32,7 @@ struct PS2EEState {
     Clock *busclk;
     PS2INTCState intc;
     PS2TimerState timer;
+    PS2SIOState sio;
 
     char *cpu_type;
     MemoryRegion *memory;
