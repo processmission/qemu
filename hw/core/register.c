@@ -291,6 +291,18 @@ RegisterInfoArray *register_init_block8(DeviceState *owner,
                                data, ops, debug_enabled, memory_size, 8);
 }
 
+RegisterInfoArray *register_init_block16(DeviceState *owner,
+                                         const RegisterAccessInfo *rae,
+                                         int num, RegisterInfo *ri,
+                                         uint16_t *data,
+                                         const MemoryRegionOps *ops,
+                                         bool debug_enabled,
+                                         uint64_t memory_size)
+{
+    return register_init_block(owner, rae, num, ri, (void *)data,
+                               ops, debug_enabled, memory_size, 16);
+}
+
 RegisterInfoArray *register_init_block32(DeviceState *owner,
                                          const RegisterAccessInfo *rae,
                                          int num, RegisterInfo *ri,
