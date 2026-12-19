@@ -18,6 +18,8 @@
 #include "system/reset.h"
 
 #define PS2_IOP_INTC_BASE   0x1f801070
+#define PS2_IOP_DMA_BASE    0x1f801080
+#define PS2_IOP_DMA2_BASE   0x1f801500
 
 #define PS2_IOP_UNIMPLEMENTED(name, base, size, prio) \
     { "unimpl-" name, "ps2." name, base, size, prio }
@@ -45,6 +47,7 @@ static void ps2_iop_init(Object *obj)
     qdev_prop_set_uint32(DEVICE(&s->cluster), "cluster-id", 1);
     object_initialize_child(obj, "intc", &s->intc, TYPE_PS2_IOP_INTC);
     qdev_pass_gpios(DEVICE(&s->intc), DEVICE(obj), NULL);
+    object_initialize_child(obj, "dma", &s->dma, TYPE_PS2_IOP_DMA);
 }
 
 static void ps2_iop_realize(DeviceState *dev, Error **errp)
@@ -100,6 +103,16 @@ static void ps2_iop_realize(DeviceState *dev, Error **errp)
     memory_region_add_subregion(s->memory, PS2_IOP_INTC_BASE,
                                 sysbus_mmio_get_region(sbd, 0));
     sysbus_connect_irq(sbd, 0, s->cpu->env.irq[2]);
+
+    sbd = SYS_BUS_DEVICE(&s->dma);
+    if (!sysbus_realize(sbd, errp)) {
+        return;
+    }
+    memory_region_add_subregion(s->memory, PS2_IOP_DMA_BASE,
+                                sysbus_mmio_get_region(sbd, 0));
+    memory_region_add_subregion(s->memory, PS2_IOP_DMA2_BASE,
+                                sysbus_mmio_get_region(sbd, 1));
+    sysbus_connect_irq(sbd, 0, qdev_get_gpio_in(dev, PS2_IOP_INTC_DMA));
 
     create_unimplemented_devices(OBJECT(s), s->memory, ps2_iop_unimpl_devices);
 }

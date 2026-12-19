@@ -13,6 +13,7 @@
 #include "qemu/units.h"
 #include "hw/core/qdev.h"
 #include "hw/cpu/cluster.h"
+#include "hw/dma/ps2_iop_dma.h"
 #include "hw/intc/ps2_iop_intc.h"
 #include "target/mips/cpu.h"
 #include "qom/object.h"
@@ -33,6 +34,7 @@ struct PS2IOPState {
     MemoryRegion ram;
     MemoryRegion ram_mirror[PS2_IOP_RAM_MIRRORS - 1];
     PS2IOPINTCState intc;
+    PS2IOPDMAState dma;
 
     MemoryRegion *memory;
 };

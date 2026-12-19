@@ -47,7 +47,28 @@
 #define IOP_INTC_LINES  0x03ffffff
 #define IOP_INTC_VBLANK_START 0
 #define IOP_INTC_VBLANK_END 11
+#define IOP_INTC_DMA    3
 #define CAUSE_IP2       0x400
+
+/* The IOP DMA banks, which the EE reaches at the same addresses. */
+#define EE_IOP_DMA1     0x1f801080
+#define EE_IOP_DMA2     0x1f801500
+#define IOP_DMA_MADR    0x0
+#define IOP_DMA_CHCR    0x8
+#define IOP_DMA_DPCR    0x70
+#define IOP_DMA_DICR    0x74
+#define IOP_DMA_DMACEN  0x78
+#define IOP_DMA_DMACINTEN 0x7c
+#define IOP_DMA_DPCR_RESET 0x07777777
+#define IOP_DMA_CHCR_START 0x01000000
+#define IOP_DICR_FORCE  BIT(15)
+#define IOP_DICR_MASTER BIT(23)
+#define IOP_DICR_IRQ    BIT(31)
+#define IOP_DMA_CH(bank, i) ((bank) + (i) * 0x10)
+#define IOP_DPCR_EN(i)  (8u << ((i) * 4))
+#define IOP_DICR_MASK(i) BIT(16 + (i))
+#define IOP_DICR_FLAG(i) BIT(24 + (i))
+#define IOP_DMA_SIF0    2   /* channel 9 */
 
 #define EE_SIO_BASE     0x1000f100
 #define EE_SIO_ISR      (EE_SIO_BASE + 0x30)
@@ -468,7 +489,9 @@ static const char *const ps2_mtree[] = {
     "000000001f801000-000000001f801fff (prio -1001, i/o): ps2.iop-hw",
     "000000001f801040-000000001f80105f (prio -1000, i/o): ps2.iop-sio",
     "000000001f801070-000000001f80107f (prio 0, i/o): ps2-iop-intc",
+    "000000001f801080-000000001f8010ff (prio 0, i/o): ps2-iop-dma1",
     "000000001f8014c0-000000001f8014cf (prio -1000, i/o): ps2.iop-rtc",
+    "000000001f801500-000000001f80157f (prio 0, i/o): ps2-iop-dma2",
     "000000001f802000-000000001f802fff (prio -1001, i/o): ps2.iop-hw2",
     "000000001f803000-000000001f803fff (prio -1001, i/o): ps2.iop-hw3",
     "000000001f808000-000000001f808fff (prio -1001, i/o): ps2.iop-hw8",
@@ -2017,6 +2040,132 @@ static void test_prid_split(void)
     qtest_quit(qts);
 }
 
+/* The registers and the interrupt of the IOP DMA controller. */
+static void test_iop_dma(void)
+{
+    QTestState *qts = ps2_boot(make_bios(true, BIOS_TEST_SIZE));
+    uint32_t ch0 = IOP_DMA_CH(EE_IOP_DMA1, 0);
+    uint32_t sif0 = IOP_DMA_CH(EE_IOP_DMA2, IOP_DMA_SIF0);
+    uint32_t unused = IOP_DMA_CH(EE_IOP_DMA2, 6);
+    uint32_t dicr = IOP_DICR_MASK(0) | IOP_DICR_MASTER;
+
+    g_assert_cmphex(qtest_readl(qts, EE_IOP_DMA1 + IOP_DMA_DPCR), ==,
+                    IOP_DMA_DPCR_RESET);
+    g_assert_cmphex(qtest_readl(qts, EE_IOP_DMA2 + IOP_DMA_DPCR), ==,
+                    IOP_DMA_DPCR_RESET);
+    g_assert_cmphex(qtest_readl(qts, EE_IOP_DMA1 + IOP_DMA_DICR), ==, 0);
+
+    /* A channel does not start without its DPCR enable bit; MADR is 24-bit. */
+    qtest_writel(qts, ch0 + IOP_DMA_MADR, 0xff001234);
+    qtest_writel(qts, ch0 + IOP_DMA_CHCR, IOP_DMA_CHCR_START);
+    g_assert_cmphex(qtest_readl(qts, ch0 + IOP_DMA_MADR), ==, 0x1234);
+    g_assert_cmphex(qtest_readl(qts, ch0 + IOP_DMA_CHCR), ==,
+                    IOP_DMA_CHCR_START);
+    qtest_writel(qts, ch0 + IOP_DMA_CHCR, 0);
+
+    /* A channel without a device ends at once and flags its end. */
+    qtest_writel(qts, EE_IOP_DMA1 + IOP_DMA_DICR, dicr);
+    qtest_writel(qts, EE_IOP_DMA1 + IOP_DMA_DPCR,
+                 IOP_DMA_DPCR_RESET | IOP_DPCR_EN(0));
+    qtest_writel(qts, ch0 + IOP_DMA_CHCR, IOP_DMA_CHCR_START);
+    g_assert_cmphex(qtest_readl(qts, ch0 + IOP_DMA_CHCR), ==, 0);
+    g_assert_cmphex(qtest_readl(qts, EE_IOP_DMA1 + IOP_DMA_DICR), ==,
+                    dicr | IOP_DICR_FLAG(0) | IOP_DICR_IRQ);
+    g_assert_cmphex(qtest_readl(qts, EE_IOP_INTC + IOP_INTC_STAT), ==,
+                    BIT(IOP_INTC_DMA));
+
+    /* Writing 1 to a flag clears it. */
+    qtest_writel(qts, EE_IOP_INTC + IOP_INTC_STAT, 0);
+    qtest_writel(qts, EE_IOP_DMA1 + IOP_DMA_DICR, dicr | IOP_DICR_FLAG(1));
+    g_assert_cmphex(qtest_readl(qts, EE_IOP_DMA1 + IOP_DMA_DICR), ==,
+                    dicr | IOP_DICR_FLAG(0) | IOP_DICR_IRQ);
+    qtest_writel(qts, EE_IOP_DMA1 + IOP_DMA_DICR, dicr | IOP_DICR_FLAG(0));
+    g_assert_cmphex(qtest_readl(qts, EE_IOP_DMA1 + IOP_DMA_DICR), ==, dicr);
+
+    /* DICR bit 15 forces the interrupt. */
+    qtest_writel(qts, EE_IOP_DMA1 + IOP_DMA_DICR, IOP_DICR_FORCE);
+    g_assert_cmphex(qtest_readl(qts, EE_IOP_DMA1 + IOP_DMA_DICR), ==,
+                    IOP_DICR_FORCE | IOP_DICR_IRQ);
+    g_assert_cmphex(qtest_readl(qts, EE_IOP_INTC + IOP_INTC_STAT), ==,
+                    BIT(IOP_INTC_DMA));
+    qtest_writel(qts, EE_IOP_DMA1 + IOP_DMA_DICR, 0);
+    qtest_writel(qts, EE_IOP_INTC + IOP_INTC_STAT, 0);
+
+    /* Without its mask bit, a channel ends without a flag. */
+    qtest_writel(qts, ch0 + IOP_DMA_CHCR, IOP_DMA_CHCR_START);
+    g_assert_cmphex(qtest_readl(qts, ch0 + IOP_DMA_CHCR), ==, 0);
+    g_assert_cmphex(qtest_readl(qts, EE_IOP_DMA1 + IOP_DMA_DICR), ==, 0);
+
+    /*
+     * The SIF channels flag their end whatever the mask, and DICR bit 23
+     * enables the interrupts of the second bank as well.
+     */
+    qtest_writel(qts, EE_IOP_DMA2 + IOP_DMA_DPCR,
+                 IOP_DMA_DPCR_RESET | IOP_DPCR_EN(IOP_DMA_SIF0) |
+                 IOP_DPCR_EN(6));
+    qtest_writel(qts, sif0 + IOP_DMA_CHCR, IOP_DMA_CHCR_START);
+    g_assert_cmphex(qtest_readl(qts, sif0 + IOP_DMA_CHCR), ==, 0);
+    g_assert_cmphex(qtest_readl(qts, EE_IOP_DMA2 + IOP_DMA_DICR), ==,
+                    IOP_DICR_FLAG(IOP_DMA_SIF0));
+    g_assert_cmphex(qtest_readl(qts, EE_IOP_DMA1 + IOP_DMA_DICR), ==, 0);
+    g_assert_cmphex(qtest_readl(qts, EE_IOP_INTC + IOP_INTC_STAT), ==, 0);
+    qtest_writel(qts, EE_IOP_DMA1 + IOP_DMA_DICR, IOP_DICR_MASTER);
+    g_assert_cmphex(qtest_readl(qts, EE_IOP_DMA1 + IOP_DMA_DICR), ==,
+                    IOP_DICR_MASTER | IOP_DICR_IRQ);
+    g_assert_cmphex(qtest_readl(qts, EE_IOP_INTC + IOP_INTC_STAT), ==,
+                    BIT(IOP_INTC_DMA));
+    qtest_writel(qts, EE_IOP_DMA2 + IOP_DMA_DICR, IOP_DICR_FLAG(IOP_DMA_SIF0));
+    g_assert_cmphex(qtest_readl(qts, EE_IOP_DMA2 + IOP_DMA_DICR), ==, 0);
+    g_assert_cmphex(qtest_readl(qts, EE_IOP_DMA1 + IOP_DMA_DICR), ==,
+                    IOP_DICR_MASTER);
+
+    /* Narrow accesses keep the other bytes; only their own flags clear. */
+    qtest_writew(qts, EE_IOP_DMA2 + IOP_DMA_DPCR, 0);
+    g_assert_cmphex(qtest_readl(qts, EE_IOP_DMA2 + IOP_DMA_DPCR), ==,
+                    (IOP_DMA_DPCR_RESET | IOP_DPCR_EN(IOP_DMA_SIF0) |
+                     IOP_DPCR_EN(6)) & 0xffff0000);
+    g_assert_cmphex(qtest_readb(qts, EE_IOP_DMA2 + IOP_DMA_DPCR + 3), ==, 0xf);
+    qtest_writew(qts, EE_IOP_DMA2 + IOP_DMA_DPCR, IOP_DPCR_EN(IOP_DMA_SIF0));
+    qtest_writel(qts, EE_IOP_DMA2 + IOP_DMA_DICR, IOP_DICR_MASK(IOP_DMA_SIF0));
+    qtest_writel(qts, sif0 + IOP_DMA_CHCR, IOP_DMA_CHCR_START);
+    qtest_writeb(qts, EE_IOP_DMA2 + IOP_DMA_DICR + 1, 0);
+    g_assert_cmphex(qtest_readl(qts, EE_IOP_DMA2 + IOP_DMA_DICR), ==,
+                    IOP_DICR_MASK(IOP_DMA_SIF0) | IOP_DICR_FLAG(IOP_DMA_SIF0));
+    qtest_writeb(qts, EE_IOP_DMA2 + IOP_DMA_DICR + 3, 1 << IOP_DMA_SIF0);
+    g_assert_cmphex(qtest_readl(qts, EE_IOP_DMA2 + IOP_DMA_DICR), ==,
+                    IOP_DICR_MASK(IOP_DMA_SIF0));
+    g_assert_cmphex(qtest_readl(qts, EE_IOP_DMA1 + IOP_DMA_DICR), ==,
+                    IOP_DICR_MASTER);
+
+    /* DICR2 drops reserved bits 13..15, 22..23 and 30..31. */
+    qtest_writel(qts, EE_IOP_DMA2 + IOP_DMA_DICR, 0xffffffff);
+    g_assert_cmphex(qtest_readl(qts, EE_IOP_DMA2 + IOP_DMA_DICR), ==, 0x3f1fff);
+
+    /* The last slot of the second bank holds values but never starts. */
+    qtest_writel(qts, unused + IOP_DMA_MADR, 0x5678);
+    qtest_writel(qts, unused + IOP_DMA_CHCR, IOP_DMA_CHCR_START);
+    g_assert_cmphex(qtest_readl(qts, unused + IOP_DMA_MADR), ==, 0x5678);
+    g_assert_cmphex(qtest_readl(qts, unused + IOP_DMA_CHCR), ==,
+                    IOP_DMA_CHCR_START);
+
+    /* Only the second bank has DMACEN and DMACINTEN. */
+    qtest_writel(qts, EE_IOP_DMA2 + IOP_DMA_DMACEN, 0xffffffff);
+    qtest_writel(qts, EE_IOP_DMA2 + IOP_DMA_DMACINTEN, 0x12345678);
+    g_assert_cmphex(qtest_readl(qts, EE_IOP_DMA2 + IOP_DMA_DMACEN), ==, 1);
+    g_assert_cmphex(qtest_readl(qts, EE_IOP_DMA2 + IOP_DMA_DMACINTEN), ==,
+                    0x12345678);
+    g_assert_cmphex(qtest_readl(qts, EE_IOP_DMA1 + IOP_DMA_DMACEN), ==, 0);
+
+    qtest_system_reset(qts);
+    g_assert_cmphex(qtest_readl(qts, EE_IOP_DMA2 + IOP_DMA_DPCR), ==,
+                    IOP_DMA_DPCR_RESET);
+    g_assert_cmphex(qtest_readl(qts, EE_IOP_DMA1 + IOP_DMA_DICR), ==, 0);
+    g_assert_cmphex(qtest_readl(qts, EE_IOP_DMA2 + IOP_DMA_DICR), ==, 0);
+    g_assert_cmphex(qtest_readl(qts, EE_IOP_DMA2 + IOP_DMA_DMACEN), ==, 0);
+    g_assert_cmphex(qtest_readl(qts, unused + IOP_DMA_CHCR), ==, 0);
+    qtest_quit(qts);
+}
+
 static void test_boot_bios(gconstpointer data)
 {
     size_t size = GPOINTER_TO_SIZE(data);
@@ -2143,6 +2292,7 @@ int main(int argc, char **argv)
     qtest_add_func("ps2/vif0", test_vif0);
     qtest_add_func("ps2/sbus", test_sbus);
     qtest_add_func("ps2/iop-intc", test_iop_intc);
+    qtest_add_func("ps2/iop-dma", test_iop_dma);
     if (qtest_has_accel("tcg")) {
         qtest_add_func("ps2/cop2", test_cop2);
         qtest_add_func("ps2/prid-split", test_prid_split);

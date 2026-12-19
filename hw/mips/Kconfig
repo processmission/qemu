@@ -56,6 +56,7 @@ config PLAYSTATION2
     select PS2_DVE
     select PS2_GS
     select PS2_INTC
+    select PS2_IOP_DMA
     select PS2_IOP_INTC
     select PS2_MCH
     select PS2_SIO

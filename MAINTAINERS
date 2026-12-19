@@ -1743,6 +1743,7 @@ F: hw/display/ps2_vu.c
 F: hw/display/ps2_vu0.c
 F: hw/display/ps2_vu1.c
 F: hw/dma/ps2_dmac.c
+F: hw/dma/ps2_iop_dma.c
 F: hw/intc/ps2_intc.c
 F: hw/intc/ps2_iop_intc.c
 F: hw/mips/ps2.c
@@ -1758,6 +1759,7 @@ F: include/hw/display/ps2_vu.h
 F: include/hw/display/ps2_vu0.h
 F: include/hw/display/ps2_vu1.h
 F: include/hw/dma/ps2_dmac.h
+F: include/hw/dma/ps2_iop_dma.h
 F: include/hw/intc/ps2_intc.h
 F: include/hw/intc/ps2_iop_intc.h
 F: include/hw/mips/ps2_ee.h

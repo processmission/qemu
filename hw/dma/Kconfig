@@ -47,3 +47,7 @@ config SF32LB52X_DMAC
 config PS2_DMAC
     bool
     select REGISTER
+
+config PS2_IOP_DMA
+    bool
+    select REGISTER
