@@ -173,7 +173,7 @@ static void ps2_vu1_init(Object *obj)
     s->vu.ops = &vu1_ops;
     s->vu.opaque = s;
 
-    ps2_vif_init(&s->vif, obj, "ps2.vif1", &s->vu);
+    ps2_vif_init(&s->vif, obj, "ps2.vif1", true, &s->vu);
     s->vif.direct = vu1_direct;
     s->vif.mskpath3 = vu1_mskpath3;
     s->vif.opaque = s;

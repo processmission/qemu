@@ -178,6 +178,14 @@ DEF_HELPER_1(deret, void, env)
 DEF_HELPER_1(rfe, void, env)
 DEF_HELPER_3(cache, void, env, tl, i32)
 
+/* R5900 coprocessor 2 */
+DEF_HELPER_1(r5900_cop2_check, void, env)
+DEF_HELPER_2(r5900_vf_read, i64, env, i32)
+DEF_HELPER_4(r5900_vf_write, void, env, i32, i64, i64)
+DEF_HELPER_2(r5900_cfc2, i32, env, i32)
+DEF_HELPER_3(r5900_ctc2, void, env, i32, i32)
+DEF_HELPER_2(r5900_cop2_macro, void, env, i32)
+
 /* TX79 FPU */
 DEF_HELPER_3(tx79_add_s, i32, env, i32, i32)
 DEF_HELPER_3(tx79_sub_s, i32, env, i32, i32)

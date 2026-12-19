@@ -1740,6 +1740,7 @@ F: hw/display/ps2_dve.c
 F: hw/display/ps2_gs.c
 F: hw/display/ps2_vif.c
 F: hw/display/ps2_vu.c
+F: hw/display/ps2_vu0.c
 F: hw/display/ps2_vu1.c
 F: hw/dma/ps2_dmac.c
 F: hw/intc/ps2_intc.c
@@ -1752,12 +1753,15 @@ F: include/hw/display/ps2_dve.h
 F: include/hw/display/ps2_gs.h
 F: include/hw/display/ps2_vif.h
 F: include/hw/display/ps2_vu.h
+F: include/hw/display/ps2_vu0.h
 F: include/hw/display/ps2_vu1.h
 F: include/hw/dma/ps2_dmac.h
 F: include/hw/intc/ps2_intc.h
 F: include/hw/mips/ps2_ee.h
+F: include/hw/mips/r5900_cop2.h
 F: include/hw/misc/ps2_mch.h
 F: include/hw/timer/ps2_timer.h
+F: target/mips/tcg/system/r5900_cop2_helper.c
 F: target/mips/tcg/system/tx79*
 F: target/mips/tcg/tx79*
 F: tests/qtest/ps2-test.c

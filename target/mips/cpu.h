@@ -1283,6 +1283,8 @@ typedef struct CPUArchState {
 #ifndef CONFIG_USER_ONLY
     /* TX79 CPCOND0 input line (driven by the DMAC on the PlayStation 2). */
     int32_t tx79_cpcond0;
+    /* Transient upper 64 bits from r5900_vf_read() (single BQL acquisition). */
+    uint64_t r5900_cop2_hi;
 #endif
     QEMUTimer *timer; /* Internal timer */
     target_ulong exception_base; /* ExceptionBase input to the core */
@@ -1306,6 +1308,11 @@ struct ArchCPU {
     Clock *count_div; /* Divider for CP0_Count clock */
 
     CPUMIPSMVPContext *mvp;
+
+#ifndef CONFIG_USER_ONLY
+    /* R5900 coprocessor 2, an object with the r5900-cop2 interface */
+    Object *cop2;
+#endif
 
     /* Properties */
     bool is_big_endian;

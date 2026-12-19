@@ -20,7 +20,9 @@
 
 #define PS2_EE_TIMER_BASE       0x10000000
 #define PS2_EE_GIF_BASE         0x10003000
+#define PS2_EE_VIF0_BASE        0x10003800
 #define PS2_EE_VIF1_BASE        0x10003c00
+#define PS2_EE_VIF0_FIFO_BASE   0x10004000
 #define PS2_EE_VIF1_FIFO_BASE   0x10005000
 #define PS2_EE_GIF_FIFO_BASE    0x10006000
 #define PS2_EE_DMAC_BASE        0x10008000
@@ -28,6 +30,8 @@
 #define PS2_EE_SIO_BASE         0x1000f100
 #define PS2_EE_MCH_BASE         0x1000f430
 #define PS2_EE_DMAC_ENABLE_BASE 0x1000f500
+#define PS2_EE_VU0_MICRO_BASE   0x11000000
+#define PS2_EE_VU0_DATA_BASE    0x11004000
 #define PS2_EE_VU1_MICRO_BASE   0x11008000
 #define PS2_EE_VU1_DATA_BASE    0x1100c000
 
@@ -61,6 +65,7 @@ static void ps2_ee_init(Object *obj)
     object_initialize_child(obj, "timer", &s->timer, TYPE_PS2_TIMER);
     object_initialize_child(obj, "sio", &s->sio, TYPE_PS2_SIO);
     object_initialize_child(obj, "dmac", &s->dmac, TYPE_PS2_DMAC);
+    object_initialize_child(obj, "vu0", &s->vu0, TYPE_PS2_VU0);
     object_initialize_child(obj, "vu1", &s->vu1, TYPE_PS2_VU1);
     object_property_add_alias(obj, "chardev", OBJECT(&s->sio), "chardev");
     qdev_pass_gpios(DEVICE(&s->intc), DEVICE(obj), NULL);
@@ -118,6 +123,8 @@ static void ps2_ee_realize(DeviceState *dev, Error **errp)
     object_property_set_uint(OBJECT(cpu), "scratchpad-base", PS2_EE_SPR_PADDR,
                              &error_abort);
     object_property_set_link(OBJECT(cpu), "memory", OBJECT(&s->cpu_memory),
+                             &error_abort);
+    object_property_set_link(OBJECT(cpu), "cop2", OBJECT(&s->vu0),
                              &error_abort);
     /* The cluster must hold the CPU when it is realized. */
     if (!qdev_realize(DEVICE(&s->cluster), NULL, errp)) {
@@ -196,6 +203,20 @@ static void ps2_ee_realize(DeviceState *dev, Error **errp)
     ps2_ee_map(s, sbd, 2, PS2_EE_VU1_MICRO_BASE);
     ps2_ee_map(s, sbd, 3, PS2_EE_VU1_DATA_BASE);
     sysbus_connect_irq(sbd, 0, qdev_get_gpio_in(dev, PS2_INTC_VIF1));
+
+    object_property_set_link(OBJECT(&s->vu0), "vu1", OBJECT(&s->vu1),
+                             &error_abort);
+    object_property_set_link(OBJECT(&s->vu0), "dmac", OBJECT(&s->dmac),
+                             &error_abort);
+    sbd = SYS_BUS_DEVICE(&s->vu0);
+    if (!sysbus_realize(sbd, errp)) {
+        return;
+    }
+    ps2_ee_map(s, sbd, 0, PS2_EE_VU0_MICRO_BASE);
+    ps2_ee_map(s, sbd, 1, PS2_EE_VU0_DATA_BASE);
+    ps2_ee_map(s, sbd, 2, PS2_EE_VIF0_BASE);
+    ps2_ee_map(s, sbd, 3, PS2_EE_VIF0_FIFO_BASE);
+    sysbus_connect_irq(sbd, 0, qdev_get_gpio_in(dev, PS2_INTC_VIF0));
 
     create_unimplemented_devices(OBJECT(s), s->memory, ps2_ee_unimpl_devices);
 }

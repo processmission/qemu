@@ -54,6 +54,7 @@
 typedef struct PS2VIF {
     /* Set by ps2_vif_init() */
     const char *name;
+    bool vif1;
     PS2VU *vu;
     MemoryRegion iomem;
     MemoryRegion fifo_iomem;
@@ -79,7 +80,8 @@ typedef struct PS2VIF {
 extern const VMStateDescription vmstate_ps2_vif;
 
 /* Set up the register and FIFO regions of the VIF of vu. */
-void ps2_vif_init(PS2VIF *vif, Object *owner, const char *name, PS2VU *vu);
+void ps2_vif_init(PS2VIF *vif, Object *owner, const char *name, bool vif1,
+                  PS2VU *vu);
 void ps2_vif_reset(PS2VIF *vif);
 /* Take whole words of VIFcodes and their data, from DMA. */
 void ps2_vif_write(PS2VIF *vif, const uint8_t *buf, uint32_t len);
