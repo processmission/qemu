@@ -13,6 +13,7 @@
 #include "hw/core/qdev.h"
 #include "hw/char/ps2_sio.h"
 #include "hw/cpu/cluster.h"
+#include "hw/dma/ps2_dmac.h"
 #include "hw/intc/ps2_intc.h"
 #include "hw/timer/ps2_timer.h"
 #include "target/mips/cpu.h"
@@ -22,6 +23,7 @@
 OBJECT_DECLARE_SIMPLE_TYPE(PS2EEState, PS2_EE)
 
 #define PS2_EE_CLOCK_HZ     294912000
+#define PS2_EE_SPR_PADDR    0x100000000ULL
 
 struct PS2EEState {
     DeviceState parent_obj;
@@ -30,9 +32,16 @@ struct PS2EEState {
     MIPSCPU *cpu;
     Clock *cpuclk;
     Clock *busclk;
+    MemoryRegion cpu_memory;
+    MemoryRegion cpu_bus;
+    MemoryRegion spr;
+    MemoryRegion dma_memory;
+    MemoryRegion dma_bus;
+    MemoryRegion dma_spr;
     PS2INTCState intc;
     PS2TimerState timer;
     PS2SIOState sio;
+    PS2DMACState dmac;
     DeviceState *mch;
 
     char *cpu_type;

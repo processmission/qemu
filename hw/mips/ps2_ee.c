@@ -20,9 +20,11 @@
 #include "system/reset.h"
 
 #define PS2_EE_TIMER_BASE       0x10000000
+#define PS2_EE_DMAC_BASE        0x10008000
 #define PS2_EE_INTC_BASE        0x1000f000
 #define PS2_EE_SIO_BASE         0x1000f100
 #define PS2_EE_MCH_BASE         0x1000f430
+#define PS2_EE_DMAC_ENABLE_BASE 0x1000f500
 
 #define PS2_EE_UNIMPLEMENTED(name, base, size) \
     { "unimpl-" name, "ps2." name, base, size, -1000 }
@@ -53,6 +55,7 @@ static void ps2_ee_init(Object *obj)
     object_initialize_child(obj, "intc", &s->intc, TYPE_PS2_INTC);
     object_initialize_child(obj, "timer", &s->timer, TYPE_PS2_TIMER);
     object_initialize_child(obj, "sio", &s->sio, TYPE_PS2_SIO);
+    object_initialize_child(obj, "dmac", &s->dmac, TYPE_PS2_DMAC);
     object_property_add_alias(obj, "chardev", OBJECT(&s->sio), "chardev");
     qdev_pass_gpios(DEVICE(&s->intc), DEVICE(obj), NULL);
 }
@@ -75,6 +78,30 @@ static void ps2_ee_realize(DeviceState *dev, Error **errp)
         return;
     }
 
+    /*
+     * The scratchpad sits above the 32-bit EE bus for the CPU TLB S bit,
+     * and at bit 31 in the DMAC address space.
+     */
+    memory_region_init(&s->cpu_memory, OBJECT(s), "ps2.ee-cpu",
+                       PS2_EE_SPR_PADDR + PS2_DMAC_SPR_SIZE);
+    memory_region_init_alias(&s->cpu_bus, OBJECT(s), "ps2.ee-bus", s->memory,
+                             0, 4 * GiB);
+    memory_region_add_subregion(&s->cpu_memory, 0, &s->cpu_bus);
+    if (!memory_region_init_ram(&s->spr, OBJECT(s), "ps2.spr",
+                                PS2_DMAC_SPR_SIZE, errp)) {
+        return;
+    }
+    memory_region_add_subregion(&s->cpu_memory, PS2_EE_SPR_PADDR, &s->spr);
+
+    memory_region_init(&s->dma_memory, OBJECT(s), "ps2.ee-dma", 4 * GiB);
+    memory_region_init_alias(&s->dma_bus, OBJECT(s), "ps2.ee-dma-bus",
+                             s->memory, 0, PS2_DMAC_ADDR_SPR);
+    memory_region_add_subregion(&s->dma_memory, 0, &s->dma_bus);
+    memory_region_init_alias(&s->dma_spr, OBJECT(s), "ps2.ee-dma-spr",
+                             &s->spr, 0, PS2_DMAC_SPR_SIZE);
+    memory_region_add_subregion(&s->dma_memory, PS2_DMAC_ADDR_SPR,
+                                &s->dma_spr);
+
     clock_set_hz(s->cpuclk, PS2_EE_CLOCK_HZ);
     clock_set_hz(s->busclk, PS2_EE_CLOCK_HZ / 2);
     cpu = qdev_new(s->cpu_type);
@@ -82,7 +109,9 @@ static void ps2_ee_realize(DeviceState *dev, Error **errp)
     object_property_add_child(OBJECT(&s->cluster), "cpu", OBJECT(cpu));
     qdev_connect_clock_in(cpu, "clk-in", s->cpuclk);
     object_property_set_bool(OBJECT(cpu), "big-endian", false, &error_abort);
-    object_property_set_link(OBJECT(cpu), "memory", OBJECT(s->memory),
+    object_property_set_uint(OBJECT(cpu), "scratchpad-base", PS2_EE_SPR_PADDR,
+                             &error_abort);
+    object_property_set_link(OBJECT(cpu), "memory", OBJECT(&s->cpu_memory),
                              &error_abort);
     /* The cluster must hold the CPU when it is realized. */
     if (!qdev_realize(DEVICE(&s->cluster), NULL, errp)) {
@@ -127,6 +156,19 @@ static void ps2_ee_realize(DeviceState *dev, Error **errp)
         return;
     }
     ps2_ee_map(s, sbd, 0, PS2_EE_MCH_BASE);
+
+    object_property_set_link(OBJECT(&s->dmac), "memory",
+                             OBJECT(&s->dma_memory), &error_abort);
+    sbd = SYS_BUS_DEVICE(&s->dmac);
+    if (!sysbus_realize(sbd, errp)) {
+        return;
+    }
+    ps2_ee_map(s, sbd, 0, PS2_EE_DMAC_BASE);
+    ps2_ee_map(s, sbd, 1, PS2_EE_DMAC_ENABLE_BASE);
+    sysbus_connect_irq(sbd, 0, env->irq[3]);
+    qdev_connect_gpio_out_named(DEVICE(&s->dmac), "cpcond0", 0,
+                                qdev_get_gpio_in_named(DEVICE(s->cpu),
+                                                       "cpcond0", 0));
 
     create_unimplemented_devices(OBJECT(s), s->memory, ps2_ee_unimpl_devices);
 }
