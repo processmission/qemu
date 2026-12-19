@@ -434,6 +434,9 @@ static const VMStateDescription mips_vmstate_tx79 = {
     .needed = mips_r5900_needed,
     .fields = (const VMStateField[]) {
         VMSTATE_UINT32(env.active_fpu.tx79_acc, MIPSCPU),
+#if defined(TARGET_MIPS64)
+        VMSTATE_UINT64(env.active_tc.sa, MIPSCPU),
+#endif
         VMSTATE_END_OF_LIST()
     }
 };
