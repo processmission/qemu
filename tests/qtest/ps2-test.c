@@ -224,6 +224,39 @@
 #define IOP_DMA_SIO2OUT 5   /* channel 12 */
 #define IOP_DMA_SLICE   0x01000200
 
+#define EE_SPU2         0x1f900000
+#define SPU2_CORE(c)    (EE_SPU2 + (c) * 0x400)
+#define SPU2_PITCH(v)   ((v) * 0x10 + 0x4)
+#define SPU2_VMIXL      0x188
+#define SPU2_VMIXER     0x194
+#define SPU2_MMIX       0x198
+#define SPU2_ATTR       0x19a
+#define SPU2_IRQA       0x19c
+#define SPU2_KON        0x1a0
+#define SPU2_KOFF       0x1a4
+#define SPU2_TSA        0x1a8
+#define SPU2_DATA       0x1ac
+#define SPU2_ADMAS      0x1b0
+#define SPU2_SSA(v)     (0x1c0 + (v) * 0xc)
+#define SPU2_ESA        0x2e0
+#define SPU2_EEA        0x33c
+#define SPU2_ENDX       0x340
+#define SPU2_STATX      0x344
+#define SPU2_COMMON(c)  (EE_SPU2 + 0x760 + (c) * 0x28)
+#define SPU2_AVOLL      0x08
+#define SPU2_BVOLR      0x0e
+#define SPU2_MVOLXL     0x10
+#define SPU2_MVOLXR     0x12
+#define SPU2_SPDIF_OUT  (EE_SPU2 + 0x7c0)
+#define SPU2_IRQINFO    (EE_SPU2 + 0x7c2)
+#define SPU2_ATTR_DMA   0x20
+#define SPU2_ATTR_IRQ   0x40
+#define SPU2_READY      0x80
+#define SPU2_BUSY       0x400
+#define IOP_INTC_SPU2   9
+#define IOP_DMA_SPU1    4   /* channel 4 */
+#define IOP_DMA_SPU2    0   /* channel 7 */
+
 #define GIF_CTRL        0x10003000
 #define GIF_MODE        0x10003010
 #define GIF_STAT        0x10003020
@@ -677,6 +710,8 @@ static const char *const ps2_mtree[] = {
     "000000001f808000-000000001f808fff (prio -1001, i/o): ps2.iop-hw8",
     "000000001f808200-000000001f8082ff (prio 0, i/o): ps2-sio2",
     "000000001f808400-000000001f8085ff (prio -1000, i/o): ps2.ilink",
+    "000000001f900000-000000001f9007ff (prio 0, i/o): ps2-spu2",
+    "000000001f900800-000000001f900fff (prio -1000, i/o): ps2.spu2-ext",
     "000000001fc00000-000000001fffffff (prio 0, rom): "
         "alias ps2.iop-rom0 @ps2.rom0",
     "00000000fffe0000-00000000fffe01ff (prio -1000, i/o): ps2.iop-cachectl",
@@ -3600,6 +3635,381 @@ static void test_sio2_dma(void)
     qtest_quit(qts);
 }
 
+static uint16_t spu2_read(QTestState *qts, int core, uint32_t reg)
+{
+    return qtest_readw(qts, SPU2_CORE(core) + reg);
+}
+
+static void spu2_write(QTestState *qts, int core, uint32_t reg, uint16_t val)
+{
+    qtest_writew(qts, SPU2_CORE(core) + reg, val);
+}
+
+static void spu2_set_addr(QTestState *qts, int core, uint32_t reg,
+                          uint32_t addr)
+{
+    spu2_write(qts, core, reg, addr >> 16);
+    spu2_write(qts, core, reg + 2, addr);
+}
+
+static uint32_t spu2_addr(QTestState *qts, int core, uint32_t reg)
+{
+    return ((uint32_t)spu2_read(qts, core, reg) << 16) |
+           spu2_read(qts, core, reg + 2);
+}
+
+static uint16_t spu2_peek(QTestState *qts, int core, uint32_t addr)
+{
+    spu2_set_addr(qts, core, SPU2_TSA, addr);
+    return spu2_read(qts, core, SPU2_DATA);
+}
+
+static void spu2_ack_iop(QTestState *qts)
+{
+    qtest_writel(qts, EE_IOP_INTC + IOP_INTC_STAT,
+                 (uint32_t)~BIT(IOP_INTC_SPU2));
+    g_assert_cmphex(iop_stat(qts) & BIT(IOP_INTC_SPU2), ==, 0);
+}
+
+static void spu2_assert_reset(QTestState *qts)
+{
+    for (int c = 0; c < 2; c++) {
+        g_assert_cmphex(spu2_read(qts, c, SPU2_STATX), ==, SPU2_READY);
+        g_assert_cmphex(spu2_read(qts, c, SPU2_ATTR), ==, 0);
+        g_assert_cmphex(spu2_read(qts, c, SPU2_ENDX + 2), ==, 0xff);
+        g_assert_cmphex(spu2_read(qts, c, SPU2_ENDX), ==, 0xffff);
+        g_assert_cmphex(spu2_read(qts, c, SPU2_MMIX), ==, c ? 0xffc : 0xff0);
+        g_assert_cmphex(spu2_read(qts, c, SPU2_VMIXL), ==, 0xffff);
+        g_assert_cmphex(spu2_read(qts, c, SPU2_VMIXER + 2), ==, 0xff);
+        g_assert_cmphex(spu2_addr(qts, c, SPU2_IRQA), ==, 0x800);
+        g_assert_cmphex(spu2_addr(qts, c, SPU2_TSA), ==, 0);
+        g_assert_cmphex(spu2_addr(qts, c, SPU2_ESA), ==,
+                        c ? 0xffff8 : 0xefff8);
+        g_assert_cmphex(spu2_addr(qts, c, SPU2_EEA), ==,
+                        c ? 0xfffff : 0xeffff);
+        for (int v = 0; v < 24; v += 23) {
+            g_assert_cmphex(spu2_read(qts, c, SPU2_PITCH(v)), ==, 0x3fff);
+            g_assert_cmphex(spu2_addr(qts, c, SPU2_SSA(v)), ==, 0x2800);
+            g_assert_cmphex(spu2_addr(qts, c, SPU2_SSA(v) + 4), ==, 0x2800);
+            g_assert_cmphex(spu2_addr(qts, c, SPU2_SSA(v) + 8), ==, 0x2801);
+        }
+        g_assert_cmphex(qtest_readw(qts, SPU2_COMMON(c) + SPU2_AVOLL), ==,
+                        0x7fff);
+        g_assert_cmphex(qtest_readw(qts, SPU2_COMMON(c) + SPU2_BVOLR), ==,
+                        0x7fff);
+    }
+    g_assert_cmphex(qtest_readw(qts, SPU2_IRQINFO), ==, 0);
+    g_assert_cmphex(spu2_read(qts, 0, SPU2_PITCH(0) + 2), ==, 0);
+}
+
+static void test_spu2(void)
+{
+    QTestState *qts = ps2_boot(make_bios(true, BIOS_TEST_SIZE));
+
+    spu2_assert_reset(qts);
+
+    /* The sound RAM starts with two looping blocks; the rest is zero. */
+    g_assert_cmphex(spu2_peek(qts, 0, 0x27ff), ==, 0);
+    g_assert_cmphex(spu2_peek(qts, 0, 0x2800), ==, 0x0707);
+    g_assert_cmphex(spu2_peek(qts, 0, 0x2807), ==, 0x0707);
+    g_assert_cmphex(spu2_peek(qts, 0, 0x2808), ==, 0);
+    g_assert_cmphex(spu2_peek(qts, 1, 0xe86f), ==, 0);
+    g_assert_cmphex(spu2_peek(qts, 1, 0xe870), ==, 0x0707);
+    g_assert_cmphex(spu2_peek(qts, 1, 0xe877), ==, 0x0707);
+    g_assert_cmphex(spu2_peek(qts, 1, 0xe878), ==, 0);
+
+    /* EEA + 2 ignores writes (PCSX2 RegWrite_Null). */
+    spu2_write(qts, 0, SPU2_EEA + 2, 0x1234);
+    g_assert_cmphex(spu2_addr(qts, 0, SPU2_EEA), ==, 0xeffff);
+
+    /* High bit on IRQA/TSA high halfword does not trigger UB. */
+    spu2_set_addr(qts, 0, SPU2_IRQA, 0x80001000u);
+    g_assert_cmphex(spu2_addr(qts, 0, SPU2_IRQA), ==, 0x80001000u);
+
+    /* The data port moves TSA by one halfword and wraps at 1 MiB. */
+    spu2_set_addr(qts, 0, SPU2_TSA, 0x1000);
+    spu2_write(qts, 0, SPU2_DATA, 0x1234);
+    spu2_write(qts, 0, SPU2_DATA, 0x5678);
+    g_assert_cmphex(spu2_addr(qts, 0, SPU2_TSA), ==, 0x1002);
+    g_assert_cmphex(spu2_peek(qts, 1, 0x1000), ==, 0x1234);
+    g_assert_cmphex(spu2_read(qts, 1, SPU2_DATA), ==, 0x5678);
+    g_assert_cmphex(spu2_addr(qts, 1, SPU2_TSA), ==, 0x1002);
+    spu2_set_addr(qts, 1, SPU2_TSA, 0x1fffff);
+    spu2_write(qts, 1, SPU2_DATA, 0xaaaa);
+    g_assert_cmphex(spu2_addr(qts, 1, SPU2_TSA), ==, 0);
+    spu2_write(qts, 1, SPU2_DATA, 0xbbbb);
+    g_assert_cmphex(spu2_peek(qts, 0, 0xfffff), ==, 0xaaaa);
+    g_assert_cmphex(spu2_read(qts, 0, SPU2_DATA), ==, 0xbbbb);
+
+    /*
+     * Reaching IRQA through either core raises IOP interrupt 9 and flags
+     * the core in IRQINFO, once until the flag is cleared.
+     */
+    spu2_set_addr(qts, 0, SPU2_IRQA, 0x1000);
+    spu2_set_addr(qts, 1, SPU2_IRQA, 0x1001);
+    g_assert_cmphex(spu2_peek(qts, 0, 0x1000), ==, 0x1234);
+    g_assert_cmphex(iop_stat(qts) & BIT(IOP_INTC_SPU2), ==, 0);
+    spu2_write(qts, 0, SPU2_ATTR, SPU2_ATTR_IRQ);
+    g_assert_cmphex(spu2_peek(qts, 1, 0x1000), ==, 0x1234);
+    g_assert_cmphex(qtest_readw(qts, SPU2_IRQINFO), ==, 0x4);
+    g_assert_cmphex(iop_stat(qts) & BIT(IOP_INTC_SPU2), ==,
+                    BIT(IOP_INTC_SPU2));
+    spu2_ack_iop(qts);
+    g_assert_cmphex(spu2_peek(qts, 0, 0x1000), ==, 0x1234);
+    g_assert_cmphex(iop_stat(qts) & BIT(IOP_INTC_SPU2), ==, 0);
+    spu2_write(qts, 1, SPU2_ATTR, SPU2_ATTR_IRQ);
+    spu2_set_addr(qts, 0, SPU2_TSA, 0x1001);
+    spu2_write(qts, 0, SPU2_DATA, 0x9999);
+    g_assert_cmphex(qtest_readw(qts, SPU2_IRQINFO), ==, 0xc);
+    g_assert_cmphex(iop_stat(qts) & BIT(IOP_INTC_SPU2), ==,
+                    BIT(IOP_INTC_SPU2));
+    spu2_ack_iop(qts);
+    /* Disabling the interrupt of a core clears its flag. */
+    spu2_write(qts, 1, SPU2_ATTR, 0);
+    g_assert_cmphex(qtest_readw(qts, SPU2_IRQINFO), ==, 0x4);
+    spu2_write(qts, 1, SPU2_ATTR, 0);
+    spu2_write(qts, 0, SPU2_ATTR, SPU2_ATTR_IRQ | SPU2_ATTR_DMA);
+    g_assert_cmphex(qtest_readw(qts, SPU2_IRQINFO), ==, 0x4);
+    qtest_writew(qts, SPU2_IRQINFO, 0);
+    g_assert_cmphex(spu2_peek(qts, 0, 0x1000), ==, 0x1234);
+    g_assert_cmphex(qtest_readw(qts, SPU2_IRQINFO), ==, 0x4);
+    spu2_ack_iop(qts);
+    /* An IRQA beyond the sound RAM is never reached. */
+    qtest_writew(qts, SPU2_IRQINFO, 0);
+    spu2_set_addr(qts, 0, SPU2_IRQA, 0x101000);
+    g_assert_cmphex(spu2_peek(qts, 0, 0x1000), ==, 0x1234);
+    g_assert_cmphex(qtest_readw(qts, SPU2_IRQINFO), ==, 0);
+    g_assert_cmphex(iop_stat(qts) & BIT(IOP_INTC_SPU2), ==, 0);
+    spu2_write(qts, 0, SPU2_ATTR, 0);
+
+    /*
+     * DMA mode sets STATX bit 7; leaving it clears the bit unless a
+     * transfer is busy.
+     */
+    g_assert_cmphex(spu2_read(qts, 0, SPU2_STATX), ==, 0);
+    g_assert_cmphex(spu2_read(qts, 1, SPU2_STATX), ==, 0);
+    spu2_write(qts, 0, SPU2_ATTR, SPU2_ATTR_DMA);
+    g_assert_cmphex(spu2_read(qts, 0, SPU2_STATX), ==, SPU2_READY);
+    spu2_write(qts, 0, SPU2_STATX, 0);
+    spu2_write(qts, 0, SPU2_ATTR, 3 * SPU2_ATTR_DMA / 2);
+    g_assert_cmphex(spu2_read(qts, 0, SPU2_STATX), ==, 0);
+    spu2_write(qts, 0, SPU2_STATX, SPU2_BUSY | SPU2_READY);
+    spu2_write(qts, 0, SPU2_ATTR, 0);
+    g_assert_cmphex(spu2_read(qts, 0, SPU2_STATX), ==,
+                    SPU2_BUSY | SPU2_READY);
+
+    /* Key on clears the end flags of its voices; KON and KOFF read 0. */
+    spu2_write(qts, 1, SPU2_KON, 0x0005);
+    spu2_write(qts, 1, SPU2_KON + 2, 0x0081);
+    g_assert_cmphex(spu2_read(qts, 1, SPU2_ENDX), ==, 0xfffa);
+    g_assert_cmphex(spu2_read(qts, 1, SPU2_ENDX + 2), ==, 0x7e);
+    g_assert_cmphex(spu2_read(qts, 1, SPU2_KON), ==, 0);
+    g_assert_cmphex(spu2_read(qts, 1, SPU2_KON + 2), ==, 0);
+    spu2_write(qts, 1, SPU2_KOFF, 0x1234);
+    spu2_write(qts, 1, SPU2_KOFF + 2, 0x12);
+    g_assert_cmphex(spu2_read(qts, 1, SPU2_KOFF), ==, 0);
+    g_assert_cmphex(spu2_read(qts, 1, SPU2_KOFF + 2), ==, 0);
+    g_assert_cmphex(spu2_read(qts, 0, SPU2_ENDX), ==, 0xffff);
+    /* Any write to an ENDX half clears it. */
+    spu2_write(qts, 1, SPU2_ENDX + 2, 0x12);
+    g_assert_cmphex(spu2_read(qts, 1, SPU2_ENDX + 2), ==, 0);
+    g_assert_cmphex(spu2_read(qts, 1, SPU2_ENDX), ==, 0xfffa);
+    spu2_write(qts, 1, SPU2_ENDX, 0xffff);
+    g_assert_cmphex(spu2_read(qts, 1, SPU2_ENDX), ==, 0);
+
+    /* MVOLX is read-only; the other registers keep what is written. */
+    for (int c = 0; c < 2; c++) {
+        qtest_writew(qts, SPU2_COMMON(c) + SPU2_MVOLXL, 0x1234);
+        qtest_writew(qts, SPU2_COMMON(c) + SPU2_MVOLXR, 0x1234);
+        g_assert_cmphex(qtest_readw(qts, SPU2_COMMON(c) + SPU2_MVOLXL), ==,
+                        0);
+        g_assert_cmphex(qtest_readw(qts, SPU2_COMMON(c) + SPU2_MVOLXR), ==,
+                        0);
+        qtest_writew(qts, SPU2_COMMON(c), 0x2345);
+        g_assert_cmphex(qtest_readw(qts, SPU2_COMMON(c)), ==, 0x2345);
+    }
+    qtest_writew(qts, SPU2_SPDIF_OUT, 0x0100);
+    g_assert_cmphex(qtest_readw(qts, SPU2_SPDIF_OUT), ==, 0x0100);
+    spu2_write(qts, 1, SPU2_ADMAS, 0x2);
+    g_assert_cmphex(spu2_read(qts, 1, SPU2_ADMAS), ==, 0x2);
+    spu2_write(qts, 1, SPU2_PITCH(23), 0x1000);
+    g_assert_cmphex(spu2_read(qts, 1, SPU2_PITCH(23)), ==, 0x1000);
+    g_assert_cmphex(spu2_read(qts, 0, SPU2_PITCH(23)), ==, 0x3fff);
+
+    /* Low halfword of EEA is read-only. */
+    spu2_write(qts, 0, SPU2_EEA + 2, 0x1234);
+    g_assert_cmphex(spu2_read(qts, 0, SPU2_EEA + 2), ==, 0xffff);
+
+    /* Byte and unaligned accesses are rejected by .valid = { 2, 2 }. */
+    qtest_writeb(qts, SPU2_CORE(0) + SPU2_MMIX, 0);
+    g_assert_cmphex(spu2_read(qts, 0, SPU2_MMIX), ==, 0xff0);
+    g_assert_cmphex(qtest_readb(qts, SPU2_CORE(0) + SPU2_MMIX), ==, 0);
+    qtest_writew(qts, SPU2_CORE(0) + SPU2_MMIX + 1, 0);
+    g_assert_cmphex(spu2_read(qts, 0, SPU2_MMIX), ==, 0xff0);
+    spu2_set_addr(qts, 0, SPU2_TSA, 0x1000);
+    qtest_writeb(qts, SPU2_CORE(0) + SPU2_DATA, 0);
+    g_assert_cmphex(qtest_readb(qts, SPU2_CORE(0) + SPU2_DATA), ==, 0);
+    g_assert_cmphex(spu2_addr(qts, 0, SPU2_TSA), ==, 0x1000);
+
+    qtest_system_reset(qts);
+    spu2_assert_reset(qts);
+    g_assert_cmphex(spu2_peek(qts, 0, 0x1000), ==, 0);
+    g_assert_cmphex(spu2_peek(qts, 0, 0xfffff), ==, 0);
+    g_assert_cmphex(spu2_read(qts, 1, SPU2_ADMAS), ==, 0);
+    qtest_quit(qts);
+}
+
+static void spu2_dma(QTestState *qts, uint32_t ch, uint32_t madr,
+                     uint32_t bcr, uint32_t chcr)
+{
+    qtest_writel(qts, ch + IOP_DMA_MADR, madr);
+    qtest_writel(qts, ch + IOP_DMA_BCR, bcr);
+    qtest_writel(qts, ch + IOP_DMA_CHCR, chcr);
+    g_assert_cmphex(qtest_readl(qts, ch + IOP_DMA_CHCR), ==,
+                    chcr & ~IOP_DMA_CHCR_START);
+}
+
+static void test_spu2_dma(void)
+{
+    QTestState *qts = ps2_boot(make_bios(true, BIOS_TEST_SIZE));
+    uint32_t ch4 = IOP_DMA_CH(EE_IOP_DMA1, IOP_DMA_SPU1);
+    uint32_t ch7 = IOP_DMA_CH(EE_IOP_DMA2, IOP_DMA_SPU2);
+    uint32_t to_spu = IOP_DMA_SLICE | IOP_DMA_CHCR_FROM_RAM;
+
+    qtest_writel(qts, EE_IOP_DMA1 + IOP_DMA_DPCR,
+                 IOP_DMA_DPCR_RESET | IOP_DPCR_EN(IOP_DMA_SPU1));
+    qtest_writel(qts, EE_IOP_DMA2 + IOP_DMA_DPCR,
+                 IOP_DMA_DPCR_RESET | IOP_DPCR_EN(IOP_DMA_SPU2));
+    for (int i = 0; i < 16; i++) {
+        qtest_writew(qts, EE_IOP_RAM_BASE + 0x1000 + i * 2, 0x1010 * i + 1);
+        qtest_writew(qts, EE_IOP_RAM_BASE + 0x2000 + i * 2, 0);
+    }
+
+    /* A transfer outside DMA mode clears STATX bit 7, set at reset. */
+    g_assert_cmphex(spu2_read(qts, 0, SPU2_STATX), ==, SPU2_READY);
+    spu2_set_addr(qts, 0, SPU2_TSA, 0x3000);
+    spu2_dma(qts, ch4, 0x1000, 1 << 16 | 8, to_spu);
+    g_assert_cmphex(spu2_read(qts, 0, SPU2_STATX), ==, 0);
+
+    /*
+     * Channel 4 writes the sound RAM at core 0's TSA and ends the transfer
+     * with STATX bit 7 in DMA mode.  IRQA in the block raises the interrupt.
+     */
+    spu2_write(qts, 0, SPU2_ATTR, SPU2_ATTR_DMA | SPU2_ATTR_IRQ);
+    spu2_write(qts, 0, SPU2_STATX, SPU2_BUSY);
+    spu2_set_addr(qts, 0, SPU2_TSA, 0x3000);
+    spu2_set_addr(qts, 0, SPU2_IRQA, 0x300f);
+    spu2_dma(qts, ch4, 0x1000, 2 << 16 | 4, to_spu);
+    g_assert_cmphex(qtest_readl(qts, ch4 + IOP_DMA_MADR), ==, 0x1020);
+    g_assert_cmphex(spu2_addr(qts, 0, SPU2_TSA), ==, 0x3010);
+    g_assert_cmphex(spu2_read(qts, 0, SPU2_STATX), ==, SPU2_READY);
+    g_assert_cmphex(qtest_readw(qts, SPU2_IRQINFO), ==, 0x4);
+    g_assert_cmphex(iop_stat(qts) & BIT(IOP_INTC_SPU2), ==,
+                    BIT(IOP_INTC_SPU2));
+    g_assert_cmphex(spu2_peek(qts, 1, 0x2fff), ==, 0);
+    for (int i = 0; i < 16; i++) {
+        g_assert_cmphex(spu2_read(qts, 1, SPU2_DATA), ==, 0x1010 * i + 1);
+    }
+    g_assert_cmphex(spu2_read(qts, 1, SPU2_DATA), ==, 0);
+    spu2_ack_iop(qts);
+    qtest_writew(qts, SPU2_IRQINFO, 0);
+
+    /* Channel 7 reads at core 1's TSA; outside DMA mode bit 7 stays 0. */
+    spu2_write(qts, 1, SPU2_ATTR, 0);
+    spu2_set_addr(qts, 1, SPU2_TSA, 0x3001);
+    spu2_dma(qts, ch7, 0x2000, 1 << 16 | 4, IOP_DMA_SLICE);
+    g_assert_cmphex(qtest_readl(qts, ch7 + IOP_DMA_MADR), ==, 0x2010);
+    g_assert_cmphex(spu2_addr(qts, 1, SPU2_TSA), ==, 0x3009);
+    g_assert_cmphex(spu2_read(qts, 1, SPU2_STATX), ==, 0);
+    for (int i = 0; i < 16; i++) {
+        g_assert_cmphex(qtest_readw(qts, EE_IOP_RAM_BASE + 0x2000 + i * 2), ==,
+                        i < 8 ? 0x1010 * (i + 1) + 1 : 0);
+    }
+
+    /*
+     * IRQA just outside the block or at its first halfword does not
+     * interrupt; at the second halfword it does.
+     */
+    spu2_set_addr(qts, 0, SPU2_TSA, 0x3000);
+    spu2_set_addr(qts, 0, SPU2_IRQA, 0x3010);
+    spu2_dma(qts, ch4, 0x1000, 1 << 16 | 8, to_spu);
+    spu2_set_addr(qts, 0, SPU2_TSA, 0x3000);
+    spu2_set_addr(qts, 0, SPU2_IRQA, 0x2fff);
+    spu2_dma(qts, ch4, 0x1000, 1 << 16 | 8, to_spu);
+    spu2_set_addr(qts, 0, SPU2_TSA, 0x3000);
+    spu2_set_addr(qts, 0, SPU2_IRQA, 0x3000);
+    spu2_dma(qts, ch4, 0x1000, 1 << 16 | 8, to_spu);
+    g_assert_cmphex(qtest_readw(qts, SPU2_IRQINFO), ==, 0);
+    g_assert_cmphex(iop_stat(qts) & BIT(IOP_INTC_SPU2), ==, 0);
+    spu2_set_addr(qts, 0, SPU2_TSA, 0x3000);
+    spu2_set_addr(qts, 0, SPU2_IRQA, 0x3001);
+    spu2_dma(qts, ch4, 0x1000, 1 << 16 | 8, to_spu);
+    g_assert_cmphex(qtest_readw(qts, SPU2_IRQINFO), ==, 0x4);
+    spu2_ack_iop(qts);
+    qtest_writew(qts, SPU2_IRQINFO, 0);
+
+    /* A block wraps at the end of the sound RAM, and so does IRQA. */
+    spu2_set_addr(qts, 0, SPU2_TSA, 0xffff8);
+    spu2_set_addr(qts, 0, SPU2_IRQA, 0x7);
+    spu2_dma(qts, ch4, 0x1000, 1 << 16 | 8, to_spu);
+    g_assert_cmphex(spu2_addr(qts, 0, SPU2_TSA), ==, 0x8);
+    g_assert_cmphex(qtest_readw(qts, SPU2_IRQINFO), ==, 0x4);
+    spu2_ack_iop(qts);
+    qtest_writew(qts, SPU2_IRQINFO, 0);
+    g_assert_cmphex(spu2_peek(qts, 1, 0xffff8), ==, 1);
+    g_assert_cmphex(spu2_peek(qts, 1, 0), ==, 0x1010 * 8 + 1);
+    g_assert_cmphex(spu2_peek(qts, 1, 0x7), ==, 0x1010 * 15 + 1);
+
+    /*
+     * An empty write clears STATX bit 7.  Auto DMA writes and other sync
+     * modes end without a transfer.
+     */
+    spu2_dma(qts, ch4, 0x1000, 1 << 16, to_spu);
+    g_assert_cmphex(spu2_read(qts, 0, SPU2_STATX), ==, 0);
+    spu2_write(qts, 1, SPU2_ATTR, SPU2_ATTR_DMA);
+    spu2_write(qts, 1, SPU2_STATX, 0);
+    spu2_dma(qts, ch7, 0x2000, 0, IOP_DMA_SLICE);
+    g_assert_cmphex(spu2_addr(qts, 1, SPU2_TSA), ==, 0x8);
+    g_assert_cmphex(spu2_read(qts, 1, SPU2_STATX), ==, SPU2_READY);
+    spu2_set_addr(qts, 0, SPU2_TSA, 0x5000);
+    spu2_write(qts, 0, SPU2_STATX, SPU2_BUSY);
+    spu2_write(qts, 0, SPU2_ADMAS, 0x1);
+    spu2_dma(qts, ch4, 0x1000, 1 << 16 | 8, to_spu);
+    g_assert_cmphex(qtest_readl(qts, ch4 + IOP_DMA_MADR), ==, 0x1000);
+    g_assert_cmphex(spu2_read(qts, 0, SPU2_STATX), ==, 0);
+    spu2_dma(qts, ch4, 0x2000, 1 << 16 | 8, IOP_DMA_SLICE);
+    g_assert_cmphex(qtest_readl(qts, ch4 + IOP_DMA_MADR), ==, 0x2020);
+    spu2_write(qts, 0, SPU2_ADMAS, 0x2);
+    spu2_dma(qts, ch4, 0x1000, 1 << 16 | 8, IOP_DMA_CHCR_START |
+             IOP_DMA_CHCR_FROM_RAM);
+    spu2_dma(qts, ch4, 0x1000, 1 << 16 | 8, to_spu | 0x400);
+    g_assert_cmphex(qtest_readl(qts, ch4 + IOP_DMA_MADR), ==, 0x1000);
+    g_assert_cmphex(spu2_addr(qts, 0, SPU2_TSA), ==, 0x5010);
+    spu2_dma(qts, ch4, 0x1000, 1 << 16 | 8, to_spu);
+    g_assert_cmphex(spu2_addr(qts, 0, SPU2_TSA), ==, 0x5020);
+    spu2_set_addr(qts, 1, SPU2_TSA, 0x5000);
+    spu2_write(qts, 1, SPU2_ADMAS, 0x1);
+    spu2_dma(qts, ch7, 0x1000, 1 << 16 | 8, to_spu);
+    g_assert_cmphex(qtest_readl(qts, ch7 + IOP_DMA_MADR), ==, 0x1020);
+    spu2_write(qts, 1, SPU2_ADMAS, 0x2);
+    spu2_dma(qts, ch7, 0x1000, 1 << 16 | 8, to_spu);
+    g_assert_cmphex(qtest_readl(qts, ch7 + IOP_DMA_MADR), ==, 0x1000);
+    g_assert_cmphex(spu2_addr(qts, 1, SPU2_TSA), ==, 0x5010);
+
+    /* Oversized BCR and unmapped MADR fail fast with DICR.15 bus error. */
+    qtest_writel(qts, EE_IOP_DMA1 + IOP_DMA_DICR, 0);
+    spu2_dma(qts, ch4, 0x1000, 0xffffffff, to_spu);
+    g_assert_cmphex(qtest_readl(qts, EE_IOP_DMA1 + IOP_DMA_DICR) &
+                    IOP_DICR_FORCE, ==, IOP_DICR_FORCE);
+    qtest_writel(qts, EE_IOP_DMA1 + IOP_DMA_DICR, 0);
+    spu2_set_addr(qts, 0, SPU2_TSA, 0x6000);
+    spu2_dma(qts, ch4, 0x00800000, 1 << 16 | 4, to_spu);
+    g_assert_cmphex(qtest_readl(qts, EE_IOP_DMA1 + IOP_DMA_DICR) &
+                    IOP_DICR_FORCE, ==, IOP_DICR_FORCE);
+    g_assert_cmphex(spu2_peek(qts, 0, 0x6000), ==, 0);
+    qtest_quit(qts);
+}
+
 int main(int argc, char **argv)
 {
     g_test_init(&argc, &argv, NULL);
@@ -3648,6 +4058,8 @@ int main(int argc, char **argv)
     qtest_add_func("ps2/cdvd/files", test_cdvd_files);
     qtest_add_func("ps2/sio2", test_sio2);
     qtest_add_func("ps2/sio2/dma", test_sio2_dma);
+    qtest_add_func("ps2/spu2", test_spu2);
+    qtest_add_func("ps2/spu2/dma", test_spu2_dma);
 
     return g_test_run();
 }

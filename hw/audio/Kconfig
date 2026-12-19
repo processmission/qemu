@@ -51,6 +51,11 @@ config CS4231
 config ASC
     bool
 
+config PS2_SPU2
+    bool
+    select REGISTER
+    select PS2_IOP_DMA
+
 config VIRTIO_SND
     bool
     default y
