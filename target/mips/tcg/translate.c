@@ -4470,6 +4470,14 @@ static void gen_compute_branch(DisasContext *ctx, uint32_t opc,
             goto out;
         }
         gen_load_gpr(btarget, rs);
+        if (ctx->insn_flags & INSN_R5900) {
+            /*
+             * The R5900 always jumps to the low 32 bits of rs.  Key on
+             * INSN_R5900 rather than MIPS_HFLAG_AWRAP so other MIPS64 CPUs
+             * in 32-bit mode keep their existing JR/JALR behavior.
+             */
+            tcg_gen_ext32s_tl(btarget, btarget);
+        }
         break;
     default:
         MIPS_INVAL("branch/jump");
@@ -8584,6 +8592,10 @@ static void gen_cp0(CPUMIPSState *env, DisasContext *ctx, uint32_t opc,
             TCGv t0 = tcg_temp_new();
 
             gen_load_gpr(t0, rt);
+            if (ctx->insn_flags & INSN_R5900) {
+                /* R5900 CP0 registers are 32 bits wide. */
+                tcg_gen_ext32s_tl(t0, t0);
+            }
             gen_mtc0(ctx, t0, rd, ctx->opcode & 0x7);
         }
         opn = "mtc0";
@@ -8591,6 +8603,8 @@ static void gen_cp0(CPUMIPSState *env, DisasContext *ctx, uint32_t opc,
 #if defined(TARGET_MIPS64)
     case OPC_DMFC0:
         check_insn(ctx, ISA_MIPS3);
+        /* The R5900 has no DMFC0 or DMTC0. */
+        check_insn_opc_removed(ctx, INSN_R5900);
         if (rt == 0) {
             /* Treat as NOP. */
             return;
@@ -8600,6 +8614,7 @@ static void gen_cp0(CPUMIPSState *env, DisasContext *ctx, uint32_t opc,
         break;
     case OPC_DMTC0:
         check_insn(ctx, ISA_MIPS3);
+        check_insn_opc_removed(ctx, INSN_R5900);
         {
             TCGv t0 = tcg_temp_new();
 
