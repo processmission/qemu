@@ -7,6 +7,8 @@
  */
 
 #include "qemu/osdep.h"
+#include <sys/socket.h>
+#include <sys/un.h>
 #include "qemu/bswap.h"
 #include "qemu/cutils.h"
 #include "elf.h"
@@ -30,6 +32,13 @@
 
 #define EE_INTC_STAT    0x1000f000
 #define EE_INTC_MASK    0x1000f010
+
+#define EE_SIO_BASE     0x1000f100
+#define EE_SIO_ISR      (EE_SIO_BASE + 0x30)
+#define EE_SIO_FCR      (EE_SIO_BASE + 0x40)
+#define EE_SIO_TXFIFO   (EE_SIO_BASE + 0x80)
+#define EE_SIO_RXFIFO   (EE_SIO_BASE + 0xc0)
+#define EE_SIO_FCR_RFRST 0x02
 
 #define ROM0_BASE       0x1fc00000
 #define ROM1_BASE       0x1e000000
@@ -182,6 +191,7 @@ static const char *const ps2_mtree[] = {
     "0000000010007000-0000000010007fff (prio -1000, i/o): ps2.ipu-fifo",
     "000000001000e000-000000001000efff (prio -1000, i/o): ps2.dmac-ctrl",
     "000000001000f000-000000001000f01f (prio 0, i/o): ps2-intc",
+    "000000001000f100-000000001000f1ff (prio 0, i/o): ps2-sio",
     "000000001000f000-000000001000ffff (prio -1000, i/o): ps2.ee-sysregs",
     "000000001a000000-000000001a00ffff (prio -1000, i/o): ps2.dve",
     "000000001e000000-000000001e3fffff (prio 0, rom): ps2.rom1",
@@ -322,6 +332,53 @@ static void test_irq(void)
     qtest_quit(qts);
 }
 
+static void test_sio(void)
+{
+    g_autofree char *dir = g_dir_make_tmp("ps2-sio-XXXXXX", NULL);
+    g_autofree char *sock = g_build_filename(dir, "sio.sock", NULL);
+    g_autofree char *args = g_strdup_printf(
+        "-chardev socket,id=sio0,path=%s,server=on,wait=off "
+        "-serial chardev:sio0", sock);
+    QTestState *qts = ps2_boot_args(make_kernel(kernel_code,
+                                                ARRAY_SIZE(kernel_code)),
+                                    args);
+    struct sockaddr_un un = { .sun_family = AF_UNIX };
+    char tx[2] = { 0 };
+    const char rx[] = "xyz";
+    int fd;
+
+    g_assert_nonnull(dir);
+    g_assert_cmpuint(strlen(sock), <, sizeof(un.sun_path));
+    g_strlcpy(un.sun_path, sock, sizeof(un.sun_path));
+    fd = socket(AF_UNIX, SOCK_STREAM, 0);
+    g_assert_cmpint(fd, >=, 0);
+    g_assert_cmpint(connect(fd, (struct sockaddr *)&un, sizeof(un)), ==, 0);
+
+    /* TXFIFO sends the lowest byte immediately. */
+    qtest_writel(qts, EE_SIO_TXFIFO, 0x12345641);
+    qtest_writeb(qts, EE_SIO_TXFIFO, 'B');
+    g_assert_cmpint(recv(fd, tx, 2, MSG_WAITALL), ==, 2);
+    g_assert_cmpint(tx[0], ==, 'A');
+    g_assert_cmpint(tx[1], ==, 'B');
+
+    /* Receive bytes, verify ISR count, pop one, then flush with RFRST. */
+    g_assert_cmpint(send(fd, rx, 3, 0), ==, 3);
+    for (int i = 0; i < 100 && (qtest_readl(qts, EE_SIO_ISR) >> 8) < 3; i++) {
+        g_usleep(1000);
+        qtest_clock_step(qts, 1000);
+    }
+    g_assert_cmphex(qtest_readl(qts, EE_SIO_ISR), ==, 3u << 8);
+    g_assert_cmpint(qtest_readb(qts, EE_SIO_RXFIFO), ==, 'x');
+    g_assert_cmphex(qtest_readl(qts, EE_SIO_ISR), ==, 2u << 8);
+    qtest_writel(qts, EE_SIO_FCR, EE_SIO_FCR_RFRST);
+    g_assert_cmphex(qtest_readl(qts, EE_SIO_ISR), ==, 0);
+
+    close(fd);
+    unlink(sock);
+    rmdir(dir);
+    qtest_quit(qts);
+}
+
 static void test_boot_bios(gconstpointer data)
 {
     size_t size = GPOINTER_TO_SIZE(data);
@@ -438,6 +495,7 @@ int main(int argc, char **argv)
     qtest_add_func("ps2/rom", test_rom);
     qtest_add_func("ps2/intc", test_intc);
     qtest_add_func("ps2/irq", test_irq);
+    qtest_add_func("ps2/sio", test_sio);
     qtest_add_data_func("ps2/boot/bios", GSIZE_TO_POINTER(BIOS_TEST_SIZE),
                         test_boot_bios);
     qtest_add_data_func("ps2/boot/bios-large", GSIZE_TO_POINTER(ROM_SIZE + 1),

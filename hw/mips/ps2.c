@@ -213,6 +213,7 @@ static void ps2_init(MachineState *machine)
     ee = qdev_new(TYPE_PS2_EE);
     object_property_add_child(OBJECT(machine), "ee", OBJECT(ee));
     qdev_prop_set_string(ee, "cpu-type", machine->cpu_type);
+    qdev_prop_set_chr(ee, "chardev", serial_hd(0));
     object_property_set_link(OBJECT(ee), "memory", OBJECT(sysmem),
                              &error_abort);
     qdev_realize_and_unref(ee, NULL, &error_fatal);

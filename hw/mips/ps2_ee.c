@@ -19,6 +19,7 @@
 
 #define PS2_EE_TIMER_BASE       0x10000000
 #define PS2_EE_INTC_BASE        0x1000f000
+#define PS2_EE_SIO_BASE         0x1000f100
 
 #define PS2_EE_UNIMPLEMENTED(name, base, size) \
     { "unimpl-" name, "ps2." name, base, size, -1000 }
@@ -48,6 +49,8 @@ static void ps2_ee_init(Object *obj)
     qdev_prop_set_uint32(DEVICE(&s->cluster), "cluster-id", 0);
     object_initialize_child(obj, "intc", &s->intc, TYPE_PS2_INTC);
     object_initialize_child(obj, "timer", &s->timer, TYPE_PS2_TIMER);
+    object_initialize_child(obj, "sio", &s->sio, TYPE_PS2_SIO);
+    object_property_add_alias(obj, "chardev", OBJECT(&s->sio), "chardev");
     qdev_pass_gpios(DEVICE(&s->intc), DEVICE(obj), NULL);
 }
 
@@ -107,6 +110,12 @@ static void ps2_ee_realize(DeviceState *dev, Error **errp)
     for (int i = 0; i < PS2_TIMER_NUM; i++) {
         sysbus_connect_irq(sbd, i, qdev_get_gpio_in(dev, PS2_INTC_TIMER0 + i));
     }
+
+    sbd = SYS_BUS_DEVICE(&s->sio);
+    if (!sysbus_realize(sbd, errp)) {
+        return;
+    }
+    ps2_ee_map(s, sbd, 0, PS2_EE_SIO_BASE);
 
     create_unimplemented_devices(OBJECT(s), s->memory, ps2_ee_unimpl_devices);
 }
