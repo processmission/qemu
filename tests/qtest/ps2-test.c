@@ -57,6 +57,7 @@
 #define MCH_INIT_ACK    0x1f
 
 #define EE_DMAC_TO_SPR  0x1000d400
+#define EE_DMAC_VIF1    0x10009000
 #define EE_DMAC_GIF     0x1000a000
 #define EE_DMAC_CTRL    0x1000e000
 #define EE_DMAC_STAT    0x1000e010
@@ -93,7 +94,12 @@
 #define GIF_CTRL        0x10003000
 #define GIF_MODE        0x10003010
 #define GIF_STAT        0x10003020
+#define VIF1_STAT       0x10003c00
+#define VIF1_FBRST      0x10003c10
+#define VIF1_R0         0x10003d00
+#define VIF1_FIFO       0x10005000
 #define GIF_FIFO        0x10006000
+#define VU1_DATA        0x1100c000
 #define GS_PMODE        0x12000000
 #define GS_SMODE2       0x12000020
 #define GS_DISPFB2      0x12000090
@@ -250,6 +256,8 @@ static const char *const ps2_mtree[] = {
     "0000000010000000-0000000010001fff (prio 0, i/o): ps2-timer",
     "0000000010002000-0000000010002fff (prio -1000, i/o): ps2.ipu",
     "0000000010003000-00000000100030ff (prio 0, i/o): ps2-gs-gif",
+    "0000000010003c00-0000000010003fff (prio 0, i/o): ps2.vif1",
+    "0000000010005000-0000000010005fff (prio 0, i/o): ps2.vif1-fifo",
     "0000000010006000-0000000010006fff (prio 0, i/o): ps2-gs-gif-fifo",
     "0000000010007000-0000000010007fff (prio -1000, i/o): ps2.ipu-fifo",
     "0000000010008000-000000001000e0ff (prio 0, i/o): ps2-dmac",
@@ -259,6 +267,8 @@ static const char *const ps2_mtree[] = {
     "000000001000f430-000000001000f44f (prio 0, i/o): ps2-mch",
     "000000001000f500-000000001000f5ff (prio 0, i/o): ps2-dmac-enable",
     "000000001000f000-000000001000ffff (prio -1000, i/o): ps2.ee-sysregs",
+    "0000000011008000-000000001100bfff (prio 0, ram): ps2.vu1-micro",
+    "000000001100c000-000000001100ffff (prio 0, ram): ps2.vu1-data",
     "0000000012000000-0000000013ffffff (prio 0, i/o): ps2-gs",
     "000000001a000000-000000001a00001f (prio 0, i/o): ps2-dve",
     "000000001a000000-000000001a00ffff (prio -1000, i/o): ps2.dve",
@@ -824,6 +834,250 @@ static void test_gs_migrate_idle(void)
     rmdir(dir);
 }
 
+static uint32_t gs_events(QTestState *qts)
+{
+    uint32_t csr = qtest_readl(qts, GS_CSR);
+
+    qtest_writel(qts, GS_CSR, 3);
+    return csr & 3;
+}
+
+/* Put qwords into VU1 data memory at addr through VIF1 UNPACK V4-32. */
+static void vu1_unpack(QTestState *qts, uint32_t addr, const uint64_t *qw,
+                       int n)
+{
+    qtest_writel(qts, VIF1_FIFO, 0x01000101);   /* STCYCL 1, 1 */
+    qtest_writel(qts, VIF1_FIFO, 0x6c000000 | n << 16 | addr);
+    for (int i = 0; i < n * 2; i++) {
+        qtest_writel(qts, VIF1_FIFO, qw[i]);
+        qtest_writel(qts, VIF1_FIFO, qw[i] >> 32);
+    }
+}
+
+/* Run XGKICK of the VU1 data address addr from a VU1 micro program. */
+static void vu1_xgkick(QTestState *qts, uint32_t addr)
+{
+    const uint32_t prog[] = {
+        0x10010000 | addr, 0x000002ff,  /* iaddiu vi01, vi00, addr; nop */
+        0x80000efc, 0x400002ff,         /* xgkick vi01; nop[E] */
+        0x8000033c, 0x000002ff,         /* nop; nop */
+    };
+
+    qtest_writel(qts, VIF1_FIFO, 0x4a000000 | 3 << 16);    /* MPG 3, 0 */
+    for (int i = 0; i < ARRAY_SIZE(prog); i++) {
+        qtest_writel(qts, VIF1_FIFO, prog[i]);
+    }
+    qtest_writel(qts, VIF1_FIFO, 0x14000000);   /* MSCAL 0 */
+}
+
+static void test_gif(void)
+{
+    QTestState *qts = ps2_start();
+    uint64_t qw[6];
+
+    /* XGKICK wraps at the end of VU1 data memory (PATH1). */
+    gif_tag_ad(qw, 1, true);
+    vu1_unpack(qts, 1023, qw, 1);
+    qw[0] = 0;
+    qw[1] = 0x61; /* FINISH */
+    vu1_unpack(qts, 0, qw, 1);
+    vu1_xgkick(qts, 1023);
+    g_assert_cmphex(gs_events(qts), ==, 2);
+
+    /* 1023 qwords go; 1024 take all of VU1 memory and are dropped. */
+    vu1_unpack(qts, 1022, qw, 1);
+    gif_tag_ad(qw, 1022, true);
+    vu1_unpack(qts, 0, qw, 1);
+    vu1_xgkick(qts, 0);
+    g_assert_cmphex(gs_events(qts), ==, 2);
+    gif_tag_ad(qw, 1023, true);
+    vu1_unpack(qts, 0, qw, 1);
+    vu1_xgkick(qts, 0);
+    g_assert_cmphex(gs_events(qts), ==, 0);
+
+    /* MSKPATH3 pauses PATH3 while DIRECT (PATH2) still delivers. */
+    qtest_writel(qts, VIF1_FIFO, 0x06008000); /* MSKPATH3 1 */
+    g_assert_cmphex(qtest_readl(qts, GIF_STAT) & 2, ==, 2);
+    gif_fifo_ad(qts, 0x61, 0);
+    g_assert_cmphex(qtest_readl(qts, GS_CSR) & 2, ==, 0);
+    qtest_writel(qts, VIF1_FIFO, 0x50000002); /* DIRECT 2 qwords */
+    gif_tag_ad(qw, 1, true);
+    qw[2] = 0;
+    qw[3] = 0x60; /* SIGNAL */
+    for (int i = 0; i < 4; i++) {
+        qtest_writel(qts, VIF1_FIFO, qw[i]);
+        qtest_writel(qts, VIF1_FIFO, qw[i] >> 32);
+    }
+    g_assert_cmphex(gs_events(qts), ==, 1);
+    qtest_writel(qts, VIF1_FIFO, 0x06000000); /* MSKPATH3 0 */
+    g_assert_cmphex(gs_events(qts), ==, 2);
+    qtest_quit(qts);
+}
+
+#define VU_T3(row, col, ft, fs, ftf, fsf) \
+    ((0x40u << 25) | ((ftf) << 23) | ((fsf) << 21) | ((ft) << 16) | \
+     ((fs) << 11) | ((row) << 6) | 0x3cu | (col))
+
+static void test_vif1_vu1(void)
+{
+    QTestState *qts = ps2_start();
+    const uint32_t vu_prog[] = {
+        /* 0: DIV vf0.x / vf0.x (0/0 -> +Fmax, STATUS.I + IS) */
+        VU_T3(0x0e, 0, 0, 0, 0, 0), 0x000002ff,
+        /* 1: WAITQ */
+        VU_T3(0x0e, 3, 0, 0, 0, 0), 0x000002ff,
+        /* 2: FSAND vi1, 0xfff; ADDq vf2.x, vf0.x, Q */
+        (0x16u << 25) | (1u << 16) | 0xfff,
+        (8u << 21) | (2u << 6) | 0x20u,
+        /* 3: ISW.x vi1, 0(vi0) ; SQ.x vf2, 1(vi0) */
+        (0x05u << 25) | (8u << 21) | (1u << 16), 0x000002ff,
+        /* 4: SQ.x vf2, 1(vi0) */
+        (0x01u << 25) | (8u << 21) | (2u << 11) | 1u, 0x000002ff,
+        /* 5: ERCPR vf0.x (0 -> 0) ; WAITP ; MFP.x vf3 ; SQ.x vf3, 2(vi0) */
+        VU_T3(0x1e, 2, 0, 0, 0, 0), 0x000002ff,
+        VU_T3(0x1e, 3, 0, 0, 0, 0), 0x000002ff,
+        VU_T3(0x19, 0, 3, 0, 0, 0) | (8u << 21), 0x000002ff,
+        (0x01u << 25) | (8u << 21) | (3u << 11) | 2u, 0x000002ff,
+        /* 9: ESQRT vf1.x (-1.0 -> -1.0) ; WAITP ; MFP.x vf4 ; SQ.x vf4, 3 */
+        VU_T3(0x1e, 0, 0, 1, 0, 0), 0x000002ff,
+        VU_T3(0x1e, 3, 0, 0, 0, 0), 0x000002ff,
+        VU_T3(0x19, 0, 4, 0, 0, 0) | (8u << 21), 0x000002ff,
+        (0x01u << 25) | (8u << 21) | (4u << 11) | 3u, 0x400002ff,
+        0x8000033c, 0x000002ff,
+    };
+    const uint32_t bal_prog[] = {
+        /* 0x7ff: BAL vi2, +1 -> target 0x1, delay slot 0x0, link 0x1 */
+        (0x21u << 25) | (2u << 16) | 1u, 0x000002ff,
+        0x8000033c, 0x000002ff,
+    };
+    uint8_t expect[48];
+    uint32_t addr;
+
+    /* CL=0, WL=4 fills from R0..R3 without FIFO data. */
+    qtest_writel(qts, VIF1_FIFO, 0x30000000); /* STROW */
+    qtest_writel(qts, VIF1_FIFO, 0x11111111);
+    qtest_writel(qts, VIF1_FIFO, 0x22222222);
+    qtest_writel(qts, VIF1_FIFO, 0x33333333);
+    qtest_writel(qts, VIF1_FIFO, 0x44444444);
+    qtest_writel(qts, VIF1_FIFO, 0x01000400); /* STCYCL WL=4 CL=0 */
+    qtest_writel(qts, VIF1_FIFO, 0x6c040000); /* UNPACK V4-32 num=4 addr=0 */
+    g_assert_cmphex(qtest_readl(qts, VU1_DATA), ==, 0x11111111);
+    g_assert_cmphex(qtest_readl(qts, VU1_DATA + 4), ==, 0x22222222);
+    g_assert_cmphex(qtest_readl(qts, VU1_DATA + 16), ==, 0x11111111);
+
+    /* WL=0 means 256 (fill mode when CL=2, NUM=3). */
+    qtest_writel(qts, VIF1_FIFO, 0x01000002); /* STCYCL WL=0 CL=2 */
+    qtest_writel(qts, VIF1_FIFO, 0x6c030010);
+    for (int i = 0; i < 8; i++) {
+        qtest_writel(qts, VIF1_FIFO, i < 4 ? 0xa1 : 0xb1);
+    }
+    g_assert_cmphex(qtest_readl(qts, VU1_DATA + 0x10 * 16), ==, 0xa1);
+    g_assert_cmphex(qtest_readl(qts, VU1_DATA + 0x11 * 16), ==, 0xb1);
+    g_assert_cmphex(qtest_readl(qts, VU1_DATA + 0x12 * 16), ==, 0x11111111);
+
+    /* Reserved UNPACK 0x63 sets STAT.ER1. */
+    qtest_writel(qts, VIF1_FIFO, 0x63010020);
+    g_assert_cmphex(qtest_readl(qts, VIF1_STAT) & (1u << 13), ==, 1u << 13);
+    qtest_writel(qts, VIF1_FBRST, 8); /* STC */
+    g_assert_cmphex(qtest_readl(qts, VIF1_STAT) & (1u << 13), ==, 0);
+
+    /* V4-5 ignores STMOD; STMOD=3 writes back R0..R3. */
+    qtest_writel(qts, VIF1_FIFO, 0x01000101);
+    qtest_writel(qts, VIF1_FIFO, 0x05000001); /* STMOD=1 */
+    qtest_writel(qts, VIF1_FIFO, 0x6f010020); /* V4-5 */
+    qtest_writel(qts, VIF1_FIFO, 0);
+    g_assert_cmphex(qtest_readl(qts, VU1_DATA + 0x20 * 16), ==, 0);
+    qtest_writel(qts, VIF1_FIFO, 0x05000003); /* STMOD=3 */
+    qtest_writel(qts, VIF1_FIFO, 0x6c010021);
+    qtest_writel(qts, VIF1_FIFO, 1);
+    qtest_writel(qts, VIF1_FIFO, 2);
+    qtest_writel(qts, VIF1_FIFO, 3);
+    qtest_writel(qts, VIF1_FIFO, 4);
+    g_assert_cmphex(qtest_readl(qts, VIF1_R0), ==, 1);
+    g_assert_cmphex(qtest_readl(qts, VIF1_R0 + 0x30), ==, 4);
+
+    /* VIFcode bit 31 raises INTC_STAT.VIF1; FBRST.STC clears it. */
+    qtest_writel(qts, VIF1_FIFO, 0x80000000);
+    g_assert_cmphex(qtest_readl(qts, VIF1_STAT) & (1u << 11), ==, 1u << 11);
+    g_assert_cmphex(qtest_readl(qts, EE_INTC_STAT) & (1u << 5), ==, 1u << 5);
+    qtest_writel(qts, VIF1_FBRST, 8);
+    g_assert_cmphex(qtest_readl(qts, VIF1_STAT) & (1u << 11), ==, 0);
+
+    /* VU1 DIV 0/0, ERCPR(0), ESQRT(-1) and BAL wrap at 0x7ff. */
+    qtest_writel(qts, VIF1_FIFO, 0x05000000);
+    qtest_writel(qts, VIF1_FIFO, 0x6c010000);
+    qtest_writel(qts, VIF1_FIFO, 0);
+    qtest_writel(qts, VIF1_FIFO, 0);
+    qtest_writel(qts, VIF1_FIFO, 0);
+    qtest_writel(qts, VIF1_FIFO, 0);
+    qtest_writel(qts, VIF1_FIFO, 0x4a000000 | (ARRAY_SIZE(vu_prog) / 2) << 16);
+    for (int i = 0; i < ARRAY_SIZE(vu_prog); i++) {
+        qtest_writel(qts, VIF1_FIFO, vu_prog[i]);
+    }
+    /* Put -1.0 in data[4].x and load vf1 via a 1-instruction helper. */
+    qtest_writel(qts, VU1_DATA + 4 * 16, 0xbf800000);
+    qtest_writel(qts, VIF1_FIFO, 0x4a000000 | (1 << 16) | 100);
+    qtest_writel(qts, VIF1_FIFO, (0x00u << 25) | (8u << 21) | (1u << 16) | 4u);
+    qtest_writel(qts, VIF1_FIFO, 0x400002ff);
+    qtest_writel(qts, VIF1_FIFO, 0x14000064); /* load vf1 from addr 4 */
+    qtest_writel(qts, VIF1_FIFO, 0x14000000); /* run vu_prog at 0 */
+    g_assert_cmphex(qtest_readl(qts, VU1_DATA) & 0x410, ==, 0x410);
+    g_assert_cmphex(qtest_readl(qts, VU1_DATA + 16), ==, 0x7f7fffff);
+    g_assert_cmphex(qtest_readl(qts, VU1_DATA + 32), ==, 0);
+    g_assert_cmphex(qtest_readl(qts, VU1_DATA + 48), ==, 0xbf800000);
+
+    /* BAL at pc=0x7ff wraps return PC to 0x1. */
+    qtest_writel(qts, VIF1_FIFO, 0x4a0007ff | (2 << 16));
+    for (int i = 0; i < ARRAY_SIZE(bal_prog); i++) {
+        qtest_writel(qts, VIF1_FIFO, bal_prog[i]);
+    }
+    qtest_writel(qts, VIF1_FIFO, 0x4a000001 | (1 << 16));
+    qtest_writel(qts, VIF1_FIFO, (0x05u << 25) | (8u << 21) | (2u << 16));
+    qtest_writel(qts, VIF1_FIFO, 0x400002ff);
+    qtest_writel(qts, VIF1_FIFO, 0x140007ff);
+    g_assert_cmphex(qtest_readl(qts, VU1_DATA), ==, 1);
+
+    /* 24-bit cross-chunk GS readback (3 x 1 qword) + BEIS + QWC=0. */
+    for (int i = 0; i < 48; i++) {
+        expect[i] = i + 1;
+    }
+    gif_fifo_ad(qts, 0x50, (1ULL << 48) | (1ULL << 56) |
+                (1ULL << 16) | (1ULL << 24)); /* PSMCT24 src & dst */
+    gif_fifo_ad(qts, 0x51, 0);
+    gif_fifo_ad(qts, 0x52, 16 | (1ULL << 32));
+    gif_fifo_ad(qts, 0x53, 0); /* host->local */
+    qtest_writeq(qts, GIF_FIFO, 3 | (1ULL << 15) | (2ULL << 58));
+    qtest_writeq(qts, GIF_FIFO + 8, 0);
+    for (int i = 0; i < 48; i += 4) {
+        qtest_writel(qts, GIF_FIFO, ldl_le_p(expect + i));
+    }
+    gif_fifo_ad(qts, 0x53, 1); /* local->host */
+    qtest_writel(qts, VIF1_STAT, 1u << 23); /* FDR=1 */
+    addr = 0x300000;
+    for (int chunk = 0; chunk < 3; chunk++) {
+        qtest_writel(qts, EE_DMAC_VIF1 + 0x10, addr + chunk * 16);
+        qtest_writel(qts, EE_DMAC_VIF1 + 0x20, 1);
+        qtest_writel(qts, EE_DMAC_VIF1, EE_DMA_CHCR_STR); /* DIR=0 */
+    }
+    for (int i = 0; i < 48; i++) {
+        g_assert_cmphex(qtest_readb(qts, addr + i), ==, expect[i]);
+    }
+
+    /* QWC=0 completes cleanly; unmapped MADR raises BEIS and clears STR. */
+    qtest_writel(qts, EE_DMAC_VIF1 + 0x10, 0x300000);
+    qtest_writel(qts, EE_DMAC_VIF1 + 0x20, 0);
+    qtest_writel(qts, EE_DMAC_VIF1, EE_DMA_CHCR_STR);
+    g_assert_cmphex(qtest_readl(qts, EE_DMAC_VIF1) & EE_DMA_CHCR_STR, ==, 0);
+
+    qtest_writel(qts, EE_DMAC_STAT, 0xffff);
+    qtest_writel(qts, EE_DMAC_VIF1 + 0x10, 0x30000000);
+    qtest_writel(qts, EE_DMAC_VIF1 + 0x20, 1);
+    qtest_writel(qts, EE_DMAC_VIF1, EE_DMA_CHCR_STR);
+    g_assert_cmphex(qtest_readl(qts, EE_DMAC_VIF1) & EE_DMA_CHCR_STR, ==, 0);
+    g_assert_cmphex(qtest_readl(qts, EE_DMAC_STAT) & (1u << 15), ==, 1u << 15);
+    qtest_quit(qts);
+}
+
 #ifdef CONFIG_PIXMAN
 /* The red, green and blue of each pixel of a screendump */
 static uint8_t *gs_screendump(QTestState *qts, int *w, int *h)
@@ -1114,6 +1368,8 @@ int main(int argc, char **argv)
     qtest_add_func("ps2/dmac", test_dmac);
     qtest_add_func("ps2/dve", test_dve);
     qtest_add_func("ps2/gs/gif", test_gs_gif);
+    qtest_add_func("ps2/gif", test_gif);
+    qtest_add_func("ps2/vif1", test_vif1_vu1);
     qtest_add_func("ps2/gs/migrate-idle", test_gs_migrate_idle);
 #ifdef CONFIG_PIXMAN
     qtest_add_func("ps2/gs/field", test_gs_field);

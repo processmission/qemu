@@ -89,6 +89,11 @@ bool ps2_dmac_channel_active(PS2DMACState *s, int ch)
     return s->ch[ch].chcr & PS2_DMAC_CHCR_STR;
 }
 
+uint32_t ps2_dmac_channel_qwc(PS2DMACState *s, int ch)
+{
+    return s->ch[ch].qwc;
+}
+
 void ps2_dmac_channel_done(PS2DMACState *s, int ch)
 {
     s->ch[ch].chcr &= ~PS2_DMAC_CHCR_STR;

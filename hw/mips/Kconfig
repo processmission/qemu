@@ -59,6 +59,7 @@ config PLAYSTATION2
     select PS2_MCH
     select PS2_SIO
     select PS2_TIMER
+    select PS2_VU1
     select UNIMP
 
 config LOONGSON3V
