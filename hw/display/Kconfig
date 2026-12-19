@@ -176,3 +176,7 @@ config PS2_GS
 config PS2_VU
     bool
     select REGISTER
+
+config PS2_VU1
+    bool
+    select PS2_VU

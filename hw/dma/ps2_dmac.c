@@ -138,6 +138,11 @@ bool ps2_dmac_channel_active(PS2DMACState *s, int ch)
     return s->ch[ch].regs[R_CHCR] & R_CHCR_STR_MASK;
 }
 
+uint32_t ps2_dmac_channel_qwc(PS2DMACState *s, int ch)
+{
+    return s->ch[ch].regs[R_QWC];
+}
+
 void ps2_dmac_channel_done(PS2DMACState *s, int ch)
 {
     s->ch[ch].regs[R_CHCR] &= ~R_CHCR_STR_MASK;

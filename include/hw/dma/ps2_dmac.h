@@ -138,6 +138,7 @@ struct PS2DMACState {
 void ps2_dmac_set_channel_ops(PS2DMACState *s, int ch,
                               const PS2DMACChannelOps *ops, void *opaque);
 bool ps2_dmac_channel_active(PS2DMACState *s, int ch);
+uint32_t ps2_dmac_channel_qwc(PS2DMACState *s, int ch);
 void ps2_dmac_channel_done(PS2DMACState *s, int ch);
 void ps2_dmac_bus_error(PS2DMACState *s, int ch, uint32_t addr);
 /*
