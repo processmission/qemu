@@ -220,6 +220,12 @@ void cpu_mips_stop_count(CPUMIPSState *env);
 
 static inline void mips_env_set_pc(CPUMIPSState *env, target_ulong value)
 {
+    /* Without a compressed ISA, an odd PC takes an address error. */
+    if (!(env->insn_flags & (ASE_MIPS16 | ASE_MICROMIPS | ISA_NANOMIPS32))) {
+        env->active_tc.PC = value;
+        env->hflags &= ~MIPS_HFLAG_M16;
+        return;
+    }
     env->active_tc.PC = value & ~(target_ulong)1;
     if (value & 1) {
         env->hflags |= MIPS_HFLAG_M16;
