@@ -16,6 +16,7 @@
 #include "hw/core/loader.h"
 #include "hw/core/qdev-properties.h"
 #include "hw/core/sysbus.h"
+#include "hw/display/ps2_dve.h"
 #include "hw/mips/mips.h"
 #include "hw/mips/ps2_ee.h"
 #include "hw/misc/unimp.h"
@@ -28,6 +29,7 @@
 #define PS2_ROM2_BASE       0x1e400000
 #define PS2_ROM0_BASE       0x1fc00000
 #define PS2_ROM_SIZE        (4 * MiB)
+#define PS2_DVE_BASE        0x1a000000
 
 #define PS2_UNIMPLEMENTED(name, base, size) \
     { "unimpl-" name, "ps2." name, base, size, -1000 }
@@ -46,7 +48,7 @@ struct PS2MachineState {
 };
 
 static const UnimplementedDeviceConfig ps2_unimpl_devices[] = {
-    PS2_UNIMPLEMENTED("dve", 0x1a000000, 0x10000),
+    PS2_UNIMPLEMENTED("dve", PS2_DVE_BASE, 0x10000),
     { }
 };
 
@@ -193,7 +195,7 @@ static void ps2_init(MachineState *machine)
 {
     PS2MachineState *pms = PS2_MACHINE(machine);
     MemoryRegion *sysmem = get_system_memory();
-    DeviceState *ee;
+    DeviceState *ee, *dev;
 
     if (machine->ram_size != PS2_RAM_SIZE) {
         error_report("the PS2 has 32 MiB of RAM");
@@ -210,6 +212,11 @@ static void ps2_init(MachineState *machine)
                                &error_fatal);
         memory_region_add_subregion(sysmem, ps2_rom_base[i], &pms->rom[i]);
     }
+
+    dev = qdev_new(TYPE_PS2_DVE);
+    object_property_add_child(OBJECT(machine), "dve", OBJECT(dev));
+    sysbus_realize_and_unref(SYS_BUS_DEVICE(dev), &error_fatal);
+    sysbus_mmio_map(SYS_BUS_DEVICE(dev), 0, PS2_DVE_BASE);
 
     ee = qdev_new(TYPE_PS2_EE);
     object_property_add_child(OBJECT(machine), "ee", OBJECT(ee));

@@ -73,6 +73,22 @@
 #define EE_DMA_TAG_END  (7u << 28)
 #define EE_DMA_TAG_IRQ  (1u << 31)
 
+#define EE_DVE_BASE     0x1a000000
+#define DVE_CMD         0x00
+#define DVE_ADDR        0x02
+#define DVE_UNK04       0x04
+#define DVE_STAT        0x06
+#define DVE_UNK08       0x08
+#define DVE_POWER       0x0a
+#define DVE_DATA0       0x10
+#define DVE_DATA1       0x12
+#define DVE_CMD_START   0x80
+#define DVE_STAT_NACK   (1 << 0)
+#define DVE_STAT_DONE   (1 << 1)
+#define DVE_ADDR_WRITE  0x42
+#define DVE_ADDR_READ   0x43
+#define DVE_REG_ID      0x7e
+
 #define ROM0_BASE       0x1fc00000
 #define ROM1_BASE       0x1e000000
 #define ROM2_BASE       0x1e400000
@@ -229,6 +245,7 @@ static const char *const ps2_mtree[] = {
     "000000001000f430-000000001000f44f (prio 0, i/o): ps2-mch",
     "000000001000f500-000000001000f5ff (prio 0, i/o): ps2-dmac-enable",
     "000000001000f000-000000001000ffff (prio -1000, i/o): ps2.ee-sysregs",
+    "000000001a000000-000000001a00001f (prio 0, i/o): ps2-dve",
     "000000001a000000-000000001a00ffff (prio -1000, i/o): ps2.dve",
     "000000001e000000-000000001e3fffff (prio 0, rom): ps2.rom1",
     "000000001e400000-000000001e7fffff (prio 0, rom): ps2.rom2",
@@ -548,6 +565,130 @@ static void test_dmac(void)
     qtest_quit(qts);
 }
 
+static uint16_t dve_readw(QTestState *qts, uint32_t reg)
+{
+    return qtest_readw(qts, EE_DVE_BASE + reg);
+}
+
+static void dve_writew(QTestState *qts, uint32_t reg, uint16_t val)
+{
+    qtest_writew(qts, EE_DVE_BASE + reg, val);
+}
+
+/* Start a transfer the way the BIOS does and return STAT. */
+static uint16_t dve_xfer(QTestState *qts, uint16_t addr, unsigned count)
+{
+    dve_writew(qts, DVE_STAT, DVE_STAT_NACK | DVE_STAT_DONE);
+    dve_writew(qts, DVE_ADDR, addr);
+    dve_writew(qts, DVE_CMD, DVE_CMD_START | count);
+    return dve_readw(qts, DVE_STAT);
+}
+
+static void dve_write_reg(QTestState *qts, uint16_t reg, uint16_t val)
+{
+    dve_writew(qts, DVE_DATA0, reg);
+    dve_writew(qts, DVE_DATA1, val);
+    g_assert_cmphex(dve_xfer(qts, DVE_ADDR_WRITE, 2), ==, DVE_STAT_DONE);
+}
+
+static uint16_t dve_read_reg(QTestState *qts, uint16_t reg)
+{
+    dve_writew(qts, DVE_DATA0, reg);
+    g_assert_cmphex(dve_xfer(qts, DVE_ADDR_WRITE, 1), ==, DVE_STAT_DONE);
+    g_assert_cmphex(dve_xfer(qts, DVE_ADDR_READ, 1), ==, DVE_STAT_DONE);
+    return dve_readw(qts, DVE_DATA0);
+}
+
+static void test_dve(void)
+{
+    QTestState *qts = ps2_start();
+
+    /* Reset: the DVE is powered and its registers read 0. */
+    g_assert_cmphex(dve_readw(qts, DVE_POWER), ==, 1);
+    g_assert_cmphex(dve_readw(qts, DVE_STAT), ==, 0);
+    g_assert_cmphex(dve_readw(qts, DVE_CMD), ==, 0);
+    g_assert_cmphex(dve_read_reg(qts, DVE_REG_ID), ==, 0);
+
+    /* START is not cleared; any STAT write clears NACK and DONE. */
+    g_assert_cmphex(dve_readw(qts, DVE_CMD), ==, DVE_CMD_START | 1);
+    g_assert_cmphex(dve_readw(qts, DVE_STAT), ==, DVE_STAT_DONE);
+    dve_writew(qts, DVE_STAT, 0xfffc);
+    g_assert_cmphex(dve_readw(qts, DVE_STAT), ==, 0);
+    g_assert_cmphex(dve_xfer(qts, 0x40, 1), ==,
+                    DVE_STAT_NACK | DVE_STAT_DONE);
+    dve_writew(qts, DVE_STAT, 0);
+    g_assert_cmphex(dve_readw(qts, DVE_STAT), ==, 0);
+
+    /* A CMD write without START does nothing. */
+    dve_writew(qts, DVE_ADDR, DVE_ADDR_READ);
+    dve_writew(qts, DVE_CMD, 1);
+    g_assert_cmphex(dve_readw(qts, DVE_STAT), ==, 0);
+
+    /* Write, then read back; only the low byte of DATA is used. */
+    dve_write_reg(qts, 0x55, 0x1a5);
+    g_assert_cmphex(dve_read_reg(qts, 0x55), ==, 0xa5);
+    g_assert_cmphex(dve_read_reg(qts, 0x56), ==, 0);
+    g_assert_cmphex(dve_read_reg(qts, 0x155), ==, 0xa5);
+
+    /* Other byte counts complete without moving data or the index. */
+    dve_writew(qts, DVE_DATA0, 0x1234);
+    g_assert_cmphex(dve_xfer(qts, DVE_ADDR_READ, 2), ==, DVE_STAT_DONE);
+    g_assert_cmphex(dve_readw(qts, DVE_DATA0), ==, 0x1234);
+    dve_writew(qts, DVE_DATA0, 0x56);
+    dve_writew(qts, DVE_DATA1, 0x77);
+    g_assert_cmphex(dve_xfer(qts, DVE_ADDR_WRITE, 3), ==, DVE_STAT_DONE);
+    g_assert_cmphex(dve_xfer(qts, DVE_ADDR_WRITE, 0), ==, DVE_STAT_DONE);
+    g_assert_cmphex(dve_xfer(qts, DVE_ADDR_READ, 1), ==, DVE_STAT_DONE);
+    g_assert_cmphex(dve_readw(qts, DVE_DATA0), ==, 0xa5);
+    g_assert_cmphex(dve_read_reg(qts, 0x56), ==, 0);
+
+    /* Other bus addresses are not acknowledged. */
+    dve_writew(qts, DVE_DATA0, 0x55);
+    g_assert_cmphex(dve_xfer(qts, 0x40, 1), ==,
+                    DVE_STAT_NACK | DVE_STAT_DONE);
+    g_assert_cmphex(dve_xfer(qts, 0x41, 1), ==,
+                    DVE_STAT_NACK | DVE_STAT_DONE);
+    g_assert_cmphex(dve_readw(qts, DVE_DATA0), ==, 0x55);
+
+    /* Transfers fail while the DVE is powered off. */
+    dve_writew(qts, DVE_POWER, 0);
+    dve_writew(qts, DVE_DATA0, 0x55);
+    dve_writew(qts, DVE_DATA1, 0x11);
+    g_assert_cmphex(dve_xfer(qts, DVE_ADDR_WRITE, 2), ==,
+                    DVE_STAT_NACK | DVE_STAT_DONE);
+    g_assert_cmphex(dve_xfer(qts, DVE_ADDR_READ, 1), ==,
+                    DVE_STAT_NACK | DVE_STAT_DONE);
+    g_assert_cmphex(dve_readw(qts, DVE_DATA0), ==, 0x55);
+    dve_writew(qts, DVE_POWER, 1);
+    g_assert_cmphex(dve_read_reg(qts, 0x55), ==, 0xa5);
+
+    /* The two unknown registers are stored. */
+    dve_writew(qts, DVE_UNK04, 1);
+    dve_writew(qts, DVE_UNK08, 3);
+    g_assert_cmphex(dve_readw(qts, DVE_UNK04), ==, 1);
+    g_assert_cmphex(dve_readw(qts, DVE_UNK08), ==, 3);
+    for (int i = 2; i < 8; i++) {
+        dve_writew(qts, DVE_DATA0 + 2 * i, 0xbe00 + i);
+    }
+    for (int i = 2; i < 8; i++) {
+        g_assert_cmphex(dve_readw(qts, DVE_DATA0 + 2 * i), ==, 0xbe00 + i);
+    }
+
+    /* Only 16-bit accesses are valid. */
+    qtest_writeb(qts, EE_DVE_BASE + DVE_UNK04, 0xff);
+    g_assert_cmphex(dve_readw(qts, DVE_UNK04), ==, 1);
+    g_assert_cmphex(qtest_readb(qts, EE_DVE_BASE + DVE_POWER), ==, 0);
+
+    /* Reset clears the port and the DVE registers and powers it on. */
+    dve_writew(qts, DVE_POWER, 0);
+    qtest_system_reset(qts);
+    g_assert_cmphex(dve_readw(qts, DVE_POWER), ==, 1);
+    g_assert_cmphex(dve_readw(qts, DVE_UNK04), ==, 0);
+    g_assert_cmphex(dve_readw(qts, DVE_STAT), ==, 0);
+    g_assert_cmphex(dve_read_reg(qts, 0x55), ==, 0);
+    qtest_quit(qts);
+}
+
 static void test_boot_bios(gconstpointer data)
 {
     size_t size = GPOINTER_TO_SIZE(data);
@@ -667,6 +808,7 @@ int main(int argc, char **argv)
     qtest_add_func("ps2/sio", test_sio);
     qtest_add_func("ps2/mch", test_mch);
     qtest_add_func("ps2/dmac", test_dmac);
+    qtest_add_func("ps2/dve", test_dve);
     qtest_add_data_func("ps2/boot/bios", GSIZE_TO_POINTER(BIOS_TEST_SIZE),
                         test_boot_bios);
     qtest_add_data_func("ps2/boot/bios-large", GSIZE_TO_POINTER(ROM_SIZE + 1),
