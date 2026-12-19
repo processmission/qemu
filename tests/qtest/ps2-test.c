@@ -1,0 +1,358 @@
+/*
+ * QTest testcases for the Sony PlayStation 2 machine
+ *
+ * Copyright (c) 2026 Process Mission
+ *
+ * SPDX-License-Identifier: GPL-2.0-or-later
+ */
+
+#include "qemu/osdep.h"
+#include "qemu/bswap.h"
+#include "qemu/cutils.h"
+#include "elf.h"
+#include "libqtest.h"
+
+#define RAM_KERNEL      0x00100000
+#define KSEG0_KERNEL    0x80100000
+
+#define EE_INTC_STAT    0x1000f000
+#define EE_INTC_MASK    0x1000f010
+
+#define ROM0_BASE       0x1fc00000
+#define ROM1_BASE       0x1e000000
+#define ROM2_BASE       0x1e400000
+#define RESET_PC        "pc=0xffffffffbfc00000"
+
+#define ROM_SIZE        0x400000
+#define BIOS_TEST_SIZE  0x1000
+#define ROMDIR_OFFSET   0x40
+#define BIOS_RESET_CODE 0x3c1a8000
+
+/* b . ; nop */
+static const uint32_t kernel_code[] = { 0x1000ffff, 0x00000000 };
+
+static void unlink_tmp(gpointer p)
+{
+    unlink(p);
+    g_free(p);
+}
+
+static char *write_tmp(const void *buf, size_t len)
+{
+    char *path;
+    int fd;
+
+    fd = g_file_open_tmp("ps2-kernel-XXXXXX", &path, NULL);
+    g_assert(fd >= 0);
+    g_assert(write(fd, buf, len) == len);
+    close(fd);
+    g_test_queue_destroy(unlink_tmp, g_strdup(path));
+    return path;
+}
+
+/* Write a 32-bit little-endian ELF that loads code at KSEG0_KERNEL. */
+static char *make_kernel_entry(const uint32_t *code, size_t n, uint32_t entry)
+{
+    struct {
+        Elf32_Ehdr ehdr;
+        Elf32_Phdr phdr;
+    } QEMU_PACKED *elf;
+    size_t size = sizeof(*elf) + n * sizeof(uint32_t);
+    g_autofree uint8_t *image = g_malloc0(size);
+    uint8_t *p = image + sizeof(*elf);
+
+    elf = (void *)image;
+    memcpy(elf->ehdr.e_ident, ELFMAG, SELFMAG);
+    elf->ehdr.e_ident[EI_CLASS] = ELFCLASS32;
+    elf->ehdr.e_ident[EI_DATA] = ELFDATA2LSB;
+    elf->ehdr.e_ident[EI_VERSION] = EV_CURRENT;
+    elf->ehdr.e_type = cpu_to_le16(ET_EXEC);
+    elf->ehdr.e_machine = cpu_to_le16(EM_MIPS);
+    elf->ehdr.e_version = cpu_to_le32(EV_CURRENT);
+    elf->ehdr.e_entry = cpu_to_le32(entry);
+    elf->ehdr.e_phoff = cpu_to_le32(sizeof(Elf32_Ehdr));
+    elf->ehdr.e_ehsize = cpu_to_le16(sizeof(Elf32_Ehdr));
+    elf->ehdr.e_phentsize = cpu_to_le16(sizeof(Elf32_Phdr));
+    elf->ehdr.e_phnum = cpu_to_le16(1);
+    elf->phdr.p_type = cpu_to_le32(PT_LOAD);
+    elf->phdr.p_offset = cpu_to_le32(sizeof(*elf));
+    elf->phdr.p_vaddr = cpu_to_le32(KSEG0_KERNEL);
+    elf->phdr.p_paddr = cpu_to_le32(KSEG0_KERNEL);
+    elf->phdr.p_filesz = cpu_to_le32(n * sizeof(uint32_t));
+    elf->phdr.p_memsz = cpu_to_le32(n * sizeof(uint32_t));
+    elf->phdr.p_flags = cpu_to_le32(PF_R | PF_X);
+    for (int i = 0; i < n; i++) {
+        stl_le_p(p + i * sizeof(uint32_t), code[i]);
+    }
+
+    return write_tmp(image, size);
+}
+
+static char *make_kernel(const uint32_t *code, size_t n)
+{
+    return make_kernel_entry(code, n, KSEG0_KERNEL);
+}
+
+static char *make_elf64_header(void)
+{
+    Elf64_Ehdr ehdr = { 0 };
+
+    memcpy(ehdr.e_ident, ELFMAG, SELFMAG);
+    ehdr.e_ident[EI_CLASS] = ELFCLASS64;
+    ehdr.e_ident[EI_DATA] = ELFDATA2LSB;
+    ehdr.e_ident[EI_VERSION] = EV_CURRENT;
+    ehdr.e_type = cpu_to_le16(ET_EXEC);
+    ehdr.e_machine = cpu_to_le16(EM_MIPS);
+    ehdr.e_version = cpu_to_le32(EV_CURRENT);
+    ehdr.e_entry = cpu_to_le64(0xffffffff80100000ULL);
+    return write_tmp(&ehdr, sizeof(ehdr));
+}
+
+/*
+ * Add a ROMDIR to a BIOS image after its reset code: entries of 10-byte
+ * names and 16-bit and 32-bit sizes.  Without ROMVER it is not a BIOS.
+ */
+static void add_romdir(uint8_t *image, bool romver)
+{
+    static const char *const files[] = { "RESET", "ROMDIR", "EXTINFO",
+                                         "ROMVER" };
+
+    for (int i = 0; i < ARRAY_SIZE(files) - !romver; i++) {
+        uint8_t *e = image + ROMDIR_OFFSET + i * 16;
+
+        memcpy(e, files[i], strlen(files[i]));
+        stl_le_p(e + 12, i ? 0x10 : ROMDIR_OFFSET);
+    }
+}
+
+static char *make_bios(bool romver, size_t size)
+{
+    g_autofree uint8_t *image = g_malloc0(size);
+
+    stl_le_p(image, BIOS_RESET_CODE);
+    add_romdir(image, romver);
+    return write_tmp(image, size);
+}
+
+static void assert_reset_pc(QTestState *qts)
+{
+    g_autofree char *regs = qtest_hmp(qts, "info registers");
+
+    g_assert_nonnull(strstr(regs, RESET_PC));
+}
+
+/* QEMU has read the -kernel file once it runs. */
+static QTestState *ps2_boot_args(char *kernel, const char *args)
+{
+    QTestState *qts = qtest_initf("%s -M ps2 -kernel %s", args, kernel);
+
+    unlink(kernel);
+    g_free(kernel);
+    return qts;
+}
+
+static QTestState *ps2_boot(char *kernel)
+{
+    return ps2_boot_args(kernel, "");
+}
+
+static QTestState *ps2_start(void)
+{
+    return ps2_boot(make_kernel(kernel_code, ARRAY_SIZE(kernel_code)));
+}
+
+/* The EE, IOP and R5900 address spaces, as "info mtree" prints them. */
+static const char *const ps2_mtree[] = {
+    "0000000000000000-0000000001ffffff (prio 0, ram): ps2.ram",
+    "0000000010002000-0000000010002fff (prio -1000, i/o): ps2.ipu",
+    "0000000010007000-0000000010007fff (prio -1000, i/o): ps2.ipu-fifo",
+    "000000001000e000-000000001000efff (prio -1000, i/o): ps2.dmac-ctrl",
+    "000000001000f000-000000001000f01f (prio 0, i/o): ps2-intc",
+    "000000001000f000-000000001000ffff (prio -1000, i/o): ps2.ee-sysregs",
+    "000000001a000000-000000001a00ffff (prio -1000, i/o): ps2.dve",
+    "000000001e000000-000000001e3fffff (prio 0, rom): ps2.rom1",
+    "000000001e400000-000000001e7fffff (prio 0, rom): ps2.rom2",
+    "000000001fc00000-000000001fffffff (prio 0, rom): ps2.rom0",
+};
+
+static void test_memory_map(void)
+{
+    QTestState *qts = ps2_start();
+    g_autofree char *mtree = qtest_hmp(qts, "info mtree");
+
+    for (int i = 0; i < ARRAY_SIZE(ps2_mtree); i++) {
+        if (!strstr(mtree, ps2_mtree[i])) {
+            g_test_message("missing from info mtree: %s", ps2_mtree[i]);
+            g_test_fail();
+        }
+    }
+    /* Unmodeled windows have names: no catch-all over the I/O space. */
+    g_assert_null(strstr(mtree, ": ps2.io\r"));
+    g_assert_null(strstr(mtree, ": ps2.io\n"));
+    qtest_quit(qts);
+}
+
+static void test_rom(void)
+{
+    QTestState *qts = ps2_start();
+
+    /* The kernel is in RAM; ROM0 holds the code that starts it. */
+    g_assert_cmphex(qtest_readl(qts, RAM_KERNEL), ==, kernel_code[0]);
+    g_assert_cmphex(qtest_readl(qts, ROM0_BASE), ==, 0x401a7800);
+    qtest_writel(qts, ROM0_BASE, 0);
+    g_assert_cmphex(qtest_readl(qts, ROM0_BASE), ==, 0x401a7800);
+
+    /* Without a DVD player or font ROM image, ROM1 and ROM2 are empty. */
+    g_assert_cmphex(qtest_readl(qts, ROM1_BASE), ==, 0);
+    g_assert_cmphex(qtest_readl(qts, ROM2_BASE), ==, 0);
+    qtest_quit(qts);
+}
+
+static void test_intc(void)
+{
+    QTestState *qts = ps2_start();
+
+    g_assert_cmphex(qtest_readl(qts, EE_INTC_STAT), ==, 0);
+    g_assert_cmphex(qtest_readl(qts, EE_INTC_MASK), ==, 0);
+
+    /* INTC_MASK is write-1-to-toggle and restricted to 16 bits. */
+    qtest_writel(qts, EE_INTC_MASK, 0xffff0205);
+    g_assert_cmphex(qtest_readl(qts, EE_INTC_MASK), ==, 0x0205);
+    qtest_writel(qts, EE_INTC_MASK, 0x0003);
+    g_assert_cmphex(qtest_readl(qts, EE_INTC_MASK), ==, 0x0206);
+
+    /* Reset clears INTC_MASK and INTC_STAT. */
+    qtest_system_reset(qts);
+    g_assert_cmphex(qtest_readl(qts, EE_INTC_STAT), ==, 0);
+    g_assert_cmphex(qtest_readl(qts, EE_INTC_MASK), ==, 0);
+    qtest_quit(qts);
+}
+
+static void test_boot_bios(gconstpointer data)
+{
+    size_t size = GPOINTER_TO_SIZE(data);
+    QTestState *qts = ps2_boot(make_bios(true, size));
+
+    g_assert_cmphex(qtest_readl(qts, ROM0_BASE), ==, BIOS_RESET_CODE);
+    g_assert_cmphex(qtest_readl(qts, ROM0_BASE + ROMDIR_OFFSET), ==,
+                    ldl_le_p("RESE"));
+    assert_reset_pc(qts);
+    qtest_quit(qts);
+}
+
+static void test_boot_none(void)
+{
+    QTestState *qts = qtest_init("-M ps2");
+
+    g_assert_cmphex(qtest_readl(qts, ROM0_BASE), ==, 0);
+    qtest_quit(qts);
+}
+
+/*
+ * QEMU refuses to start this machine with these arguments.  If it started,
+ * its monitor would read "quit" and QEMU would exit 0.
+ */
+static void assert_fails_args(const char *extra, const char *image,
+                              const char *msg)
+{
+    char *quit = write_tmp("quit\n", 5);
+    g_autofree char *chardev = g_strdup_printf(
+        "file,id=mon,path=/dev/null,input-path=%s", quit);
+    g_autofree char *err = NULL;
+    g_autoptr(GError) error = NULL;
+    g_auto(GStrv) parts = NULL;
+    g_autoptr(GPtrArray) argv = g_ptr_array_new();
+    int status;
+    bool ok;
+
+    g_ptr_array_add(argv, (char *)qtest_qemu_binary(NULL));
+    g_ptr_array_add(argv, (char *)"-M");
+    g_ptr_array_add(argv, (char *)"ps2");
+    if (extra) {
+        parts = g_strsplit(extra, " ", -1);
+        for (int i = 0; parts[i]; i++) {
+            g_ptr_array_add(argv, parts[i]);
+        }
+    }
+    if (image) {
+        g_ptr_array_add(argv, (char *)"-kernel");
+        g_ptr_array_add(argv, (char *)image);
+    }
+    g_ptr_array_add(argv, (char *)"-display");
+    g_ptr_array_add(argv, (char *)"none");
+    g_ptr_array_add(argv, (char *)"-nodefaults");
+    g_ptr_array_add(argv, (char *)"-S");
+    g_ptr_array_add(argv, (char *)"-chardev");
+    g_ptr_array_add(argv, chardev);
+    g_ptr_array_add(argv, (char *)"-object");
+    g_ptr_array_add(argv, (char *)"monitor-hmp,id=hmp,chardev=mon");
+    g_ptr_array_add(argv, NULL);
+
+    ok = g_spawn_sync(NULL, (char **)argv->pdata, NULL,
+                      G_SPAWN_STDOUT_TO_DEV_NULL, NULL, NULL, NULL, &err,
+                      &status, &error);
+    unlink(quit);
+    g_free(quit);
+    g_assert_true(ok);
+    g_assert_false(g_spawn_check_exit_status(status, NULL));
+    g_assert_nonnull(strstr(err, msg));
+}
+
+/* QEMU refuses a -kernel file that is neither a BIOS image nor an ELF. */
+static void assert_rejected(char *image, const char *msg)
+{
+    assert_fails_args(NULL, image, msg);
+    unlink(image);
+    g_free(image);
+}
+
+static void test_boot_bad(void)
+{
+    assert_rejected(write_tmp("not a kernel", 12),
+                    "is neither a PS2 BIOS image nor an ELF");
+}
+
+static void test_boot_no_romver(void)
+{
+    assert_rejected(make_bios(false, BIOS_TEST_SIZE),
+                    "is neither a PS2 BIOS image nor an ELF");
+}
+
+static void test_boot_elf_bad_entry(void)
+{
+    assert_rejected(make_kernel_entry(kernel_code, ARRAY_SIZE(kernel_code),
+                                      KSEG0_KERNEL + 2),
+                    "must be word-aligned in KSEG0");
+}
+
+static void test_boot_elf64(void)
+{
+    assert_rejected(make_elf64_header(),
+                    "must be a 32-bit little-endian ELF");
+}
+
+static void test_boot_bad_cpu(void)
+{
+    assert_fails_args("-cpu 5Kc", NULL, "Invalid CPU model: 5Kc");
+}
+
+int main(int argc, char **argv)
+{
+    g_test_init(&argc, &argv, NULL);
+
+    qtest_add_func("ps2/memory-map", test_memory_map);
+    qtest_add_func("ps2/rom", test_rom);
+    qtest_add_func("ps2/intc", test_intc);
+    qtest_add_data_func("ps2/boot/bios", GSIZE_TO_POINTER(BIOS_TEST_SIZE),
+                        test_boot_bios);
+    qtest_add_data_func("ps2/boot/bios-large", GSIZE_TO_POINTER(ROM_SIZE + 1),
+                        test_boot_bios);
+    qtest_add_func("ps2/boot/none", test_boot_none);
+    qtest_add_func("ps2/boot/bad", test_boot_bad);
+    qtest_add_func("ps2/boot/no-romver", test_boot_no_romver);
+    qtest_add_func("ps2/boot/elf-bad-entry", test_boot_elf_bad_entry);
+    qtest_add_func("ps2/boot/elf64", test_boot_elf64);
+    qtest_add_func("ps2/boot/bad-cpu", test_boot_bad_cpu);
+
+    return g_test_run();
+}

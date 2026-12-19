@@ -179,7 +179,8 @@ qtests_mips = \
 
 qtests_mipsel = qtests_mips
 qtests_mips64 = qtests_mips
-qtests_mips64el = qtests_mips
+qtests_mips64el = qtests_mips + \
+  (config_all_devices.has_key('CONFIG_PLAYSTATION2') ? ['ps2-test'] : [])
 
 qtests_ppc = \
   qtests_filter + \
