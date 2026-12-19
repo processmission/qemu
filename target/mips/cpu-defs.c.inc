@@ -56,6 +56,22 @@
 const mips_def_t mips_defs[] =
 {
     {
+        /*
+         * The R3000A, the I/O processor of the PlayStation 2, without an
+         * FPU or a TLB.  CU1-CU3 and the parity bits of Status are fixed.
+         */
+        .name = "R3000A",
+        .CP0_PRid = 0x0000001f,
+        .CP0_Config0 = MMU_TYPE_R3000 << CP0C0_MT,
+        .CCRes = 1,
+        .CP0_Status_rw_bitmask = 0x1043ff3f,
+        .SEGBITS = 32,
+        .PABITS = 32,
+        .insn_flags = CPU_MIPS1,
+        .mmu_type = MMU_TYPE_R3000,
+        .cp0_kuie_stack = true,
+    },
+    {
         .name = "4Kc",
         .CP0_PRid = 0x00018000,
         .CP0_Config0 = MIPS_CONFIG0 | (MMU_TYPE_R4000 << CP0C0_MT),

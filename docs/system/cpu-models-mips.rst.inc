@@ -34,6 +34,10 @@ across all desired hosts.
 ``4Kc``, ``4Km``, ``4KEcR1``, ``4KEmR1``, ``4KEc``, ``4KEm``
     MIPS32 Processor (4K, 1999)
 
+``R3000A``
+    MIPS I Processor (R3000A, 1988) without an FPU or a TLB, as in the
+    PlayStation 2 I/O processor
+
 
 Supported CPU models for MIPS64 hosts
 ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
