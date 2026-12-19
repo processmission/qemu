@@ -16,6 +16,19 @@
 #define RAM_KERNEL      0x00100000
 #define KSEG0_KERNEL    0x80100000
 
+#define EE_TIMER_BASE   0x10000000
+#define EE_TIMER_STRIDE 0x800
+#define EE_TIMER_COUNT  0x00
+#define EE_TIMER_MODE   0x10
+#define EE_TIMER_COMP   0x20
+#define EE_TIMER_HOLD   0x30
+#define EE_TIMER_ZRET   (1 << 6)
+#define EE_TIMER_CUE    (1 << 7)
+#define EE_TIMER_CMPE   (1 << 8)
+#define EE_TIMER_OVFE   (1 << 9)
+#define EE_TIMER_EQUF   (1 << 10)
+#define EE_TIMER_OVFF   (1 << 11)
+
 #define EE_INTC_STAT    0x1000f000
 #define EE_INTC_MASK    0x1000f010
 
@@ -165,6 +178,7 @@ static QTestState *ps2_start(void)
 /* The EE, IOP and R5900 address spaces, as "info mtree" prints them. */
 static const char *const ps2_mtree[] = {
     "0000000000000000-0000000001ffffff (prio 0, ram): ps2.ram",
+    "0000000010000000-0000000010001fff (prio 0, i/o): ps2-timer",
     "0000000010002000-0000000010002fff (prio -1000, i/o): ps2.ipu",
     "0000000010007000-0000000010007fff (prio -1000, i/o): ps2.ipu-fifo",
     "000000001000e000-000000001000efff (prio -1000, i/o): ps2.dmac-ctrl",
@@ -226,6 +240,86 @@ static void test_intc(void)
     qtest_system_reset(qts);
     g_assert_cmphex(qtest_readl(qts, EE_INTC_STAT), ==, 0);
     g_assert_cmphex(qtest_readl(qts, EE_INTC_MASK), ==, 0);
+    qtest_quit(qts);
+}
+
+static void test_irq(void)
+{
+    QTestState *qts = ps2_start();
+
+    for (int i = 0; i < 4; i++) {
+        uint64_t base = EE_TIMER_BASE + i * EE_TIMER_STRIDE;
+
+        qtest_writel(qts, base + EE_TIMER_COMP, 0x10);
+        qtest_writel(qts, base + EE_TIMER_MODE,
+                     EE_TIMER_CUE | EE_TIMER_CMPE);
+        qtest_clock_step(qts, 1000);
+        g_assert_cmphex(qtest_readl(qts, EE_INTC_STAT), ==, 1u << (9 + i));
+        g_assert_cmphex(qtest_readl(qts, base + EE_TIMER_MODE) & EE_TIMER_EQUF,
+                        ==, EE_TIMER_EQUF);
+        /* Flag already set: a second match does not pulse INTC again. */
+        qtest_writel(qts, EE_INTC_STAT, 1u << (9 + i));
+        qtest_writel(qts, base + EE_TIMER_COUNT, 0);
+        qtest_clock_step(qts, 1000);
+        g_assert_cmphex(qtest_readl(qts, EE_INTC_STAT), ==, 0);
+        /* Write-1-to-clear EQUF and stop timer. */
+        qtest_writel(qts, base + EE_TIMER_MODE, EE_TIMER_EQUF);
+        g_assert_cmphex(qtest_readl(qts, base + EE_TIMER_MODE) & EE_TIMER_EQUF,
+                        ==, 0);
+    }
+
+    /* ZRET returns to zero at COMP. */
+    qtest_writel(qts, EE_TIMER_BASE + EE_TIMER_COUNT, 0);
+    qtest_writel(qts, EE_TIMER_BASE + EE_TIMER_COMP, 0x10);
+    qtest_writel(qts, EE_TIMER_BASE + EE_TIMER_MODE,
+                 EE_TIMER_ZRET | EE_TIMER_CUE | EE_TIMER_CMPE);
+    /* 16 bus ticks at 147.456 MHz is ~108.5 ns; 150 ns crosses COMP once. */
+    qtest_clock_step(qts, 150);
+    g_assert_cmpuint(qtest_readl(qts, EE_TIMER_BASE + EE_TIMER_COUNT), <, 0x10);
+    g_assert_cmphex(qtest_readl(qts, EE_INTC_STAT), ==, 1u << 9);
+    qtest_writel(qts, EE_INTC_STAT, 1u << 9);
+    qtest_writel(qts, EE_TIMER_BASE + EE_TIMER_MODE, EE_TIMER_EQUF);
+
+    /* Overflow interrupt from 0xfffe. */
+    qtest_writel(qts, EE_TIMER_BASE + EE_TIMER_COUNT, 0xfffe);
+    qtest_writel(qts, EE_TIMER_BASE + EE_TIMER_MODE,
+                 EE_TIMER_CUE | EE_TIMER_OVFE);
+    qtest_clock_step(qts, 1000);
+    g_assert_cmphex(qtest_readl(qts, EE_INTC_STAT), ==, 1u << 9);
+    g_assert_cmphex(qtest_readl(qts, EE_TIMER_BASE + EE_TIMER_MODE) &
+                    EE_TIMER_OVFF, ==, EE_TIMER_OVFF);
+    qtest_writel(qts, EE_INTC_STAT, 1u << 9);
+    qtest_writel(qts, EE_TIMER_BASE + EE_TIMER_MODE, EE_TIMER_OVFF);
+
+    /* Prescaler CLKS=1 (/16): 1000 ns is ~9 ticks. */
+    qtest_writel(qts, EE_TIMER_BASE + EE_TIMER_COUNT, 0);
+    qtest_writel(qts, EE_TIMER_BASE + EE_TIMER_MODE, 1 | EE_TIMER_CUE);
+    qtest_clock_step(qts, 1000);
+    g_assert_cmpuint(qtest_readl(qts, EE_TIMER_BASE + EE_TIMER_COUNT), ==, 9);
+
+    /* Prescaler CLKS=2 (/256): 10000 ns is ~5 ticks. */
+    qtest_writel(qts, EE_TIMER_BASE + EE_TIMER_COUNT, 0);
+    qtest_writel(qts, EE_TIMER_BASE + EE_TIMER_MODE, 2 | EE_TIMER_CUE);
+    qtest_clock_step(qts, 10000);
+    g_assert_cmpuint(qtest_readl(qts, EE_TIMER_BASE + EE_TIMER_COUNT), ==, 5);
+    qtest_writel(qts, EE_TIMER_BASE + EE_TIMER_MODE, 0);
+
+    /* Prescaler CLKS=3 (HBLANK, 15734 Hz): 1 ms is ~15 ticks. */
+    qtest_writel(qts, EE_TIMER_BASE + EE_TIMER_COUNT, 0);
+    qtest_writel(qts, EE_TIMER_BASE + EE_TIMER_MODE, 3 | EE_TIMER_CUE);
+    qtest_clock_step(qts, 1000000);
+    g_assert_cmpuint(qtest_readl(qts, EE_TIMER_BASE + EE_TIMER_COUNT), ==, 15);
+    qtest_writel(qts, EE_TIMER_BASE + EE_TIMER_MODE, 0);
+
+    /* HOLD exists only on T0 and T1. */
+    qtest_writel(qts, EE_TIMER_BASE + EE_TIMER_HOLD, 0x1234);
+    g_assert_cmphex(qtest_readl(qts, EE_TIMER_BASE + EE_TIMER_HOLD), ==,
+                    0x1234);
+    qtest_writel(qts, EE_TIMER_BASE + 2 * EE_TIMER_STRIDE + EE_TIMER_HOLD,
+                 0x5678);
+    g_assert_cmphex(qtest_readl(qts, EE_TIMER_BASE + 2 * EE_TIMER_STRIDE +
+                                EE_TIMER_HOLD), ==, 0);
+
     qtest_quit(qts);
 }
 
@@ -344,6 +438,7 @@ int main(int argc, char **argv)
     qtest_add_func("ps2/memory-map", test_memory_map);
     qtest_add_func("ps2/rom", test_rom);
     qtest_add_func("ps2/intc", test_intc);
+    qtest_add_func("ps2/irq", test_irq);
     qtest_add_data_func("ps2/boot/bios", GSIZE_TO_POINTER(BIOS_TEST_SIZE),
                         test_boot_bios);
     qtest_add_data_func("ps2/boot/bios-large", GSIZE_TO_POINTER(ROM_SIZE + 1),
