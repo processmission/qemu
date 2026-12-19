@@ -17,6 +17,7 @@
 #include "hw/misc/unimp.h"
 #include "system/reset.h"
 
+#define PS2_EE_TIMER_BASE       0x10000000
 #define PS2_EE_INTC_BASE        0x1000f000
 
 #define PS2_EE_UNIMPLEMENTED(name, base, size) \
@@ -42,9 +43,11 @@ static void ps2_ee_init(Object *obj)
     PS2EEState *s = PS2_EE(obj);
 
     s->cpuclk = clock_new(obj, "cpu-refclk");
+    s->busclk = clock_new(obj, "bus-refclk");
     object_initialize_child(obj, "cluster", &s->cluster, TYPE_CPU_CLUSTER);
     qdev_prop_set_uint32(DEVICE(&s->cluster), "cluster-id", 0);
     object_initialize_child(obj, "intc", &s->intc, TYPE_PS2_INTC);
+    object_initialize_child(obj, "timer", &s->timer, TYPE_PS2_TIMER);
     qdev_pass_gpios(DEVICE(&s->intc), DEVICE(obj), NULL);
 }
 
@@ -67,6 +70,7 @@ static void ps2_ee_realize(DeviceState *dev, Error **errp)
     }
 
     clock_set_hz(s->cpuclk, PS2_EE_CLOCK_HZ);
+    clock_set_hz(s->busclk, PS2_EE_CLOCK_HZ / 2);
     cpu = qdev_new(s->cpu_type);
     env = &MIPS_CPU(cpu)->env;
     object_property_add_child(OBJECT(&s->cluster), "cpu", OBJECT(cpu));
@@ -93,6 +97,16 @@ static void ps2_ee_realize(DeviceState *dev, Error **errp)
     }
     ps2_ee_map(s, sbd, 0, PS2_EE_INTC_BASE);
     sysbus_connect_irq(sbd, 0, env->irq[2]);
+
+    qdev_connect_clock_in(DEVICE(&s->timer), "bus-clk", s->busclk);
+    sbd = SYS_BUS_DEVICE(&s->timer);
+    if (!sysbus_realize(sbd, errp)) {
+        return;
+    }
+    ps2_ee_map(s, sbd, 0, PS2_EE_TIMER_BASE);
+    for (int i = 0; i < PS2_TIMER_NUM; i++) {
+        sysbus_connect_irq(sbd, i, qdev_get_gpio_in(dev, PS2_INTC_TIMER0 + i));
+    }
 
     create_unimplemented_devices(OBJECT(s), s->memory, ps2_ee_unimpl_devices);
 }

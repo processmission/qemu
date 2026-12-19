@@ -12,6 +12,7 @@
 #include "hw/core/qdev.h"
 #include "hw/cpu/cluster.h"
 #include "hw/intc/ps2_intc.h"
+#include "hw/timer/ps2_timer.h"
 #include "target/mips/cpu.h"
 #include "qom/object.h"
 
@@ -26,7 +27,9 @@ struct PS2EEState {
     CPUClusterState cluster;
     MIPSCPU *cpu;
     Clock *cpuclk;
+    Clock *busclk;
     PS2INTCState intc;
+    PS2TimerState timer;
 
     char *cpu_type;
     MemoryRegion *memory;
