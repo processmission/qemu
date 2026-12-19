@@ -586,6 +586,31 @@ const mips_def_t mips_defs[] =
         .mmu_type = MMU_TYPE_R4000,
     },
     {
+        /*
+         * The Sony/Toshiba R5900, the Emotion Engine core of the
+         * PlayStation 2.  The Toshiba TX System RISC TX79 Core Architecture
+         * manual (https://wiki.qemu.org/File:C790.pdf) describes the C790,
+         * a follow-up to the R5900.  The R5900 FPU is not IEEE 754-1985
+         * compliant (no NaN, infinities or denormals, round-to-zero only,
+         * single precision only) and is enabled in a later patch once its
+         * TX79 implementation is in place.
+         *
+         * Note: Config1 is only used internally; the R5900 has only Config0.
+         */
+        .name = "R5900",
+        .CP0_PRid = 0x00002E20,
+        /* No L2 cache, icache size 16k, dcache size 8k, uncached coherency. */
+        .CP0_Config0 = (0x2 << 9) | (0x1 << 6) | (0x2 << CP0C0_K0),
+        .CP0_Config1 = (47 << CP0C1_MMU),
+        /* Count increments at the CPU clock. */
+        .CCRes = 1,
+        .CP0_Status_rw_bitmask = 0xF4C79C1F,
+        .SEGBITS = 32,
+        .PABITS = 32,
+        .insn_flags = CPU_MIPS3 | INSN_R5900 | ASE_MMI,
+        .mmu_type = MMU_TYPE_R4000,
+    },
+    {
         .name = "VR5432",
         .CP0_PRid = 0x00005400,
         /* No L2 cache, icache size 8k, dcache size 8k, uncached coherency. */
