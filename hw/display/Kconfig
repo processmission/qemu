@@ -171,3 +171,6 @@ config PS2_DVE
 
 config PS2_GS
     bool
+
+config PS2_VU
+    bool

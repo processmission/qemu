@@ -1738,6 +1738,8 @@ S: Odd Fixes
 F: hw/char/ps2_sio.c
 F: hw/display/ps2_dve.c
 F: hw/display/ps2_gs.c
+F: hw/display/ps2_vif.c
+F: hw/display/ps2_vu.c
 F: hw/dma/ps2_dmac.c
 F: hw/intc/ps2_intc.c
 F: hw/mips/ps2.c
@@ -1747,6 +1749,8 @@ F: hw/timer/ps2_timer.c
 F: include/hw/char/ps2_sio.h
 F: include/hw/display/ps2_dve.h
 F: include/hw/display/ps2_gs.h
+F: include/hw/display/ps2_vif.h
+F: include/hw/display/ps2_vu.h
 F: include/hw/dma/ps2_dmac.h
 F: include/hw/intc/ps2_intc.h
 F: include/hw/mips/ps2_ee.h
