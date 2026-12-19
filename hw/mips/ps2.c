@@ -14,10 +14,12 @@
 #include "hw/core/boards.h"
 #include "hw/core/loader.h"
 #include "hw/core/qdev-properties.h"
+#include "hw/core/split-irq.h"
 #include "hw/core/sysbus.h"
 #include "hw/display/ps2_dve.h"
 #include "hw/mips/mips.h"
 #include "hw/mips/ps2_ee.h"
+#include "hw/mips/ps2_iop.h"
 #include "hw/misc/unimp.h"
 #include "system/address-spaces.h"
 #include "system/system.h"
@@ -30,6 +32,12 @@
 #define PS2_ROM0_BASE       0x1fc00000
 #define PS2_ROM_SIZE        (4 * MiB)
 #define PS2_DVE_BASE        0x1a000000
+
+/* The EE reaches parts of the IOP bus through these SBUS windows. */
+#define PS2_EE_IOP_RAM_BASE 0x1c000000
+#define PS2_EE_IOP_RAM_SIZE (8 * MiB)
+#define PS2_EE_IOP_IO_BASE  0x1f000000
+#define PS2_EE_IOP_IO_SIZE  0xa00000
 
 #define PS2_UNIMPLEMENTED(name, base, size) \
     { "unimpl-" name, "ps2." name, base, size, -1000 }
@@ -45,10 +53,18 @@ struct PS2MachineState {
     MachineState parent_obj;
 
     MemoryRegion rom[ARRAY_SIZE(ps2_rom_base)];
+    MemoryRegion iop_mem;
+    MemoryRegion iop_rom[ARRAY_SIZE(ps2_rom_base)];
+    MemoryRegion sbus[3];
 };
 
 static const UnimplementedDeviceConfig ps2_unimpl_devices[] = {
     PS2_UNIMPLEMENTED("dve", PS2_DVE_BASE, 0x10000),
+    { }
+};
+
+static const UnimplementedDeviceConfig ps2_iop_unimpl_devices[] = {
+    PS2_UNIMPLEMENTED("iop-exp1", 0x1f000000, 0x10000),
     { }
 };
 
@@ -195,7 +211,11 @@ static void ps2_init(MachineState *machine)
 {
     PS2MachineState *pms = PS2_MACHINE(machine);
     MemoryRegion *sysmem = get_system_memory();
-    DeviceState *ee, *gs, *dev;
+    MemoryRegion *iop_mem = &pms->iop_mem;
+    MemoryRegion *iop_rom = pms->iop_rom;
+    MemoryRegion *sbus = pms->sbus;
+    DeviceState *ee, *iop, *gs, *dev;
+    DeviceState *vblank[2];
 
     if (machine->ram_size != PS2_RAM_SIZE) {
         error_report("the PS2 has 32 MiB of RAM");
@@ -236,12 +256,52 @@ static void ps2_init(MachineState *machine)
 
     ps2_load_rom0(pms, memory_region_get_ram_ptr(&pms->rom[0]));
 
+    /* The IOP bus with the ROMs, which the IOP boots from as well. */
+    memory_region_init(iop_mem, OBJECT(machine), "ps2.iop", 4 * GiB);
+    for (int i = 0; i < ARRAY_SIZE(ps2_rom_base); i++) {
+        g_autofree char *name = g_strdup_printf("ps2.iop-rom%d", i);
+
+        memory_region_init_alias(&iop_rom[i], OBJECT(machine), name,
+                                 &pms->rom[i], 0, PS2_ROM_SIZE);
+        memory_region_add_subregion(iop_mem, ps2_rom_base[i], &iop_rom[i]);
+    }
+    create_unimplemented_devices(OBJECT(machine), iop_mem,
+                                 ps2_iop_unimpl_devices);
+
+    iop = qdev_new(TYPE_PS2_IOP);
+    object_property_add_child(OBJECT(machine), "iop", OBJECT(iop));
+    object_property_set_link(OBJECT(iop), "memory", OBJECT(iop_mem),
+                             &error_abort);
+    qdev_realize_and_unref(iop, NULL, &error_fatal);
+
+    /* Both interrupt controllers see the start and the end of vblank. */
     sysbus_connect_irq(SYS_BUS_DEVICE(gs), 0,
                        qdev_get_gpio_in(ee, PS2_INTC_GS));
-    sysbus_connect_irq(SYS_BUS_DEVICE(gs), 1,
-                       qdev_get_gpio_in(ee, PS2_INTC_VBLANK_START));
-    sysbus_connect_irq(SYS_BUS_DEVICE(gs), 2,
-                       qdev_get_gpio_in(ee, PS2_INTC_VBLANK_END));
+    for (int i = 0; i < ARRAY_SIZE(vblank); i++) {
+        vblank[i] = qdev_new(TYPE_SPLIT_IRQ);
+        object_property_add_child(OBJECT(machine), "vblank[*]",
+                                  OBJECT(vblank[i]));
+        qdev_prop_set_uint16(vblank[i], "num-lines", 2);
+        qdev_realize_and_unref(vblank[i], NULL, &error_fatal);
+        sysbus_connect_irq(SYS_BUS_DEVICE(gs), 1 + i,
+                           qdev_get_gpio_in(vblank[i], 0));
+    }
+    qdev_connect_gpio_out(vblank[0], 0,
+                          qdev_get_gpio_in(ee, PS2_INTC_VBLANK_START));
+    qdev_connect_gpio_out(vblank[0], 1,
+                          qdev_get_gpio_in(iop, PS2_IOP_INTC_VBLANK_START));
+    qdev_connect_gpio_out(vblank[1], 0,
+                          qdev_get_gpio_in(ee, PS2_INTC_VBLANK_END));
+    qdev_connect_gpio_out(vblank[1], 1,
+                          qdev_get_gpio_in(iop, PS2_IOP_INTC_VBLANK_END));
+
+    /* SBUS windows of the EE into the IOP bus. */
+    memory_region_init_alias(&sbus[0], OBJECT(machine), "ps2.sbus-iop-ram",
+                             iop_mem, 0, PS2_EE_IOP_RAM_SIZE);
+    memory_region_add_subregion(sysmem, PS2_EE_IOP_RAM_BASE, &sbus[0]);
+    memory_region_init_alias(&sbus[1], OBJECT(machine), "ps2.sbus-iop-io",
+                             iop_mem, PS2_EE_IOP_IO_BASE, PS2_EE_IOP_IO_SIZE);
+    memory_region_add_subregion(sysmem, PS2_EE_IOP_IO_BASE, &sbus[1]);
 }
 
 static void ps2_machine_class_init(ObjectClass *oc, const void *data)
@@ -256,6 +316,7 @@ static void ps2_machine_class_init(ObjectClass *oc, const void *data)
     mc->init = ps2_init;
     mc->default_cpu_type = MIPS_CPU_TYPE_NAME("R5900");
     mc->valid_cpu_types = valid_cpu_types;
+    mc->min_cpus = mc->max_cpus = mc->default_cpus = 2;
     mc->default_ram_size = PS2_RAM_SIZE;
     mc->default_ram_id = "ps2.ram";
 }
