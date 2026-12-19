@@ -499,3 +499,7 @@ config PS2_SIF
 config PS2_IOP_SSBUS
     bool
     select REGISTER
+
+config PS2_CDVD
+    bool
+    select REGISTER

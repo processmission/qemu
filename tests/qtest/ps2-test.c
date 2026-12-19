@@ -176,6 +176,29 @@
 #define DVE_ADDR_READ   0x43
 #define DVE_REG_ID      0x7e
 
+#define EE_CDVD         0x1f402000
+#define CDVD_NCMD       0x04
+#define CDVD_NREADY     0x05
+#define CDVD_NPARAM     0x05
+#define CDVD_ERROR      0x06
+#define CDVD_INTR_STAT  0x08
+#define CDVD_STATUS     0x0a
+#define CDVD_STICKY     0x0b
+#define CDVD_TYPE       0x0f
+#define CDVD_SCMD       0x16
+#define CDVD_SREADY     0x17
+#define CDVD_SPARAM     0x17
+#define CDVD_SDATA      0x18
+#define CDVD_READY      0x4c
+#define CDVD_PAUSE      0x0a
+#define CDVD_TRAY_OPEN  0x01
+#define CDVD_STICKY_RESET 0x1b
+#define CDVD_SREADY_EMPTY 0x40
+#define CDVD_IRQ_DONE   BIT(0)
+#define CDVD_IRQ_EJECT  BIT(3)
+#define CDVD_NVM_SIZE   1024
+#define IOP_INTC_CDVD   2
+
 #define GIF_CTRL        0x10003000
 #define GIF_MODE        0x10003010
 #define GIF_STAT        0x10003020
@@ -611,6 +634,7 @@ static const char *const ps2_mtree[] = {
     "000000001e400000-000000001e7fffff (prio 0, rom): "
         "alias ps2.iop-rom2 @ps2.rom2",
     "000000001f000000-000000001f00ffff (prio -1000, i/o): ps2.iop-exp1",
+    "000000001f402000-000000001f4020ff (prio 0, i/o): ps2-cdvd",
     "000000001f800000-000000001f8003ff (prio -1000, i/o): ps2.iop-scratchpad",
     "000000001f801000-000000001f801023 (prio 0, i/o): ps2-iop-ssbus",
     "000000001f801000-000000001f801fff (prio -1001, i/o): ps2.iop-hw",
@@ -2899,6 +2923,387 @@ static void test_boot_bad_cpu(void)
     assert_fails_args("-cpu 5Kc", NULL, "Invalid CPU model: 5Kc");
 }
 
+static uint8_t cdvd_readb(QTestState *qts, uint32_t reg)
+{
+    return qtest_readb(qts, EE_CDVD + reg);
+}
+
+static void cdvd_ncmd(QTestState *qts, uint8_t cmd, size_t nparam)
+{
+    for (size_t i = 0; i < nparam; i++) {
+        qtest_writeb(qts, EE_CDVD + CDVD_NPARAM, 0);
+    }
+    qtest_writeb(qts, EE_CDVD + CDVD_NCMD, cmd);
+}
+
+/* Issue an S-command and return the length of its reply. */
+static size_t cdvd_scmd(QTestState *qts, uint8_t cmd, const uint8_t *param,
+                        size_t nparam, uint8_t *reply)
+{
+    size_t n = 0;
+
+    for (size_t i = 0; i < nparam; i++) {
+        qtest_writeb(qts, EE_CDVD + CDVD_SPARAM, param[i]);
+    }
+    qtest_writeb(qts, EE_CDVD + CDVD_SCMD, cmd);
+    g_assert_cmphex(cdvd_readb(qts, CDVD_SCMD), ==, cmd);
+    while (!(cdvd_readb(qts, CDVD_SREADY) & CDVD_SREADY_EMPTY)) {
+        g_assert_cmpuint(n, <, 16);
+        reply[n++] = cdvd_readb(qts, CDVD_SDATA);
+    }
+    g_assert_cmphex(cdvd_readb(qts, CDVD_SDATA), ==, 0);
+    return n;
+}
+
+static void cdvd_assert_reply(QTestState *qts, uint8_t cmd,
+                              const uint8_t *param, size_t nparam,
+                              const uint8_t *expect, size_t len)
+{
+    uint8_t reply[16];
+
+    g_assert_cmpuint(cdvd_scmd(qts, cmd, param, nparam, reply), ==, len);
+    g_assert_cmpmem(reply, len, expect, len);
+}
+
+#define CDVD_ASSERT_REPLY(qts, cmd, param, ...) do {                      \
+        static const uint8_t expect_[] = { __VA_ARGS__ };               \
+        cdvd_assert_reply(qts, cmd, param, sizeof(param), expect_,      \
+                          sizeof(expect_));                             \
+    } while (0)
+
+#define CDVD_ASSERT_REPLY0(qts, cmd, ...) do {                            \
+        static const uint8_t expect_[] = { __VA_ARGS__ };               \
+        cdvd_assert_reply(qts, cmd, NULL, 0, expect_, sizeof(expect_)); \
+    } while (0)
+
+/* Read a 16-byte block of a configuration area of the NVM. */
+static void cdvd_read_config(QTestState *qts, uint8_t area, uint8_t block,
+                             uint8_t *reply)
+{
+    const uint8_t open[] = { 0, area, block + 1 };
+
+    g_assert_cmpuint(cdvd_scmd(qts, 0x40, open, sizeof(open), reply), ==, 1);
+    for (int i = 0; i <= block; i++) {
+        g_assert_cmpuint(cdvd_scmd(qts, 0x41, NULL, 0, reply), ==, 16);
+    }
+    g_assert_cmpuint(cdvd_scmd(qts, 0x43, NULL, 0, reply + 16), ==, 1);
+}
+
+static void cdvd_ack_iop(QTestState *qts)
+{
+    qtest_writel(qts, EE_IOP_INTC + IOP_INTC_STAT,
+                 (uint32_t)~BIT(IOP_INTC_CDVD));
+    g_assert_cmphex(iop_stat(qts) & BIT(IOP_INTC_CDVD), ==, 0);
+}
+
+static void cdvd_assert_ready(QTestState *qts)
+{
+    g_assert_cmphex(cdvd_readb(qts, CDVD_NREADY), ==, CDVD_READY);
+    g_assert_cmphex(cdvd_readb(qts, CDVD_STATUS), ==, CDVD_PAUSE);
+    g_assert_cmphex(cdvd_readb(qts, CDVD_STICKY), ==, CDVD_STICKY_RESET);
+}
+
+static const uint8_t cdvd_ilink_id[] = {
+    0x00, 0xac, 0xff, 0xff, 0xff, 0xff, 0xb9, 0x86,
+};
+
+static void test_cdvd_ncmd(void)
+{
+    QTestState *qts = ps2_boot(make_bios(true, BIOS_TEST_SIZE));
+
+    /* The tray is closed, without a disc. */
+    cdvd_assert_ready(qts);
+    g_assert_cmphex(cdvd_readb(qts, CDVD_TYPE), ==, 0);
+    g_assert_cmphex(cdvd_readb(qts, CDVD_INTR_STAT), ==, 0);
+    g_assert_cmphex(cdvd_readb(qts, CDVD_ERROR), ==, 0);
+    g_assert_cmphex(cdvd_readb(qts, CDVD_SREADY), ==, CDVD_SREADY_EMPTY);
+    g_assert_cmphex(iop_stat(qts) & BIT(IOP_INTC_CDVD), ==, 0);
+
+    /* A NOP completes with IOP interrupt 2. */
+    cdvd_ncmd(qts, 0, 0);
+    g_assert_cmphex(cdvd_readb(qts, CDVD_INTR_STAT), ==, CDVD_IRQ_DONE);
+    g_assert_cmphex(cdvd_readb(qts, CDVD_NREADY), ==, CDVD_READY);
+    g_assert_cmphex(iop_stat(qts) & BIT(IOP_INTC_CDVD), ==,
+                    BIT(IOP_INTC_CDVD));
+    cdvd_ack_iop(qts);
+
+    /* An interrupt that is still pending is not raised again. */
+    cdvd_ncmd(qts, 0, 0);
+    g_assert_cmphex(iop_stat(qts) & BIT(IOP_INTC_CDVD), ==, 0);
+    qtest_writeb(qts, EE_CDVD + CDVD_INTR_STAT, CDVD_IRQ_DONE);
+    g_assert_cmphex(cdvd_readb(qts, CDVD_INTR_STAT), ==, 0);
+    cdvd_ncmd(qts, 0, 0);
+    g_assert_cmphex(iop_stat(qts) & BIT(IOP_INTC_CDVD), ==,
+                    BIT(IOP_INTC_CDVD));
+    cdvd_ack_iop(qts);
+
+    /* Commands that need a disc fail; reading the error clears it. */
+    cdvd_ncmd(qts, 0x06, 11);
+    g_assert_cmphex(cdvd_readb(qts, CDVD_NCMD), ==, 0x06);
+    g_assert_cmphex(cdvd_readb(qts, CDVD_NREADY), ==, CDVD_READY | 1);
+    g_assert_cmphex(cdvd_readb(qts, CDVD_ERROR), ==, 0x12);
+    g_assert_cmphex(cdvd_readb(qts, CDVD_ERROR), ==, 0);
+
+    /* A NOP takes no parameter. */
+    cdvd_ncmd(qts, 0, 1);
+    g_assert_cmphex(cdvd_readb(qts, CDVD_ERROR), ==, 0x22);
+    cdvd_ncmd(qts, 0, 0);
+    g_assert_cmphex(cdvd_readb(qts, CDVD_NCMD), ==, 0);
+    g_assert_cmphex(cdvd_readb(qts, CDVD_NREADY), ==, CDVD_READY);
+    g_assert_cmphex(cdvd_readb(qts, CDVD_ERROR), ==, 0);
+
+    /* Only byte accesses reach the registers. */
+    qtest_writew(qts, EE_CDVD + CDVD_NCMD, 0x0006);
+    qtest_writel(qts, EE_CDVD + CDVD_INTR_STAT, 0xffffffff);
+    g_assert_cmphex(cdvd_readb(qts, CDVD_NCMD), ==, 0);
+    g_assert_cmphex(cdvd_readb(qts, CDVD_INTR_STAT), ==, CDVD_IRQ_DONE);
+    g_assert_cmphex(qtest_readw(qts, EE_CDVD + CDVD_NCMD), ==, 0);
+    g_assert_cmphex(qtest_readl(qts, EE_CDVD + CDVD_INTR_STAT), ==, 0);
+
+    qtest_system_reset(qts);
+    cdvd_assert_ready(qts);
+    g_assert_cmphex(cdvd_readb(qts, CDVD_INTR_STAT), ==, 0);
+    qtest_quit(qts);
+}
+
+static void test_cdvd_scmd(void)
+{
+    QTestState *qts = ps2_boot(make_bios(true, BIOS_TEST_SIZE));
+    static const uint8_t mecha_version[] = { 0x00 };
+    static const uint8_t mecha_status[] = { 0x30 };
+    static const uint8_t mecha_cid_w[] = { 0x44, 1, 2, 3, 4, 5, 6, 7, 8 };
+    static const uint8_t mecha_cid_r[] = { 0x45 };
+    static const uint8_t mecha_temp[] = { 0xef };
+    static const uint8_t mecha_renew[] = { 0xfd };
+    static const uint8_t mecha_unknown[] = { 0x99 };
+    static const uint8_t model0[] = { 0 };
+    static const uint8_t nvm_write0[] = { 0x00, 0x00, 0xaa, 0xbb };
+    static const uint8_t nvm_read0[] = { 0x00, 0x00 };
+    static const uint8_t nvm_write[] = { 0x01, 0x40, 0x12, 0x34 };
+    static const uint8_t nvm_read[] = { 0x01, 0x40 };
+    static const uint8_t nvm_area2[] = { 0x01, 0x00 };
+    static const uint8_t nvm_end[] = { 0x02, 0x00 };
+    static const uint8_t config_write[] = { 1, 2, 1 };
+    static const uint8_t config_empty[] = { 0, 0, 0 };
+    static const uint8_t config_read2[] = { 0, 2, 1 };
+    static const uint8_t nvm_area0_end[] = { 0x01, 0x60, 0x56, 0x78 };
+    static const uint8_t rtc[] = { 0x99, 0x05, 0x04, 0x03, 0, 0x02, 0x01,
+                                   0x20 };
+    static const uint8_t rtc_short[] = { 0x01, 0x02 };
+    static const uint8_t rtc_bad_bcd[] = { 0xff, 0x04, 0x03, 0, 0x02, 0x01,
+                                           0x20 };
+    static const uint8_t rtc_bad_date[] = { 0x05, 0x04, 0x03, 0, 0x00, 0x00,
+                                            0x20 };
+    static const uint8_t tray_open[] = { 0 };
+    static const uint8_t tray_close[] = { 1 };
+    uint8_t reply[32];
+    uint8_t block[16];
+
+    CDVD_ASSERT_REPLY(qts, 0x03, mecha_version, 0x03, 0x06, 0x02, 0x00);
+    CDVD_ASSERT_REPLY(qts, 0x03, mecha_status, CDVD_PAUSE, 0);
+    CDVD_ASSERT_REPLY(qts, 0x03, mecha_cid_w, 0);
+    CDVD_ASSERT_REPLY(qts, 0x03, mecha_cid_r, 0, 1, 2, 3, 4, 5, 6, 7, 8);
+    CDVD_ASSERT_REPLY(qts, 0x03, mecha_temp, 0, 0x0f, 0x05);
+    CDVD_ASSERT_REPLY(qts, 0x03, mecha_renew, 0, 0x04, 0x12, 0x10, 0x01, 0x30);
+    CDVD_ASSERT_REPLY(qts, 0x03, mecha_unknown, 0x81);
+    CDVD_ASSERT_REPLY0(qts, 0x7f, 0x80);
+    CDVD_ASSERT_REPLY0(qts, 0x15, 5);
+    CDVD_ASSERT_REPLY0(qts, 0x02, 0x80, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0);
+
+    /* The default NVM has an iLink ID and no model name. */
+    g_assert_cmpuint(cdvd_scmd(qts, 0x12, NULL, 0, reply), ==, 9);
+    g_assert_cmphex(reply[0], ==, 0);
+    g_assert_cmpmem(reply + 1, 8, cdvd_ilink_id, 8);
+    CDVD_ASSERT_REPLY(qts, 0x17, model0, 0, 0, 0, 0, 0, 0, 0, 0, 0);
+
+    /* Short parameters on 0x0b fail and do not overwrite NVM word 0. */
+    CDVD_ASSERT_REPLY(qts, 0x0b, nvm_write0, 0);
+    CDVD_ASSERT_REPLY0(qts, 0x0b, 0xff);
+    CDVD_ASSERT_REPLY(qts, 0x0a, nvm_read0, 0, 0xaa, 0xbb);
+
+    /* NVM words go out high byte first and are stored low byte first. */
+    CDVD_ASSERT_REPLY(qts, 0x0b, nvm_write, 0);
+    CDVD_ASSERT_REPLY(qts, 0x0a, nvm_read, 0, 0x12, 0x34);
+    CDVD_ASSERT_REPLY(qts, 0x0a, nvm_end, 0xff);
+    cdvd_read_config(qts, 0, 0, reply);
+    g_assert_cmphex(reply[0], ==, 0x34);
+    g_assert_cmphex(reply[1], ==, 0x12);
+    g_assert_cmphex(reply[16], ==, 0);
+
+    /* A block past the opened ones or past the area reads as 0. */
+    CDVD_ASSERT_REPLY(qts, 0x40, config_empty, 0);
+    CDVD_ASSERT_REPLY0(qts, 0x41,
+                       0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0);
+    CDVD_ASSERT_REPLY0(qts, 0x43, 0);
+    CDVD_ASSERT_REPLY(qts, 0x0b, nvm_area0_end, 0);
+    cdvd_read_config(qts, 0, 4, reply);
+    g_assert_cmphex(reply[0], ==, 0);
+    g_assert_cmphex(reply[1], ==, 0);
+
+    /* The default language of a Japanese console */
+    cdvd_read_config(qts, 1, 1, reply);
+    g_assert_cmphex(reply[0], ==, 0x20);
+    g_assert_cmphex(reply[1], ==, 0x20);
+    g_assert_cmphex(reply[5], ==, 0x70);
+    g_assert_cmphex(reply[15], ==, 0x30);
+
+    /* Write a block of area 2, which is open for writing only. */
+    for (int i = 0; i < sizeof(block); i++) {
+        block[i] = 0xa0 + i;
+    }
+    CDVD_ASSERT_REPLY(qts, 0x40, config_write, 0);
+    CDVD_ASSERT_REPLY0(qts, 0x41,
+                       0x80, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0);
+    g_assert_cmpuint(cdvd_scmd(qts, 0x42, block, sizeof(block), reply), ==, 1);
+    CDVD_ASSERT_REPLY0(qts, 0x43, 0);
+    cdvd_read_config(qts, 2, 0, reply);
+    g_assert_cmpmem(reply, 16, block, 16);
+    CDVD_ASSERT_REPLY(qts, 0x40, config_read2, 0);
+    memset(reply, 0x55, 16);
+    g_assert_cmpuint(cdvd_scmd(qts, 0x42, reply, 16, reply + 16), ==, 1);
+    CDVD_ASSERT_REPLY0(qts, 0x43, 0);
+    cdvd_read_config(qts, 2, 0, reply);
+    g_assert_cmpmem(reply, 16, block, 16);
+    CDVD_ASSERT_REPLY(qts, 0x0a, nvm_area2, 0, 0xa1, 0xa0);
+
+    /* The clock keeps the time of the last seven parameters, in BCD. */
+    CDVD_ASSERT_REPLY(qts, 0x09, rtc, 0);
+    g_assert_cmpuint(cdvd_scmd(qts, 0x08, NULL, 0, reply), ==, 8);
+    g_assert_cmphex(reply[0], ==, 0);
+    g_assert_cmphex(reply[1], >=, 0x05);
+    g_assert_cmphex(reply[1], <=, 0x15);
+    g_assert_cmpmem(reply + 2, 6, rtc + 2, 6);
+    CDVD_ASSERT_REPLY(qts, 0x09, rtc_short, 0x80);
+    CDVD_ASSERT_REPLY(qts, 0x09, rtc_bad_bcd, 0x80);
+    CDVD_ASSERT_REPLY(qts, 0x09, rtc_bad_date, 0x80);
+
+    /* Opening the tray raises the eject interrupt; the drive is not ready. */
+    CDVD_ASSERT_REPLY(qts, 0x06, tray_open, 0);
+    g_assert_cmphex(cdvd_readb(qts, CDVD_STATUS), ==, CDVD_TRAY_OPEN);
+    g_assert_cmphex(cdvd_readb(qts, CDVD_NREADY), ==, CDVD_READY & ~0x40);
+    g_assert_cmphex(cdvd_readb(qts, CDVD_INTR_STAT), ==, CDVD_IRQ_EJECT);
+    g_assert_cmphex(iop_stat(qts) & BIT(IOP_INTC_CDVD), ==,
+                    BIT(IOP_INTC_CDVD));
+    CDVD_ASSERT_REPLY(qts, 0x03, mecha_status, CDVD_TRAY_OPEN, 8);
+    CDVD_ASSERT_REPLY(qts, 0x06, tray_open, 0x80);
+    cdvd_ncmd(qts, 0x06, 0);
+    g_assert_cmphex(cdvd_readb(qts, CDVD_NCMD), ==, 0);
+    g_assert_cmphex(cdvd_readb(qts, CDVD_ERROR), ==, 0x13);
+
+    /* The sticky status keeps the tray bit until it is cleared. */
+    CDVD_ASSERT_REPLY0(qts, 0x05, 0);
+    g_assert_cmphex(cdvd_readb(qts, CDVD_STICKY), ==, CDVD_TRAY_OPEN);
+    CDVD_ASSERT_REPLY(qts, 0x06, tray_close, 0);
+    cdvd_assert_ready(qts);
+    CDVD_ASSERT_REPLY(qts, 0x06, tray_close, 0x80);
+    CDVD_ASSERT_REPLY0(qts, 0x05, 0);
+    g_assert_cmphex(cdvd_readb(qts, CDVD_STICKY), ==, 0);
+
+    /* Only byte accesses reach the registers. */
+    qtest_writew(qts, EE_CDVD + CDVD_SCMD, 0x0003);
+    g_assert_cmphex(cdvd_readb(qts, CDVD_SCMD), ==, 0x05);
+    g_assert_cmphex(qtest_readw(qts, EE_CDVD + CDVD_SCMD), ==, 0);
+
+    /* The NVM stays across a reset. */
+    CDVD_ASSERT_REPLY(qts, 0x06, tray_open, 0);
+    qtest_system_reset(qts);
+    cdvd_assert_ready(qts);
+    CDVD_ASSERT_REPLY(qts, 0x0a, nvm_read, 0, 0x12, 0x34);
+    qtest_quit(qts);
+}
+
+static char *write_file(const char *dir, const char *name, const void *buf,
+                        size_t len)
+{
+    char *path = g_build_filename(dir, name, NULL);
+
+    g_assert_true(g_file_set_contents(path, buf, len, NULL));
+    return path;
+}
+
+/* A BIOS for a v1.60 American console, with its ROMVER after a ROMDIR */
+static char *write_bios_romver(const char *dir, const char *name)
+{
+    g_autofree uint8_t *image = g_malloc0(BIOS_TEST_SIZE);
+
+    stl_le_p(image, BIOS_RESET_CODE);
+    add_romdir(image, true);
+    stl_le_p(image + ROMDIR_OFFSET + 16 + 12, 0x40);
+    memcpy(image + 0x90, "0160AC20011004\n", 15);
+    return write_file(dir, name, image, BIOS_TEST_SIZE);
+}
+
+static void test_cdvd_files(void)
+{
+    g_autofree char *dir = g_dir_make_tmp("ps2-cdvd-XXXXXX", NULL);
+    g_autofree char *bios = NULL;
+    g_autofree uint8_t *nvm = g_malloc0(CDVD_NVM_SIZE);
+    static const uint8_t mec[] = { 0x01, 0x02, 0x05, 0x00 };
+    static const uint8_t other_mec[] = { 0x04, 0x02, 0x05, 0x00 };
+    static const uint8_t mecha_version[] = { 0x00 };
+    static const uint8_t model0[] = { 0 };
+    g_autofree char *nvm_path = NULL, *mec_path = NULL;
+    g_autofree char *other_nvm = NULL, *other_mec_path = NULL;
+    g_autofree char *bad_nvm = NULL, *bad_mec = NULL;
+    uint8_t reply[32];
+    QTestState *qts;
+
+    g_assert_nonnull(dir);
+    bios = write_bios_romver(dir, "scph.bin");
+
+    /* The .NVM and .mec files next to the BIOS */
+    memset(nvm + 0x1c0, 0x11, 8);
+    memset(nvm + 0x1e0, 0x22, 8);
+    nvm_path = write_file(dir, "scph.NVM", nvm, CDVD_NVM_SIZE);
+    mec_path = write_file(dir, "scph.mec", mec, sizeof(mec));
+    qts = qtest_initf("-M ps2 -kernel %s", bios);
+    CDVD_ASSERT_REPLY(qts, 0x03, mecha_version, 0x01, 0x02, 0x05, 0x00);
+    g_assert_cmpuint(cdvd_scmd(qts, 0x12, NULL, 0, reply), ==, 9);
+    g_assert_cmphex(reply[1], ==, 0x11);
+    g_assert_cmphex(reply[8], ==, 0x11);
+    qtest_quit(qts);
+
+    /* The machine options come first. */
+    memset(nvm + 0x1c0, 0, 8);
+    memcpy(nvm + 0x1a0, "SCPH-39001", 10);
+    other_nvm = write_file(dir, "other.nvm", nvm, CDVD_NVM_SIZE);
+    other_mec_path = write_file(dir, "other.mec", other_mec,
+                                sizeof(other_mec));
+    qts = qtest_initf("-M ps2,nvm=%s,mec=%s -kernel %s", other_nvm,
+                      other_mec_path, bios);
+    CDVD_ASSERT_REPLY(qts, 0x03, mecha_version, 0x04, 0x02, 0x05, 0x00);
+    CDVD_ASSERT_REPLY(qts, 0x17, model0, 0, 'S', 'C', 'P', 'H', '-', '3', '9',
+                      '0');
+    /* An NVM without an iLink ID gives the default one. */
+    g_assert_cmpuint(cdvd_scmd(qts, 0x12, NULL, 0, reply), ==, 9);
+    g_assert_cmpmem(reply + 1, 8, cdvd_ilink_id, 8);
+    qtest_quit(qts);
+
+    /* Files of the wrong size */
+    bad_nvm = g_strdup_printf("-M ps2,nvm=%s", mec_path);
+    assert_fails_args(bad_nvm, bios, "has 4 bytes instead of 1024");
+    bad_mec = g_strdup_printf("-M ps2,mec=%s", other_nvm);
+    assert_fails_args(bad_mec, bios, "has 1024 bytes instead of 4");
+
+    /* Without files, the default NVM has the language of the BIOS region. */
+    unlink(nvm_path);
+    unlink(mec_path);
+    qts = qtest_initf("-M ps2 -kernel %s", bios);
+    CDVD_ASSERT_REPLY(qts, 0x03, mecha_version, 0x03, 0x06, 0x02, 0x00);
+    cdvd_read_config(qts, 1, 1, reply);
+    g_assert_cmphex(reply[0], ==, 0x30);
+    g_assert_cmphex(reply[1], ==, 0x21);
+    g_assert_cmphex(reply[15], ==, 0x41);
+    g_assert_cmpuint(cdvd_scmd(qts, 0x12, NULL, 0, reply), ==, 9);
+    g_assert_cmpmem(reply + 1, 8, cdvd_ilink_id, 8);
+    qtest_quit(qts);
+
+    unlink(other_nvm);
+    unlink(other_mec_path);
+    unlink(bios);
+    g_assert_cmpint(rmdir(dir), ==, 0);
+}
+
 int main(int argc, char **argv)
 {
     g_test_init(&argc, &argv, NULL);
@@ -2942,6 +3347,9 @@ int main(int argc, char **argv)
     qtest_add_func("ps2/boot/elf-bad-entry", test_boot_elf_bad_entry);
     qtest_add_func("ps2/boot/elf64", test_boot_elf64);
     qtest_add_func("ps2/boot/bad-cpu", test_boot_bad_cpu);
+    qtest_add_func("ps2/cdvd/ncmd", test_cdvd_ncmd);
+    qtest_add_func("ps2/cdvd/scmd", test_cdvd_scmd);
+    qtest_add_func("ps2/cdvd/files", test_cdvd_files);
 
     return g_test_run();
 }
