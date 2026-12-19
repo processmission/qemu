@@ -664,3 +664,6 @@ DEF_HELPER_FLAGS_2(rddsp, 0, tl, tl, env)
 
 /* Vendor extensions */
 #include "tcg/vr54xx_helper.h.inc"
+#ifdef TARGET_MIPS64
+#include "tcg/tx79_helper.h.inc"
+#endif

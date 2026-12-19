@@ -485,3 +485,25 @@ config SF32LB52X_MPI
 config SF32LB52X_MAILBOX
     bool
     depends on SF32LB52X
+
+config PS2_MCH
+    bool
+    select REGISTER
+
+config PS2_SIF
+    bool
+    select PS2_DMAC
+    select PS2_IOP_DMA
+
+config PS2_IOP_SSBUS
+    bool
+
+config PS2_CDVD
+    bool
+
+config PS2_SIO2
+    bool
+    select PS2_IOP_DMA
+
+config PS2_DEV9
+    bool

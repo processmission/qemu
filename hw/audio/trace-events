@@ -43,6 +43,12 @@ asc_write_reg(int reg, unsigned size, uint64_t value) "reg=0x%03x size=%u value=
 asc_write_extreg(const char fifo, int reg, unsigned size, uint64_t value) "fifo %c reg=0x%03x size=%u value=0x%"PRIx64
 asc_update_irq(int irq, int a, int b) "set IRQ to %d (A: 0x%x B: 0x%x)"
 
+# ps2_spu2.c
+ps2_spu2_read(uint64_t addr, uint16_t value) "addr 0x%03" PRIx64 " value 0x%04x"
+ps2_spu2_write(uint64_t addr, uint16_t value) "addr 0x%03" PRIx64 " value 0x%04x"
+ps2_spu2_irq(int core, uint16_t irqinfo) "core %d interrupt, IRQINFO 0x%04x"
+ps2_spu2_dma(int core, bool from_ram, uint32_t madr, uint32_t tsa, uint64_t len) "core %d DMA from_ram %d IOP 0x%06x TSA 0x%05x, %" PRIu64 " halfwords"
+
 #virtio-snd.c
 virtio_snd_get_config(void *vdev, uint32_t jacks, uint32_t streams, uint32_t chmaps) "snd %p: get_config jacks=%"PRIu32" streams=%"PRIu32" chmaps=%"PRIu32""
 virtio_snd_get_features(void *vdev, uint64_t features) "snd %p: get_features 0x%"PRIx64

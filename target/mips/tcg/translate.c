@@ -1953,7 +1953,7 @@ void gen_base_offset_addr(DisasContext *ctx, TCGv addr, int base, int offset)
     if (base == 0) {
         tcg_gen_movi_tl(addr, offset);
     } else if (offset == 0) {
-        gen_load_gpr(addr, base);
+        gen_op_addr_addi(ctx, addr, cpu_gpr[base], 0);
     } else {
         tcg_gen_movi_tl(addr, offset);
         gen_op_addr_add(ctx, addr, cpu_gpr[base], addr);
@@ -4470,6 +4470,14 @@ static void gen_compute_branch(DisasContext *ctx, uint32_t opc,
             goto out;
         }
         gen_load_gpr(btarget, rs);
+        if (ctx->insn_flags & INSN_R5900) {
+            /*
+             * The R5900 always jumps to the low 32 bits of rs.  Key on
+             * INSN_R5900 rather than MIPS_HFLAG_AWRAP so other MIPS64 CPUs
+             * in 32-bit mode keep their existing JR/JALR behavior.
+             */
+            tcg_gen_ext32s_tl(btarget, btarget);
+        }
         break;
     default:
         MIPS_INVAL("branch/jump");
@@ -5121,12 +5129,61 @@ static inline void gen_mfc0_unimplemented(DisasContext *ctx, TCGv arg)
     }
 }
 
+/*
+ * MIPS I CP0: BadVAddr, Status, Cause, EPC and PRId match later CPUs;
+ * registers 3, 5, 7, 9 and 11 hold R3000-series breakpoint registers.
+ * Returns false for registers handled by the common code.
+ */
+static bool gen_cp0_mips1(DisasContext *ctx, TCGv arg, int reg, bool mtc0)
+{
+    static const struct {
+        const char *name;
+        size_t offset;
+    } regs[32] = {
+        [CP0_REGISTER_03] = { "BPC", offsetof(CPUMIPSState, CP0_BPC) },
+        [CP0_REGISTER_05] = { "BDA", offsetof(CPUMIPSState, CP0_BDA) },
+        [CP0_REGISTER_07] = { "DCIC", offsetof(CPUMIPSState, CP0_DCIC) },
+        [CP0_REGISTER_09] = { "BDAM", offsetof(CPUMIPSState, CP0_BDAM) },
+        [CP0_REGISTER_11] = { "BPCM", offsetof(CPUMIPSState, CP0_BPCM) },
+    };
+    const char *op = mtc0 ? "mtc0" : "mfc0";
+
+    if (!ctx->cp0_kuie_stack) {
+        return false;
+    }
+    switch (reg) {
+    case CP0_REGISTER_08:
+    case CP0_REGISTER_12:
+    case CP0_REGISTER_13:
+    case CP0_REGISTER_14:
+    case CP0_REGISTER_15:
+        return false;
+    }
+    if (!regs[reg].name) {
+        qemu_log_mask(LOG_UNIMP, "%s MIPS I (reg %d)\n", op, reg);
+        if (!mtc0) {
+            gen_mfc0_unimplemented(ctx, arg);
+        }
+    } else {
+        if (mtc0) {
+            gen_mtc0_store32(arg, regs[reg].offset);
+        } else {
+            gen_mfc0_load32(arg, regs[reg].offset);
+        }
+        trace_mips_translate_c0(op, regs[reg].name, reg, 0);
+    }
+    return true;
+}
+
 static void gen_mfc0(DisasContext *ctx, TCGv arg, int reg, int sel)
 {
     const char *register_name = "invalid";
 
     if (sel != 0) {
         check_insn(ctx, ISA_MIPS_R1);
+    }
+    if (gen_cp0_mips1(ctx, arg, reg, false)) {
+        return;
     }
 
     switch (reg) {
@@ -5882,6 +5939,9 @@ static void gen_mtc0(DisasContext *ctx, TCGv arg, int reg, int sel)
 
     if (sel != 0) {
         check_insn(ctx, ISA_MIPS_R1);
+    }
+    if (gen_cp0_mips1(ctx, arg, reg, true)) {
+        return;
     }
 
     icount = translator_io_start(&ctx->base);
@@ -8532,6 +8592,10 @@ static void gen_cp0(CPUMIPSState *env, DisasContext *ctx, uint32_t opc,
             TCGv t0 = tcg_temp_new();
 
             gen_load_gpr(t0, rt);
+            if (ctx->insn_flags & INSN_R5900) {
+                /* R5900 CP0 registers are 32 bits wide. */
+                tcg_gen_ext32s_tl(t0, t0);
+            }
             gen_mtc0(ctx, t0, rd, ctx->opcode & 0x7);
         }
         opn = "mtc0";
@@ -8539,6 +8603,8 @@ static void gen_cp0(CPUMIPSState *env, DisasContext *ctx, uint32_t opc,
 #if defined(TARGET_MIPS64)
     case OPC_DMFC0:
         check_insn(ctx, ISA_MIPS3);
+        /* The R5900 has no DMFC0 or DMTC0. */
+        check_insn_opc_removed(ctx, INSN_R5900);
         if (rt == 0) {
             /* Treat as NOP. */
             return;
@@ -8548,6 +8614,7 @@ static void gen_cp0(CPUMIPSState *env, DisasContext *ctx, uint32_t opc,
         break;
     case OPC_DMTC0:
         check_insn(ctx, ISA_MIPS3);
+        check_insn_opc_removed(ctx, INSN_R5900);
         {
             TCGv t0 = tcg_temp_new();
 
@@ -8656,6 +8723,16 @@ static void gen_cp0(CPUMIPSState *env, DisasContext *ctx, uint32_t opc,
             }
             ctx->base.is_jmp = DISAS_EXIT;
         }
+        break;
+    case OPC_RFE:
+        opn = "rfe";
+        if (!ctx->cp0_kuie_stack) {
+            goto die;
+        }
+        save_cpu_state(ctx, 1);
+        gen_helper_rfe(tcg_env);
+        gen_save_pc(ctx->base.pc_next + 4);
+        ctx->base.is_jmp = DISAS_EXIT;
         break;
     case OPC_DERET:
         opn = "deret";
@@ -10965,27 +11042,43 @@ static inline void clear_branch_hflags(DisasContext *ctx)
     }
 }
 
+/*
+ * A delay slot instruction that ends the TB, such as RFE or MTC0 Status,
+ * may have changed hflags or unmasked an interrupt: leave the CPU loop.
+ */
+static void gen_branch_goto(DisasContext *ctx, unsigned tb_slot_idx,
+                            target_ulong dest, bool slot_exit)
+{
+    if (slot_exit) {
+        gen_save_pc(dest);
+        tcg_gen_exit_tb(NULL, 0);
+    } else {
+        gen_goto_tb(ctx, tb_slot_idx, dest);
+    }
+}
+
 static void gen_branch(DisasContext *ctx, int insn_bytes)
 {
     if (ctx->hflags & MIPS_HFLAG_BMASK) {
         int proc_hflags = ctx->hflags & MIPS_HFLAG_BMASK;
+        bool slot_exit = ctx->base.is_jmp == DISAS_EXIT;
         /* Branches completion */
         clear_branch_hflags(ctx);
         ctx->base.is_jmp = DISAS_NORETURN;
         switch (proc_hflags & MIPS_HFLAG_BMASK_BASE) {
         case MIPS_HFLAG_FBNSLOT:
-            gen_goto_tb(ctx, 0, ctx->base.pc_next + insn_bytes);
+            gen_branch_goto(ctx, 0, ctx->base.pc_next + insn_bytes, slot_exit);
             break;
         case MIPS_HFLAG_B:
             /* unconditional branch */
             if (proc_hflags & MIPS_HFLAG_BX) {
                 tcg_gen_xori_i32(hflags, hflags, MIPS_HFLAG_M16);
             }
-            gen_goto_tb(ctx, 0, ctx->btarget);
+            gen_branch_goto(ctx, 0, ctx->btarget, slot_exit);
             break;
         case MIPS_HFLAG_BL:
             /* blikely taken case */
-            gen_goto_tb(ctx, 0, ctx->btarget);
+            gen_branch_goto(ctx, 0, ctx->btarget, slot_exit);
             break;
         case MIPS_HFLAG_BC:
             /* Conditional branch */
@@ -10993,9 +11086,10 @@ static void gen_branch(DisasContext *ctx, int insn_bytes)
                 TCGLabel *l1 = gen_new_label();
 
                 tcg_gen_brcondi_tl(TCG_COND_NE, bcond, 0, l1);
-                gen_goto_tb(ctx, 1, ctx->base.pc_next + insn_bytes);
+                gen_branch_goto(ctx, 1, ctx->base.pc_next + insn_bytes,
+                                slot_exit);
                 gen_set_label(l1);
-                gen_goto_tb(ctx, 0, ctx->btarget);
+                gen_branch_goto(ctx, 0, ctx->btarget, slot_exit);
             }
             break;
         case MIPS_HFLAG_BR:
@@ -11014,7 +11108,11 @@ static void gen_branch(DisasContext *ctx, int insn_bytes)
             } else {
                 tcg_gen_mov_tl(cpu_PC, btarget);
             }
-            tcg_gen_lookup_and_goto_ptr();
+            if (slot_exit) {
+                tcg_gen_exit_tb(NULL, 0);
+            } else {
+                tcg_gen_lookup_and_goto_ptr();
+            }
             break;
         default:
             LOG_DISAS("unknown branch 0x%x\n", proc_hflags);
@@ -15096,6 +15194,7 @@ static void mips_tr_init_disas_context(DisasContextBase *dcbase, CPUState *cs)
     ctx->page_start = ctx->base.pc_first & TARGET_PAGE_MASK;
     ctx->saved_pc = -1;
     ctx->insn_flags = env->insn_flags;
+    ctx->cp0_kuie_stack = mips_cp0_has_kuie_stack(env);
     ctx->CP0_Config0 = env->CP0_Config0;
     ctx->CP0_Config1 = env->CP0_Config1;
     ctx->CP0_Config2 = env->CP0_Config2;

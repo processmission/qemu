@@ -575,3 +575,42 @@ rockchip_iommu_dte_addr(uint32_t core, uint32_t bank, uint64_t dte_addr) "core=%
 rockchip_iommu_command(uint32_t core, uint32_t bank, uint64_t command) "core=%u bank=%u command=%" PRIu64
 rockchip_iommu_zap_one_line(uint32_t core, uint32_t bank, uint64_t iova) "core=%u bank=%u iova=0x%08" PRIx64
 rockchip_iommu_int_mask(uint32_t core, uint32_t bank, uint64_t mask, uint32_t status) "core=%u bank=%u mask=0x%08" PRIx64 " status=0x%08x"
+
+# ps2_sio2.c
+ps2_sio2_read(uint64_t addr, uint32_t value) "addr 0x%02" PRIx64 " value 0x%08" PRIx32
+ps2_sio2_write(uint64_t addr, uint32_t value) "addr 0x%02" PRIx64 " value 0x%08" PRIx32
+ps2_sio2_command(uint32_t pos, uint8_t mode, uint32_t len, uint32_t recv1) "command %u mode 0x%02x with %u bytes, RECV1 0x%05x"
+ps2_sio2_dma(int ch, uint32_t madr, uint64_t len) "IOP DMA channel %d at 0x%06x, %" PRIu64 " bytes"
+
+# ps2_cdvd.c
+ps2_cdvd_read(uint64_t addr, uint8_t value) "addr 0x%02" PRIx64 " value 0x%02x"
+ps2_cdvd_write(uint64_t addr, uint64_t value) "addr 0x%02" PRIx64 " value 0x%02" PRIx64
+ps2_cdvd_ncmd(uint8_t cmd, uint32_t params, uint8_t error) "N-command 0x%02x with %u parameters, error 0x%02x"
+ps2_cdvd_scmd(uint8_t cmd, uint32_t params, uint32_t results) "S-command 0x%02x with %u parameters, %u result bytes"
+ps2_cdvd_irq(uint8_t stat) "interrupt status 0x%02x"
+
+# ps2_dev9.c
+ps2_dev9_read(uint64_t addr, uint16_t value) "addr 0x%02" PRIx64 " value 0x%04x"
+ps2_dev9_write(uint64_t addr, uint64_t value) "addr 0x%02" PRIx64 " value 0x%04" PRIx64
+ps2_speed_read(uint64_t addr, uint16_t value) "addr 0x%02" PRIx64 " value 0x%04x"
+ps2_speed_write(uint64_t addr, uint64_t value) "addr 0x%02" PRIx64 " value 0x%04" PRIx64
+
+# ps2_iop_ssbus.c
+ps2_iop_ssbus_read(const char *bank, uint64_t addr, uint32_t value) "%s addr 0x%02" PRIx64 " value 0x%08" PRIx32
+ps2_iop_ssbus_write(const char *bank, uint64_t addr, uint32_t value) "%s addr 0x%02" PRIx64 " value 0x%08" PRIx32
+ps2_iop_ssbus_sbus_irq(uint32_t icfg) "icfg 0x%08" PRIx32
+
+# ps2_mch.c
+ps2_mch_reset(void) ""
+ps2_mch_ricm_write(uint32_t value, uint32_t sdevid) "value 0x%08" PRIx32 " sdevid %" PRIu32
+ps2_mch_drd_write(uint32_t value) "value 0x%08" PRIx32
+ps2_mch_read(uint32_t addr, uint32_t value, uint32_t sdevid) "addr 0x%02" PRIx32 " value 0x%08" PRIx32 " sdevid %" PRIu32
+
+# ps2_sif.c
+ps2_sif_read(uint64_t addr, uint32_t value) "addr 0x%02" PRIx64 " value 0x%08" PRIx32
+ps2_sif_write(uint64_t addr, uint64_t value) "addr 0x%02" PRIx64 " value 0x%08" PRIx64
+ps2_sif_iop_reg_read(uint64_t addr, uint32_t value) "addr 0x%02" PRIx64 " value 0x%08" PRIx32
+ps2_sif_iop_reg_write(uint64_t addr, uint64_t value) "addr 0x%02" PRIx64 " value 0x%08" PRIx64
+ps2_sif0_tag(uint32_t tadr, uint32_t addr, uint32_t words, bool end) "tadr 0x%06" PRIx32 " addr 0x%06" PRIx32 " words %" PRIu32 " end %d"
+ps2_sif1_tag(uint32_t addr, uint32_t words, bool end) "addr 0x%06" PRIx32 " words %" PRIu32 " end %d"
+ps2_sif_runaway(int ch) "SIF%d chain exceeded step limit"

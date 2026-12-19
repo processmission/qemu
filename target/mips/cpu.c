@@ -31,6 +31,7 @@
 #include "hw/core/qdev-properties.h"
 #include "hw/core/qdev-clock.h"
 #include "fpu_helper.h"
+#include "hw/mips/r5900_cop2.h"
 #ifndef CONFIG_USER_ONLY
 #include "semihosting/semihost.h"
 #endif
@@ -304,7 +305,11 @@ static void mips_cpu_reset_hold(Object *obj, ResetType type)
     }
 
 #if defined(CONFIG_USER_ONLY)
-    env->CP0_Status = (MIPS_HFLAG_UM << CP0St_KSU);
+    if (mips_cp0_has_kuie_stack(env)) {
+        env->CP0_Status = 1 << CP0St_KUc;
+    } else {
+        env->CP0_Status = (MIPS_HFLAG_UM << CP0St_KSU);
+    }
 # ifdef TARGET_MIPS64
     /* Enable 64-bit register mode.  */
     env->CP0_Status |= (1 << CP0St_PX);
@@ -357,7 +362,11 @@ static void mips_cpu_reset_hold(Object *obj, ResetType type)
     }
     env->CP0_EntryHi_ASID_mask = (env->CP0_Config5 & (1 << CP0C5_MI)) ?
             0x0 : (env->CP0_Config4 & (1 << CP0C4_AE)) ? 0x3ff : 0xff;
-    env->CP0_Status = (1 << CP0St_BEV) | (1 << CP0St_ERL);
+    if (mips_cp0_has_kuie_stack(env)) {
+        env->CP0_Status = 1 << CP0St_BEV;
+    } else {
+        env->CP0_Status = (1 << CP0St_BEV) | (1 << CP0St_ERL);
+    }
     if (env->insn_flags & INSN_LOONGSON2F) {
         /* Loongson-2F has those bits hardcoded to 1 */
         env->CP0_Status |= (1 << CP0St_KX) | (1 << CP0St_SX) |
@@ -574,6 +583,15 @@ static void mips_cpu_unrealizefn(DeviceState *dev)
     mcc->parent_unrealize(dev);
 }
 
+#ifndef CONFIG_USER_ONLY
+static void tx79_set_cpcond0(void *opaque, int n, int level)
+{
+    MIPSCPU *cpu = opaque;
+
+    qatomic_set(&cpu->env.tx79_cpcond0, !!level);
+}
+#endif
+
 static void mips_cpu_initfn(Object *obj)
 {
     MIPSCPU *cpu = MIPS_CPU(obj);
@@ -584,6 +602,14 @@ static void mips_cpu_initfn(Object *obj)
     cpu->count_div = clock_new(OBJECT(obj), "clk-div-count");
     cpu->count_clock = clock_new(OBJECT(obj), "clk-count");
     env->cpu_model = mcc->cpu_def;
+#ifndef CONFIG_USER_ONLY
+    if (mcc->cpu_def->insn_flags & INSN_R5900) {
+        /* Weak link: the SoC owns both the CPU and the embedded VU0. */
+        object_property_add_link(obj, "cop2", TYPE_R5900_COP2, &cpu->cop2,
+                                 qdev_prop_allow_set_link_before_realize, 0);
+        qdev_init_gpio_in_named(DEVICE(obj), tx79_set_cpcond0, "cpcond0", 1);
+    }
+#endif
 }
 
 static char *mips_cpu_type_name(const char *cpu_model)
@@ -614,6 +640,7 @@ static const struct SysemuCPUOps mips_sysemu_ops = {
 
 static const Property mips_cpu_properties[] = {
     DEFINE_PROP_BOOL("big-endian", MIPSCPU, is_big_endian, TARGET_BIG_ENDIAN),
+    DEFINE_PROP_UINT64("scratchpad-base", MIPSCPU, scratchpad_base, UINT64_MAX),
 };
 
 #ifdef CONFIG_TCG
@@ -738,11 +765,22 @@ static void mips_register_cpudef_type(const struct mips_def_t *def)
     g_free(typename);
 }
 
+#ifndef CONFIG_USER_ONLY
+static const TypeInfo r5900_cop2_info = {
+    .name = TYPE_R5900_COP2,
+    .parent = TYPE_INTERFACE,
+    .class_size = sizeof(R5900Cop2Class),
+};
+#endif
+
 static void mips_cpu_register_types(void)
 {
     int i;
 
     type_register_static(&mips_cpu_type_info);
+#ifndef CONFIG_USER_ONLY
+    type_register_static(&r5900_cop2_info);
+#endif
     for (i = 0; i < mips_defs_number; i++) {
         mips_register_cpudef_type(&mips_defs[i]);
     }

@@ -365,6 +365,7 @@ S: Odd Fixes
 F: target/mips/
 F: disas/*mips.c
 F: docs/system/cpu-models-mips.rst.inc
+F: tests/qtest/r3000a-test.c
 F: tests/tcg/mips*/
 
 OpenRISC TCG CPUs
@@ -1730,6 +1731,62 @@ F: hw/core/loader-fit.c
 F: hw/mips/boston.c
 F: hw/pci-host/xilinx-pcie.c
 F: include/hw/pci-host/xilinx-pcie.h
+
+PlayStation 2
+M: Mig Yang <temashking@foxmail.com>
+S: Odd Fixes
+F: hw/audio/ps2_spu2.c
+F: hw/char/ps2_sio.c
+F: hw/display/ps2_dve.c
+F: hw/display/ps2_gs.c
+F: hw/display/ps2_vif.c
+F: hw/display/ps2_vu.c
+F: hw/display/ps2_vu0.c
+F: hw/display/ps2_vu1.c
+F: hw/dma/ps2_dmac.c
+F: hw/dma/ps2_iop_dma.c
+F: hw/intc/ps2_intc.c
+F: hw/intc/ps2_iop_intc.c
+F: hw/mips/ps2.c
+F: hw/mips/ps2_ee.c
+F: hw/mips/ps2_iop.c
+F: hw/misc/ps2_cdvd.c
+F: hw/misc/ps2_dev9.c
+F: hw/misc/ps2_iop_ssbus.c
+F: hw/misc/ps2_mch.c
+F: hw/misc/ps2_sif.c
+F: hw/misc/ps2_sio2.c
+F: hw/timer/ps2_iop_rcnt.c
+F: hw/timer/ps2_timer.c
+F: include/hw/audio/ps2_spu2.h
+F: include/hw/char/ps2_sio.h
+F: include/hw/display/ps2_dve.h
+F: include/hw/display/ps2_gs.h
+F: include/hw/display/ps2_vif.h
+F: include/hw/display/ps2_vu.h
+F: include/hw/display/ps2_vu0.h
+F: include/hw/display/ps2_vu1.h
+F: include/hw/dma/ps2_dmac.h
+F: include/hw/dma/ps2_iop_dma.h
+F: include/hw/intc/ps2_intc.h
+F: include/hw/intc/ps2_iop_intc.h
+F: include/hw/mips/ps2_ee.h
+F: include/hw/mips/ps2_iop.h
+F: include/hw/mips/r5900_cop2.h
+F: include/hw/misc/ps2_cdvd.h
+F: include/hw/misc/ps2_dev9.h
+F: include/hw/misc/ps2_iop_ssbus.h
+F: include/hw/misc/ps2_mch.h
+F: include/hw/misc/ps2_sif.h
+F: include/hw/misc/ps2_sio2.h
+F: include/hw/timer/ps2_iop_rcnt.h
+F: include/hw/timer/ps2_timer.h
+F: pc-bios/ps2-lite-bios.bin
+F: pc-bios/ps2-lite-bios/
+F: target/mips/tcg/system/r5900_cop2_helper.c
+F: target/mips/tcg/system/tx79*
+F: target/mips/tcg/tx79*
+F: tests/qtest/ps2-test.c
 
 OpenRISC Machines
 -----------------

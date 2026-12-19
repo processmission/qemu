@@ -34,6 +34,10 @@ across all desired hosts.
 ``4Kc``, ``4Km``, ``4KEcR1``, ``4KEmR1``, ``4KEc``, ``4KEm``
     MIPS32 Processor (4K, 1999)
 
+``R3000A``
+    MIPS I Processor (R3000A, 1988) without an FPU or a TLB, as in the
+    PlayStation 2 I/O processor
+
 
 Supported CPU models for MIPS64 hosts
 ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
@@ -74,6 +78,11 @@ across all desired hosts.
 
 ``VR5432``
     MIPS64 Processor (VR, 1998)
+
+``R5900``
+    Toshiba TX79 / Emotion Engine MIPS III Processor (R5900, 1999) with
+    128-bit multimedia instructions, single-precision FPU, and COP2
+    interface, as in the PlayStation 2
 
 ``R4000``
     MIPS64 Processor (MIPS III, 1991)

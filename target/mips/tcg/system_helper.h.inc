@@ -171,10 +171,32 @@ DEF_HELPER_3(ginvt, void, env, tl, i32)
 /* Special */
 DEF_HELPER_1(di, tl, env)
 DEF_HELPER_1(ei, tl, env)
+DEF_HELPER_FLAGS_2(tx79_eidi, TCG_CALL_NO_WG, void, env, i32)
 DEF_HELPER_1(eret, void, env)
 DEF_HELPER_1(eretnc, void, env)
 DEF_HELPER_1(deret, void, env)
+DEF_HELPER_1(rfe, void, env)
 DEF_HELPER_3(cache, void, env, tl, i32)
+
+/* R5900 coprocessor 2 */
+DEF_HELPER_1(r5900_cop2_check, void, env)
+DEF_HELPER_2(r5900_vf_read, i64, env, i32)
+DEF_HELPER_4(r5900_vf_write, void, env, i32, i64, i64)
+DEF_HELPER_2(r5900_cfc2, i32, env, i32)
+DEF_HELPER_3(r5900_ctc2, void, env, i32, i32)
+DEF_HELPER_2(r5900_cop2_macro, void, env, i32)
+
+/* TX79 FPU */
+DEF_HELPER_3(tx79_add_s, i32, env, i32, i32)
+DEF_HELPER_3(tx79_sub_s, i32, env, i32, i32)
+DEF_HELPER_3(tx79_mul_s, i32, env, i32, i32)
+DEF_HELPER_3(tx79_div_s, i32, env, i32, i32)
+DEF_HELPER_2(tx79_sqrt_s, i32, env, i32)
+DEF_HELPER_3(tx79_rsqrt_s, i32, env, i32, i32)
+DEF_HELPER_4(tx79_madd_s, i32, env, i32, i32, i32)
+DEF_HELPER_4(tx79_c_s, void, env, i32, i32, i32)
+DEF_HELPER_FLAGS_1(tx79_cvt_s_w, TCG_CALL_NO_RWG_SE, i32, i32)
+DEF_HELPER_FLAGS_1(tx79_cvt_w_s, TCG_CALL_NO_RWG_SE, i32, i32)
 
 #ifdef TARGET_MIPS64
 /* Longson CSR */

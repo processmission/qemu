@@ -174,11 +174,13 @@ qtests_microblaze = ['boot-serial-test'] + \
 qtests_mips = \
   qtests_filter + \
   (config_all_devices.has_key('CONFIG_ISA_TESTDEV') ? ['endianness-test'] : []) +            \
-  (config_all_devices.has_key('CONFIG_VGA') ? ['display-vga-test'] : [])
+  (config_all_devices.has_key('CONFIG_VGA') ? ['display-vga-test'] : []) +                    \
+  (config_all_devices.has_key('CONFIG_MALTA') ? ['r3000a-test'] : [])
 
 qtests_mipsel = qtests_mips
 qtests_mips64 = qtests_mips
-qtests_mips64el = qtests_mips
+qtests_mips64el = qtests_mips + \
+  (config_all_devices.has_key('CONFIG_PLAYSTATION2') ? ['ps2-test'] : [])
 
 qtests_ppc = \
   qtests_filter + \
