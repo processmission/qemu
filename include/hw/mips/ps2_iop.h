@@ -16,6 +16,7 @@
 #include "hw/dma/ps2_iop_dma.h"
 #include "hw/intc/ps2_iop_intc.h"
 #include "hw/misc/ps2_iop_ssbus.h"
+#include "hw/misc/ps2_sio2.h"
 #include "hw/timer/ps2_iop_rcnt.h"
 #include "target/mips/cpu.h"
 #include "qom/object.h"
@@ -39,6 +40,7 @@ struct PS2IOPState {
     PS2IOPDMAState dma;
     PS2IOPRcntState rcnt;
     PS2IOPSSBusState ssbus;
+    PS2SIO2State sio2;
 
     MemoryRegion *memory;
 };

@@ -503,3 +503,8 @@ config PS2_IOP_SSBUS
 config PS2_CDVD
     bool
     select REGISTER
+
+config PS2_SIO2
+    bool
+    select REGISTER
+    select PS2_IOP_DMA
