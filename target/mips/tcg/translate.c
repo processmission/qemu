@@ -5121,12 +5121,61 @@ static inline void gen_mfc0_unimplemented(DisasContext *ctx, TCGv arg)
     }
 }
 
+/*
+ * MIPS I CP0: BadVAddr, Status, Cause, EPC and PRId match later CPUs;
+ * registers 3, 5, 7, 9 and 11 hold R3000-series breakpoint registers.
+ * Returns false for registers handled by the common code.
+ */
+static bool gen_cp0_mips1(DisasContext *ctx, TCGv arg, int reg, bool mtc0)
+{
+    static const struct {
+        const char *name;
+        size_t offset;
+    } regs[32] = {
+        [CP0_REGISTER_03] = { "BPC", offsetof(CPUMIPSState, CP0_BPC) },
+        [CP0_REGISTER_05] = { "BDA", offsetof(CPUMIPSState, CP0_BDA) },
+        [CP0_REGISTER_07] = { "DCIC", offsetof(CPUMIPSState, CP0_DCIC) },
+        [CP0_REGISTER_09] = { "BDAM", offsetof(CPUMIPSState, CP0_BDAM) },
+        [CP0_REGISTER_11] = { "BPCM", offsetof(CPUMIPSState, CP0_BPCM) },
+    };
+    const char *op = mtc0 ? "mtc0" : "mfc0";
+
+    if (!ctx->cp0_kuie_stack) {
+        return false;
+    }
+    switch (reg) {
+    case CP0_REGISTER_08:
+    case CP0_REGISTER_12:
+    case CP0_REGISTER_13:
+    case CP0_REGISTER_14:
+    case CP0_REGISTER_15:
+        return false;
+    }
+    if (!regs[reg].name) {
+        qemu_log_mask(LOG_UNIMP, "%s MIPS I (reg %d)\n", op, reg);
+        if (!mtc0) {
+            gen_mfc0_unimplemented(ctx, arg);
+        }
+    } else {
+        if (mtc0) {
+            gen_mtc0_store32(arg, regs[reg].offset);
+        } else {
+            gen_mfc0_load32(arg, regs[reg].offset);
+        }
+        trace_mips_translate_c0(op, regs[reg].name, reg, 0);
+    }
+    return true;
+}
+
 static void gen_mfc0(DisasContext *ctx, TCGv arg, int reg, int sel)
 {
     const char *register_name = "invalid";
 
     if (sel != 0) {
         check_insn(ctx, ISA_MIPS_R1);
+    }
+    if (gen_cp0_mips1(ctx, arg, reg, false)) {
+        return;
     }
 
     switch (reg) {
@@ -5882,6 +5931,9 @@ static void gen_mtc0(DisasContext *ctx, TCGv arg, int reg, int sel)
 
     if (sel != 0) {
         check_insn(ctx, ISA_MIPS_R1);
+    }
+    if (gen_cp0_mips1(ctx, arg, reg, true)) {
+        return;
     }
 
     icount = translator_io_start(&ctx->base);
@@ -8656,6 +8708,16 @@ static void gen_cp0(CPUMIPSState *env, DisasContext *ctx, uint32_t opc,
             }
             ctx->base.is_jmp = DISAS_EXIT;
         }
+        break;
+    case OPC_RFE:
+        opn = "rfe";
+        if (!ctx->cp0_kuie_stack) {
+            goto die;
+        }
+        save_cpu_state(ctx, 1);
+        gen_helper_rfe(tcg_env);
+        gen_save_pc(ctx->base.pc_next + 4);
+        ctx->base.is_jmp = DISAS_EXIT;
         break;
     case OPC_DERET:
         opn = "deret";
@@ -15117,6 +15179,7 @@ static void mips_tr_init_disas_context(DisasContextBase *dcbase, CPUState *cs)
     ctx->page_start = ctx->base.pc_first & TARGET_PAGE_MASK;
     ctx->saved_pc = -1;
     ctx->insn_flags = env->insn_flags;
+    ctx->cp0_kuie_stack = mips_cp0_has_kuie_stack(env);
     ctx->CP0_Config0 = env->CP0_Config0;
     ctx->CP0_Config1 = env->CP0_Config1;
     ctx->CP0_Config2 = env->CP0_Config2;

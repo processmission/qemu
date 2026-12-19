@@ -23,6 +23,7 @@
 #include "cpu.h"
 #include "internal.h"
 #include "exec/cputlb.h"
+#include "exec/tlb-flags.h"
 #include "exec/page-protection.h"
 #include "exec/target_page.h"
 #include "accel/tcg/cpu-ldst.h"
@@ -449,10 +450,25 @@ static void no_mmu_init(CPUMIPSState *env, const mips_def_t *def)
     env->tlb->map_address = &no_mmu_map_address;
 }
 
+/* R3000-style MMU without a TLB: KUSEG and KSEG2 are identity-mapped. */
+static int r3000_map_address(CPUMIPSState *env, hwaddr *physical, int *prot,
+                             target_ulong address, MMUAccessType access_type)
+{
+    *physical = (uint32_t)address;
+    *prot = PAGE_READ | PAGE_WRITE | PAGE_EXEC;
+    return TLBRET_MATCH;
+}
+
 static void fixed_mmu_init(CPUMIPSState *env, const mips_def_t *def)
 {
     env->tlb->nb_tlb = 1;
     env->tlb->map_address = &fixed_mmu_map_address;
+}
+
+static void r3000_mmu_init(CPUMIPSState *env, const mips_def_t *def)
+{
+    env->tlb->nb_tlb = 1;
+    env->tlb->map_address = &r3000_map_address;
 }
 
 static void r4k_mmu_init(CPUMIPSState *env, const mips_def_t *def)
@@ -482,6 +498,8 @@ void mmu_init(CPUMIPSState *env, const mips_def_t *def)
         fixed_mmu_init(env, def);
         break;
     case MMU_TYPE_R3000:
+        r3000_mmu_init(env, def);
+        break;
     case MMU_TYPE_R6000:
     case MMU_TYPE_R8000:
     default:
@@ -906,6 +924,26 @@ refill:
 }
 #endif
 
+/*
+ * With Status.IsC set, MIPS I stores to RAM and ROM only reach the data
+ * cache and are dropped via TLB_DISCARD_WRITE; stores to devices go through.
+ */
+static bool mips_store_isolated(CPUState *cs, hwaddr physical)
+{
+    CPUMIPSState *env = cpu_env(cs);
+    MemoryRegion *mr;
+    hwaddr xlat, len = 1;
+
+    if (!mips_cp0_has_kuie_stack(env) ||
+        !(env->CP0_Status & (1 << CP0St_IsC))) {
+        return false;
+    }
+    RCU_READ_LOCK_GUARD();
+    mr = address_space_translate(cs->as, physical, &xlat, &len, false,
+                                 MEMTXATTRS_UNSPECIFIED);
+    return memory_region_is_ram(mr) || memory_region_is_romd(mr);
+}
+
 bool mips_cpu_tlb_fill(CPUState *cs, vaddr address, int size,
                        MMUAccessType access_type, int mmu_idx,
                        bool probe, uintptr_t retaddr)
@@ -932,9 +970,22 @@ bool mips_cpu_tlb_fill(CPUState *cs, vaddr address, int size,
         break;
     }
     if (ret == TLBRET_MATCH) {
-        tlb_set_page(cs, address & TARGET_PAGE_MASK,
-                     physical & TARGET_PAGE_MASK, prot,
-                     mmu_idx, TARGET_PAGE_SIZE);
+        CPUTLBEntryFull full = {
+            .phys_addr = physical & TARGET_PAGE_MASK,
+            .attrs = MEMTXATTRS_UNSPECIFIED,
+            .prot = prot,
+            .lg_page_size = TARGET_PAGE_BITS,
+        };
+
+        if (mips_store_isolated(cs, physical & TARGET_PAGE_MASK)) {
+            if (access_type == MMU_DATA_STORE) {
+                full.prot = PAGE_WRITE;
+                full.tlb_fill_flags = TLB_DISCARD_WRITE;
+            } else {
+                full.prot &= ~PAGE_WRITE;
+            }
+        }
+        tlb_set_page_full(cs, mmu_idx, address & TARGET_PAGE_MASK, &full);
         return true;
     }
 #if !defined(TARGET_MIPS64)
@@ -1034,6 +1085,29 @@ static inline void set_badinstr_registers(CPUMIPSState *env)
         (env->hflags & MIPS_HFLAG_BMASK)) {
         env->CP0_BadInstrP = cpu_ldl_code_mmu(env, env->active_tc.PC - 4, oi, 0);
     }
+}
+
+/* MIPS I exception entry: push the KU/IE stack, no EXL. */
+static void mips_kuie_enter_exception(CPUMIPSState *env, int cause)
+{
+    env->CP0_EPC = exception_resume_pc(env);
+    if (env->hflags & MIPS_HFLAG_BMASK) {
+        env->CP0_Cause |= (1U << CP0Ca_BD);
+    } else {
+        env->CP0_Cause &= ~(1U << CP0Ca_BD);
+    }
+    env->hflags &= ~MIPS_HFLAG_BMASK;
+    env->CP0_Status = (env->CP0_Status & ~CP0St_KUIE_MASK) |
+                      ((env->CP0_Status << CP0St_KUIE_SHIFT) &
+                       CP0St_KUIE_PUSH_MASK);
+    compute_hflags(env);
+    if (env->CP0_Status & (1 << CP0St_BEV)) {
+        env->active_tc.PC = env->exception_base + 0x180;
+    } else {
+        env->active_tc.PC = KSEG0_BASE + 0x80;
+    }
+    env->CP0_Cause = (env->CP0_Cause & ~(0x1f << CP0Ca_EC)) |
+                     (cause << CP0Ca_EC);
 }
 
 void mips_cpu_do_interrupt(CPUState *cs)
@@ -1299,6 +1373,10 @@ void mips_cpu_do_interrupt(CPUState *cs)
         cause = 30;
         offset = 0x100;
  set_EPC:
+        if (mips_cp0_has_kuie_stack(env)) {
+            mips_kuie_enter_exception(env, cause);
+            break;
+        }
         if (!(env->CP0_Status & (1 << CP0St_EXL))) {
             env->CP0_EPC = exception_resume_pc(env);
             if (update_badinstr) {

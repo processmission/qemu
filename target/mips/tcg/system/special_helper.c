@@ -127,6 +127,15 @@ void helper_eretnc(CPUMIPSState *env)
     exception_return(env);
 }
 
+/* MIPS I RFE: pop the KU/IE stack; KUo and IEo stay. */
+void helper_rfe(CPUMIPSState *env)
+{
+    env->CP0_Status = (env->CP0_Status & ~CP0St_KUIE_POP_MASK) |
+                      ((env->CP0_Status >> CP0St_KUIE_SHIFT) &
+                       CP0St_KUIE_POP_MASK);
+    compute_hflags(env);
+}
+
 void helper_deret(CPUMIPSState *env)
 {
     debug_pre_eret(env);

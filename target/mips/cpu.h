@@ -818,6 +818,16 @@ typedef struct CPUArchState {
 #define CP0St_TS    21
 #define CP0St_SR    20
 #define CP0St_NMI   19
+/*
+ * MIPS I: Status.IsC (bit 16, shared with TX79 EIE) and Status.KUc
+ * (bit 1, shared with MIPS II+ EXL), plus the 6-bit KU/IE stack.
+ */
+#define CP0St_IsC        16
+#define CP0St_KUc        1
+#define CP0St_KUIE_MASK      0x3f
+#define CP0St_KUIE_PUSH_MASK 0x3c
+#define CP0St_KUIE_POP_MASK  0x0f
+#define CP0St_KUIE_SHIFT     2
 #define CP0St_IM    8
 #define CP0St_KX    7
 #define CP0St_SX    6
@@ -1109,6 +1119,15 @@ typedef struct CPUArchState {
  */
     int32_t CP0_DESAVE;
     target_ulong CP0_KScratch[MIPS_KSCRATCH_NUM];
+/*
+ * MIPS I implementation (R3000 series) CP0 Registers 3, 5, 7, 9 and 11:
+ * breakpoint registers
+ */
+    int32_t CP0_BPC;
+    int32_t CP0_BDA;
+    int32_t CP0_DCIC;
+    int32_t CP0_BDAM;
+    int32_t CP0_BPCM;
 /*
  * Loongson CSR CPUCFG registers
  */
