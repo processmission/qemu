@@ -349,8 +349,23 @@
 #define ROM1_BASE       0x1e000000
 #define ROM2_BASE       0x1e400000
 #define RESET_PC        "pc=0xffffffffbfc00000"
+#define KERNEL_PC       "pc=0xffffffff80100000"
 
 #define ROM_SIZE        0x400000
+/*
+ * The lite BIOS that starts an ELF kernel, and its header.
+ * Keep in sync with pc-bios/ps2-lite-bios/lite-bios.h and hw/mips/ps2.c.
+ */
+#define LITE_BIOS_SIZE  0x8000
+#define LITE_BIOS_RESET 0x401a7800  /* mfc0 k0, $15 */
+#define LITE_BIOS_MAGIC 0x4c325350  /* "PS2L" */
+#define LITE_BIOS_HDR   0x40
+#define LITE_BIOS_ENTRY 0x48
+#define LITE_BIOS_IOP   0x2000
+#define LITE_BIOS_FREE  0x1000      /* unused, between the EE and IOP code */
+#define LITE_BIOS_GO    0x100
+#define LITE_BIOS_COUNT 0x104
+#define LITE_BIOS_RAM   0x200000    /* the IOP kernel runs from IOP RAM */
 #define BIOS_TEST_SIZE  0x1000
 #define ROMDIR_OFFSET   0x40
 #define BIOS_RESET_CODE 0x3c1a8000
@@ -615,6 +630,20 @@ static void assert_reset_pc(QTestState *qts)
     g_assert_nonnull(strstr(regs, RESET_PC));
 }
 
+/* CPU 0 is the EE, CPU 1 the IOP. */
+static uint64_t cpu_pc(QTestState *qts, int cpu)
+{
+    g_autofree char *regs = qtest_hmp(qts, "info registers %d", cpu);
+    const char *pc = strstr(regs, "pc=0x");
+    const char *end;
+    uint64_t value;
+
+    g_assert_nonnull(pc);
+    g_assert_cmpint(qemu_strtou64(pc + strlen("pc="), &end, 16, &value), ==,
+                    0);
+    return value;
+}
+
 /* QEMU has read the -kernel file once it runs. */
 static void put_words(uint8_t *p, const uint32_t *w, size_t n)
 {
@@ -771,15 +800,97 @@ static void test_memory_map(void)
     qtest_quit(qts);
 }
 
+/* Find a file of a ROM through its ROMDIR, as Linux does. */
+static const uint8_t *rom_file(const uint8_t *rom, size_t size,
+                               const char *name, uint32_t *file_size)
+{
+    const uint8_t *dir = memmem(rom, size, "RESET", sizeof("RESET"));
+    uint32_t offset = 0;
+
+    g_assert_nonnull(dir);
+    /* RESET, the file at offset 0, ends where ROMDIR starts. */
+    g_assert_cmpuint(ROUND_UP(ldl_le_p(dir + 12), 16), ==, dir - rom);
+    for (const uint8_t *e = dir;; e += 16) {
+        g_assert_cmpuint(e + 16 - rom, <=, size);
+        if (!e[0]) {
+            break;
+        }
+        if (!strcmp((const char *)e, name)) {
+            *file_size = ldl_le_p(e + 12);
+            g_assert_cmpuint(offset + *file_size, <=, size);
+            return rom + offset;
+        }
+        offset += ROUND_UP(ldl_le_p(e + 12), 16);
+    }
+    return NULL;
+}
+
+/* The version of a library that an IRX object exports in .text, or 0 */
+static uint32_t irx_export(const uint8_t *irx, const char *lib)
+{
+    const uint8_t *shdr = irx + ldl_le_p(irx + 0x20);
+    const uint8_t *strtab = irx + ldl_le_p(shdr + 3 * 40 + 16);
+
+    g_assert(!memcmp(irx, ELFMAG, SELFMAG));
+    g_assert_cmphex(lduw_le_p(irx + 0x10), ==, 0xff80);
+    g_assert_cmphex(ldl_le_p(shdr + 40 + 4), ==, 0x70000080);
+    g_assert_cmpstr((const char *)strtab + ldl_le_p(shdr + 2 * 40), ==,
+                    ".text");
+    for (uint32_t i = 0; i < ldl_le_p(shdr + 2 * 40 + 20); i += 4) {
+        const uint8_t *p = irx + ldl_le_p(shdr + 2 * 40 + 16) + i;
+
+        if (ldl_le_p(p) == 0x41c00000 && !strncmp((const char *)p + 12, lib,
+                                                  8)) {
+            return ldl_le_p(p + 8);
+        }
+    }
+    return 0;
+}
+
 static void test_rom(void)
 {
     QTestState *qts = ps2_start();
+    static const struct {
+        const char *name;
+        uint32_t version;
+    } libs[] = {
+        { "loadcore", 0x0101 }, { "intrman", 0x0102 }, { "sifman", 0x0101 },
+        { "sifcmd", 0x0101 }, { "thbase", 0x0101 }, { "thsemap", 0x0101 },
+    };
+    uint8_t rom[LITE_BIOS_SIZE];
+    const uint8_t *file;
+    uint32_t size;
 
-    /* The kernel is in RAM; ROM0 holds the code that starts it. */
+    /* The kernel is in RAM; ROM0 holds the lite BIOS and its entry. */
     g_assert_cmphex(qtest_readl(qts, RAM_KERNEL), ==, kernel_code[0]);
-    g_assert_cmphex(qtest_readl(qts, ROM0_BASE), ==, 0x401a7800);
+    g_assert_cmphex(qtest_readl(qts, ROM0_BASE), ==, LITE_BIOS_RESET);
+    g_assert_cmphex(qtest_readl(qts, ROM0_BASE + LITE_BIOS_HDR), ==,
+                    LITE_BIOS_MAGIC);
+    g_assert_cmphex(qtest_readl(qts, ROM0_BASE + LITE_BIOS_ENTRY), ==,
+                    KSEG0_KERNEL);
     qtest_writel(qts, ROM0_BASE, 0);
-    g_assert_cmphex(qtest_readl(qts, ROM0_BASE), ==, 0x401a7800);
+    g_assert_cmphex(qtest_readl(qts, ROM0_BASE), ==, LITE_BIOS_RESET);
+
+    /* Its ROMDIR has the files that Linux reads. */
+    qtest_memread(qts, ROM0_BASE, rom, sizeof(rom));
+    file = rom_file(rom, sizeof(rom), "ROMDIR", &size);
+    g_assert_nonnull(file);
+    g_assert_cmpuint(size % 16, ==, 0);
+    g_assert(buffer_is_zero(file + size - 16, 16));
+    g_assert_null(rom_file(rom, sizeof(rom), "OSDSYS", &size));
+    file = rom_file(rom, sizeof(rom), "ROMVER", &size);
+    g_assert_nonnull(file);
+    g_assert_cmpstr((const char *)file, ==, "0230EC20040614\n");
+    g_assert_nonnull(rom_file(rom, sizeof(rom), "EXTINFO", &size));
+    file = rom_file(rom, sizeof(rom), "IOPKERN", &size);
+    g_assert_nonnull(file);
+    for (int i = 0; i < ARRAY_SIZE(libs); i++) {
+        g_assert_cmphex(irx_export(file, libs[i].name), ==, libs[i].version);
+    }
+    g_assert_cmphex(irx_export(file, "sysclib"), ==, 0);
+    file = rom_file(rom, sizeof(rom), "ADDDRV", &size);
+    g_assert_nonnull(file);
+    g_assert_cmphex(irx_export(file, "loadcore"), ==, 0);
 
     /* Without a DVD player or font ROM image, ROM1 and ROM2 are empty. */
     g_assert_cmphex(qtest_readl(qts, ROM1_BASE), ==, 0);
@@ -2971,8 +3082,8 @@ static void test_boot_none(void)
  * QEMU refuses to start this machine with these arguments.  If it started,
  * its monitor would read "quit" and QEMU would exit 0.
  */
-static void assert_fails_args(const char *extra, const char *image,
-                              const char *msg)
+static void assert_fails_machine(const char *machine, const char *extra,
+                                 const char *image, const char *msg)
 {
     char *quit = write_tmp("quit\n", 5);
     g_autofree char *chardev = g_strdup_printf(
@@ -2986,7 +3097,7 @@ static void assert_fails_args(const char *extra, const char *image,
 
     g_ptr_array_add(argv, (char *)qtest_qemu_binary(NULL));
     g_ptr_array_add(argv, (char *)"-M");
-    g_ptr_array_add(argv, (char *)"ps2");
+    g_ptr_array_add(argv, (char *)machine);
     if (extra) {
         parts = g_strsplit(extra, " ", -1);
         for (int i = 0; parts[i]; i++) {
@@ -3015,6 +3126,166 @@ static void assert_fails_args(const char *extra, const char *image,
     g_assert_true(ok);
     g_assert_false(g_spawn_check_exit_status(status, NULL));
     g_assert_nonnull(strstr(err, msg));
+}
+
+static void assert_fails_args(const char *extra, const char *image,
+                              const char *msg)
+{
+    assert_fails_machine("ps2", extra, image, msg);
+}
+
+/* Wait for the EE to reach the kernel entry. */
+static void wait_kernel(QTestState *qts)
+{
+    gint64 end = g_get_monotonic_time() + PRID_TIMEOUT_US;
+
+    for (;;) {
+        g_autofree char *regs = qtest_hmp(qts, "info registers 0");
+
+        if (strstr(regs, KERNEL_PC)) {
+            break;
+        }
+        g_assert_cmpint(g_get_monotonic_time(), <=, end);
+        g_usleep(10 * 1000);
+    }
+}
+
+/*
+ * The IOP kernel of the lite BIOS boots the SIF from IOP RAM, then the EE
+ * starts Linux.
+ */
+static void test_boot_elf(void)
+{
+    QTestState *qts = ps2_boot_args(make_kernel(kernel_code,
+                                                ARRAY_SIZE(kernel_code)),
+                                    "-accel tcg");
+
+    wait_kernel(qts);
+    g_assert_cmphex(qtest_readl(qts, EE_SIF_SMFLAG), ==, SMFLAG_IOP_UP);
+    /* The IOP kernel of the lite BIOS runs from IOP RAM. */
+    g_assert_cmphex(cpu_pc(qts, 1), <, LITE_BIOS_RAM);
+    qtest_quit(qts);
+}
+
+/* The lite BIOS that QEMU loads for an ELF kernel. */
+static uint8_t *lite_bios(void)
+{
+    QTestState *qts = ps2_start();
+    uint8_t *rom = g_malloc(LITE_BIOS_SIZE);
+
+    qtest_memread(qts, ROM0_BASE, rom, LITE_BIOS_SIZE);
+    qtest_quit(qts);
+    return rom;
+}
+
+/* The IOP entry jumps to code that runs in the unused space of RESET. */
+static const uint32_t lite_bios_jump[] = {
+    0x0bf00400, /* j 0xbfc01000 */
+    0x00000000, /* nop */
+};
+
+/*
+ * IOP code that sets SIFINIT and CMDINIT, then BOOTEND once the word at
+ * LITE_BIOS_GO of IOP RAM is set, then counts at LITE_BIOS_COUNT
+ */
+static const uint32_t lite_bios_iop[] = {
+    0x3c08bd00, /* lui t0, 0xbd00 */
+    0x3c090003, /* lui t1, 0x3 */
+    0xad090030, /* sw t1, 0x30(t0) */
+    0x3c0aa000, /* lui t2, 0xa000 */
+    0x8d490100, /* 1: lw t1, 0x100(t2) */
+    0x00000000, /* nop */
+    0x1120fffd, /* beqz t1, 1b */
+    0x00000000, /* nop */
+    0x3c090004, /* lui t1, 0x4 */
+    0xad090030, /* sw t1, 0x30(t0) */
+    0x256b0001, /* 2: addiu t3, t3, 1 */
+    0xad4b0104, /* sw t3, 0x104(t2) */
+    0x1000fffd, /* b 2b */
+    0x00000000, /* nop */
+};
+
+/* The EE stage of the lite BIOS waits for the IOP to boot. */
+static void test_lite_bios_wait(void)
+{
+    g_autofree uint8_t *rom = lite_bios();
+    g_autofree char *bios = NULL;
+    g_autofree char *args = NULL;
+    g_autofree char *regs = NULL;
+    gint64 end = g_get_monotonic_time() + PRID_TIMEOUT_US;
+    uint32_t count;
+    QTestState *qts;
+
+    put_words(rom + LITE_BIOS_IOP, lite_bios_jump, ARRAY_SIZE(lite_bios_jump));
+    put_words(rom + LITE_BIOS_FREE, lite_bios_iop, ARRAY_SIZE(lite_bios_iop));
+    bios = write_tmp(rom, LITE_BIOS_SIZE);
+    args = g_strdup_printf("-accel tcg -M ps2,litebios=%s", bios);
+    qts = ps2_boot_args(make_kernel(kernel_code, ARRAY_SIZE(kernel_code)),
+                        args);
+    unlink(bios);
+
+    while (qtest_readl(qts, EE_SIF_SMFLAG) != 0x30000) {
+        g_assert_cmpint(g_get_monotonic_time(), <=, end);
+        g_usleep(10 * 1000);
+    }
+    g_usleep(100 * 1000);
+    regs = qtest_hmp(qts, "info registers 0");
+    g_assert_nonnull(strstr(regs, "pc=0xffffffffbfc008"));
+    g_assert_cmphex(qtest_readl(qts, EE_SIF_SMFLAG), ==, 0x30000);
+
+    qtest_writel(qts, EE_IOP_RAM_BASE + LITE_BIOS_GO, 1);
+    wait_kernel(qts);
+    g_assert_cmphex(qtest_readl(qts, EE_SIF_SMFLAG), ==, SMFLAG_IOP_UP);
+    /* The IOP goes on running. */
+    count = qtest_readl(qts, EE_IOP_RAM_BASE + LITE_BIOS_COUNT);
+    end = g_get_monotonic_time() + PRID_TIMEOUT_US;
+    while (qtest_readl(qts, EE_IOP_RAM_BASE + LITE_BIOS_COUNT) == count) {
+        g_assert_cmpint(g_get_monotonic_time(), <=, end);
+        g_usleep(10 * 1000);
+    }
+    qtest_quit(qts);
+}
+
+/* QEMU refuses a litebios file that is truncated, or lacks header/ROMVER. */
+static void test_lite_bios_bad(void)
+{
+    g_autofree uint8_t *rom = lite_bios();
+    g_autofree char *kernel = make_kernel(kernel_code,
+                                          ARRAY_SIZE(kernel_code));
+    uint8_t *romver = memmem(rom, LITE_BIOS_SIZE, "ROMVER", 7);
+    static const struct {
+        uint32_t offset;
+        uint8_t value;
+    } bad[] = {
+        { LITE_BIOS_HDR, 'Q' },
+        { LITE_BIOS_HDR + 4, 2 },
+        { 0, 'Q' },
+    };
+    g_autofree char *trunc_bios = NULL;
+    g_autofree char *trunc_machine = NULL;
+
+    g_assert_nonnull(romver);
+    for (int i = 0; i < ARRAY_SIZE(bad); i++) {
+        uint8_t *p = bad[i].offset ? rom + bad[i].offset : romver + 5;
+        uint8_t good = *p;
+        g_autofree char *bios = NULL;
+        g_autofree char *machine = NULL;
+
+        *p = bad[i].value;
+        bios = write_tmp(rom, LITE_BIOS_SIZE);
+        machine = g_strdup_printf("ps2,litebios=%s", bios);
+        assert_fails_machine(machine, NULL, kernel, "is not a PS2 lite BIOS");
+        unlink(bios);
+        *p = good;
+    }
+    trunc_bios = write_tmp(rom, LITE_BIOS_ENTRY);
+    trunc_machine = g_strdup_printf("ps2,litebios=%s", trunc_bios);
+    assert_fails_machine(trunc_machine, NULL, kernel,
+                         "is not a PS2 lite BIOS");
+    unlink(trunc_bios);
+    assert_fails_machine("ps2,litebios=no-such-lite-bios.bin", NULL, kernel,
+                         "could not find the PS2 lite BIOS");
+    unlink(kernel);
 }
 
 /* QEMU refuses a -kernel file that is neither a BIOS image nor an ELF. */
@@ -3341,6 +3612,27 @@ static void test_cdvd_scmd(void)
     qtest_system_reset(qts);
     cdvd_assert_ready(qts);
     CDVD_ASSERT_REPLY(qts, 0x0a, nvm_read, 0, 0x12, 0x34);
+    qtest_quit(qts);
+}
+
+/* The ELF path has a newer BIOS from Europe and a model name. */
+static void test_cdvd_elf(void)
+{
+    QTestState *qts = ps2_start();
+    static const uint8_t model0[] = { 0 };
+    static const uint8_t model8[] = { 8 };
+    static const uint8_t ilink_sum[] = { 0x00, 0xf4 };
+    uint8_t reply[32];
+
+    CDVD_ASSERT_REPLY(qts, 0x17, model0, 0, 'S', 'C', 'P', 'H', '-', '5', '0',
+                      '0');
+    CDVD_ASSERT_REPLY(qts, 0x17, model8, 0, '0', '4', 0, 0, 0, 0, 0, 0);
+    CDVD_ASSERT_REPLY(qts, 0x0a, ilink_sum, 0, 0x18, 0);
+    cdvd_read_config(qts, 1, 1, reply);
+    g_assert_cmphex(reply[0], ==, 0x30);
+    g_assert_cmphex(reply[1], ==, 0x21);
+    g_assert_cmphex(reply[5], ==, 0x70);
+    g_assert_cmphex(reply[15], ==, 0x41);
     qtest_quit(qts);
 }
 
@@ -4215,6 +4507,8 @@ int main(int argc, char **argv)
     if (qtest_has_accel("tcg")) {
         qtest_add_func("ps2/cop2", test_cop2);
         qtest_add_func("ps2/prid-split", test_prid_split);
+        qtest_add_func("ps2/boot/elf", test_boot_elf);
+        qtest_add_func("ps2/boot/lite-bios-wait", test_lite_bios_wait);
         qtest_add_func("ps2/sif-iop", test_sif_iop);
     }
     qtest_add_func("ps2/gs/migrate-idle", test_gs_migrate_idle);
@@ -4232,8 +4526,10 @@ int main(int argc, char **argv)
     qtest_add_func("ps2/boot/elf-bad-entry", test_boot_elf_bad_entry);
     qtest_add_func("ps2/boot/elf64", test_boot_elf64);
     qtest_add_func("ps2/boot/bad-cpu", test_boot_bad_cpu);
+    qtest_add_func("ps2/boot/lite-bios-bad", test_lite_bios_bad);
     qtest_add_func("ps2/cdvd/ncmd", test_cdvd_ncmd);
     qtest_add_func("ps2/cdvd/scmd", test_cdvd_scmd);
+    qtest_add_func("ps2/cdvd/elf", test_cdvd_elf);
     qtest_add_func("ps2/cdvd/files", test_cdvd_files);
     qtest_add_func("ps2/sio2", test_sio2);
     qtest_add_func("ps2/sio2/dma", test_sio2_dma);
