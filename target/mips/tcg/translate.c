@@ -10965,27 +10965,43 @@ static inline void clear_branch_hflags(DisasContext *ctx)
     }
 }
 
+/*
+ * A delay slot instruction that ends the TB, such as RFE or MTC0 Status,
+ * may have changed hflags or unmasked an interrupt: leave the CPU loop.
+ */
+static void gen_branch_goto(DisasContext *ctx, unsigned tb_slot_idx,
+                            target_ulong dest, bool slot_exit)
+{
+    if (slot_exit) {
+        gen_save_pc(dest);
+        tcg_gen_exit_tb(NULL, 0);
+    } else {
+        gen_goto_tb(ctx, tb_slot_idx, dest);
+    }
+}
+
 static void gen_branch(DisasContext *ctx, int insn_bytes)
 {
     if (ctx->hflags & MIPS_HFLAG_BMASK) {
         int proc_hflags = ctx->hflags & MIPS_HFLAG_BMASK;
+        bool slot_exit = ctx->base.is_jmp == DISAS_EXIT;
         /* Branches completion */
         clear_branch_hflags(ctx);
         ctx->base.is_jmp = DISAS_NORETURN;
         switch (proc_hflags & MIPS_HFLAG_BMASK_BASE) {
         case MIPS_HFLAG_FBNSLOT:
-            gen_goto_tb(ctx, 0, ctx->base.pc_next + insn_bytes);
+            gen_branch_goto(ctx, 0, ctx->base.pc_next + insn_bytes, slot_exit);
             break;
         case MIPS_HFLAG_B:
             /* unconditional branch */
             if (proc_hflags & MIPS_HFLAG_BX) {
                 tcg_gen_xori_i32(hflags, hflags, MIPS_HFLAG_M16);
             }
-            gen_goto_tb(ctx, 0, ctx->btarget);
+            gen_branch_goto(ctx, 0, ctx->btarget, slot_exit);
             break;
         case MIPS_HFLAG_BL:
             /* blikely taken case */
-            gen_goto_tb(ctx, 0, ctx->btarget);
+            gen_branch_goto(ctx, 0, ctx->btarget, slot_exit);
             break;
         case MIPS_HFLAG_BC:
             /* Conditional branch */
@@ -10993,9 +11009,10 @@ static void gen_branch(DisasContext *ctx, int insn_bytes)
                 TCGLabel *l1 = gen_new_label();
 
                 tcg_gen_brcondi_tl(TCG_COND_NE, bcond, 0, l1);
-                gen_goto_tb(ctx, 1, ctx->base.pc_next + insn_bytes);
+                gen_branch_goto(ctx, 1, ctx->base.pc_next + insn_bytes,
+                                slot_exit);
                 gen_set_label(l1);
-                gen_goto_tb(ctx, 0, ctx->btarget);
+                gen_branch_goto(ctx, 0, ctx->btarget, slot_exit);
             }
             break;
         case MIPS_HFLAG_BR:
@@ -11014,7 +11031,11 @@ static void gen_branch(DisasContext *ctx, int insn_bytes)
             } else {
                 tcg_gen_mov_tl(cpu_PC, btarget);
             }
-            tcg_gen_lookup_and_goto_ptr();
+            if (slot_exit) {
+                tcg_gen_exit_tb(NULL, 0);
+            } else {
+                tcg_gen_lookup_and_goto_ptr();
+            }
             break;
         default:
             LOG_DISAS("unknown branch 0x%x\n", proc_hflags);
