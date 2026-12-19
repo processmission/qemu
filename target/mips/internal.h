@@ -183,6 +183,9 @@ static inline bool cpu_mips_hw_interrupts_enabled(CPUMIPSState *env)
         !(env->CP0_Status & (1 << CP0St_EXL)) &&
         !(env->CP0_Status & (1 << CP0St_ERL)) &&
         !(env->hflags & MIPS_HFLAG_DM) &&
+        /* The R5900 has an extra master interrupt enable, Status.EIE. */
+        (!(env->insn_flags & INSN_R5900) ||
+         (env->CP0_Status & (1 << CP0St_TX79_EIE))) &&
         /*
          * Note that the TCStatus IXMT field is initialized to zero,
          * and only MT capable cores can set it to one. So we don't

@@ -1244,7 +1244,10 @@ void mips_cpu_do_interrupt(CPUState *cs)
         break;
     case EXCP_EXT_INTERRUPT:
         cause = 0;
-        if (env->CP0_Cause & (1 << CP0Ca_IV)) {
+        if (env->insn_flags & INSN_R5900) {
+            /* The R5900 has no Cause.IV: interrupts use offset 0x200. */
+            offset = 0x200;
+        } else if (env->CP0_Cause & (1 << CP0Ca_IV)) {
             uint32_t spacing = (env->CP0_IntCtl >> CP0IntCtl_VS) & 0x1f;
 
             if ((env->CP0_Status & (1 << CP0St_BEV)) || spacing == 0) {

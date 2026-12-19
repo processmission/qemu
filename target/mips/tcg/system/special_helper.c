@@ -42,6 +42,16 @@ target_ulong helper_ei(CPUMIPSState *env)
     return t0;
 }
 
+/* TX79 EI and DI set Status.EIE in kernel/EXL/ERL mode or with Status.EDI. */
+void helper_tx79_eidi(CPUMIPSState *env, uint32_t eie)
+{
+    if (!(env->CP0_Status & (1 << CP0St_TX79_EDI)) &&
+        (env->hflags & MIPS_HFLAG_KSU) != MIPS_HFLAG_KM) {
+        return;
+    }
+    env->CP0_Status = deposit32(env->CP0_Status, CP0St_TX79_EIE, 1, eie);
+}
+
 static void debug_pre_eret(CPUMIPSState *env)
 {
     if (qemu_loglevel_mask(CPU_LOG_EXEC)) {

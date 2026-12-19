@@ -582,6 +582,15 @@ static void mips_cpu_unrealizefn(DeviceState *dev)
     mcc->parent_unrealize(dev);
 }
 
+#ifndef CONFIG_USER_ONLY
+static void tx79_set_cpcond0(void *opaque, int n, int level)
+{
+    MIPSCPU *cpu = opaque;
+
+    qatomic_set(&cpu->env.tx79_cpcond0, !!level);
+}
+#endif
+
 static void mips_cpu_initfn(Object *obj)
 {
     MIPSCPU *cpu = MIPS_CPU(obj);
@@ -592,6 +601,11 @@ static void mips_cpu_initfn(Object *obj)
     cpu->count_div = clock_new(OBJECT(obj), "clk-div-count");
     cpu->count_clock = clock_new(OBJECT(obj), "clk-count");
     env->cpu_model = mcc->cpu_def;
+#ifndef CONFIG_USER_ONLY
+    if (mcc->cpu_def->insn_flags & INSN_R5900) {
+        qdev_init_gpio_in_named(DEVICE(obj), tx79_set_cpcond0, "cpcond0", 1);
+    }
+#endif
 }
 
 static char *mips_cpu_type_name(const char *cpu_model)
