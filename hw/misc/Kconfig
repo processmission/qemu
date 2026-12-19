@@ -495,3 +495,7 @@ config PS2_SIF
     select REGISTER
     select PS2_DMAC
     select PS2_IOP_DMA
+
+config PS2_IOP_SSBUS
+    bool
+    select REGISTER

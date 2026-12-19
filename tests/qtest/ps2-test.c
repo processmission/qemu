@@ -54,6 +54,12 @@
 #define EE_IOP_RAM_BASE 0x1c000000
 #define IOP_RAM_SIZE    0x200000
 #define EE_IOP_INTC     0x1f801070
+#define EE_IOP_SSBUS    0x1f801000
+#define EE_IOP_SSBUS2   0x1f801400
+#define EE_IOP_ICFG     0x1f801450
+#define IOP_SSBUS_REGS  9
+#define ICFG_SBUS_IRQ   BIT(1)
+#define INTC_SBUS       1
 #define EE_IOP_RCNT     0x1f801100
 #define EE_IOP_RCNT2    0x1f801480
 #define RCNT_COUNT      0x0
@@ -606,11 +612,14 @@ static const char *const ps2_mtree[] = {
         "alias ps2.iop-rom2 @ps2.rom2",
     "000000001f000000-000000001f00ffff (prio -1000, i/o): ps2.iop-exp1",
     "000000001f800000-000000001f8003ff (prio -1000, i/o): ps2.iop-scratchpad",
+    "000000001f801000-000000001f801023 (prio 0, i/o): ps2-iop-ssbus",
     "000000001f801000-000000001f801fff (prio -1001, i/o): ps2.iop-hw",
     "000000001f801040-000000001f80105f (prio -1000, i/o): ps2.iop-sio",
     "000000001f801070-000000001f80107f (prio 0, i/o): ps2-iop-intc",
     "000000001f801080-000000001f8010ff (prio 0, i/o): ps2-iop-dma1",
     "000000001f801100-000000001f80112f (prio 0, i/o): ps2-iop-rcnt",
+    "000000001f801400-000000001f801423 (prio 0, i/o): ps2-iop-ssbus2",
+    "000000001f801450-000000001f801453 (prio 0, i/o): ps2-iop-icfg",
     "000000001f801480-000000001f8014af (prio 0, i/o): ps2-iop-rcnt2",
     "000000001f8014c0-000000001f8014cf (prio -1000, i/o): ps2.iop-rtc",
     "000000001f801500-000000001f80157f (prio 0, i/o): ps2-iop-dma2",
@@ -2245,6 +2254,54 @@ static void test_iop_rcnt(void)
     qtest_quit(qts);
 }
 
+/* SSBUS stores its delay and address registers; ICFG interrupts the EE. */
+static void test_iop_ssbus(void)
+{
+    QTestState *qts = ps2_boot(make_bios(true, BIOS_TEST_SIZE));
+
+    for (int i = 0; i < IOP_SSBUS_REGS; i++) {
+        qtest_writel(qts, EE_IOP_SSBUS + i * 4, 0x11110000 + i);
+        qtest_writel(qts, EE_IOP_SSBUS2 + i * 4, 0x22220000 + i);
+    }
+    for (int i = 0; i < IOP_SSBUS_REGS; i++) {
+        g_assert_cmphex(qtest_readl(qts, EE_IOP_SSBUS + i * 4), ==,
+                        0x11110000 + i);
+        g_assert_cmphex(qtest_readl(qts, EE_IOP_SSBUS2 + i * 4), ==,
+                        0x22220000 + i);
+    }
+    qtest_writeb(qts, EE_IOP_SSBUS2 + 0x21, 0xab);
+    g_assert_cmphex(qtest_readl(qts, EE_IOP_SSBUS2 + 0x20), ==, 0x2222ab08);
+    g_assert_cmphex(qtest_readw(qts, EE_IOP_SSBUS + 0x22), ==, 0x1111);
+
+    /* Each halfword or word write of ICFG bit 1 raises EE INTC line 1. */
+    g_assert_cmphex(qtest_readl(qts, EE_INTC_STAT) & BIT(INTC_SBUS), ==, 0);
+    qtest_writel(qts, EE_IOP_ICFG, (uint32_t)~ICFG_SBUS_IRQ);
+    g_assert_cmphex(qtest_readl(qts, EE_INTC_STAT) & BIT(INTC_SBUS), ==, 0);
+    g_assert_cmphex(qtest_readl(qts, EE_IOP_ICFG), ==,
+                    (uint32_t)~ICFG_SBUS_IRQ);
+    qtest_writeb(qts, EE_IOP_ICFG, ICFG_SBUS_IRQ);
+    qtest_writew(qts, EE_IOP_ICFG + 2, ICFG_SBUS_IRQ);
+    g_assert_cmphex(qtest_readl(qts, EE_INTC_STAT) & BIT(INTC_SBUS), ==, 0);
+    for (int i = 0; i < 2; i++) {
+        if (i) {
+            qtest_writew(qts, EE_IOP_ICFG, ICFG_SBUS_IRQ);
+        } else {
+            qtest_writel(qts, EE_IOP_ICFG, ICFG_SBUS_IRQ);
+        }
+        g_assert_cmphex(qtest_readl(qts, EE_INTC_STAT) & BIT(INTC_SBUS), ==,
+                        BIT(INTC_SBUS));
+        qtest_writel(qts, EE_INTC_STAT, BIT(INTC_SBUS));
+        g_assert_cmphex(qtest_readl(qts, EE_INTC_STAT) & BIT(INTC_SBUS), ==, 0);
+    }
+    g_assert_cmphex(qtest_readl(qts, EE_IOP_ICFG), ==, ICFG_SBUS_IRQ);
+
+    qtest_system_reset(qts);
+    g_assert_cmphex(qtest_readl(qts, EE_IOP_SSBUS), ==, 0);
+    g_assert_cmphex(qtest_readl(qts, EE_IOP_SSBUS2 + 0x20), ==, 0);
+    g_assert_cmphex(qtest_readl(qts, EE_IOP_ICFG), ==, 0);
+    qtest_quit(qts);
+}
+
 static void test_iop_intc(void)
 {
     QTestState *qts = ps2_boot(make_bios(true, BIOS_TEST_SIZE));
@@ -2861,6 +2918,7 @@ int main(int argc, char **argv)
     qtest_add_func("ps2/sbus", test_sbus);
     qtest_add_func("ps2/iop-intc", test_iop_intc);
     qtest_add_func("ps2/iop-rcnt", test_iop_rcnt);
+    qtest_add_func("ps2/iop-ssbus", test_iop_ssbus);
     qtest_add_func("ps2/sif-ee", test_sif_ee);
     qtest_add_func("ps2/iop-dma", test_iop_dma);
     qtest_add_func("ps2/sif-dma", test_sif_dma);

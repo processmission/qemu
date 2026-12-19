@@ -281,6 +281,8 @@ static void ps2_init(MachineState *machine)
     object_property_set_link(OBJECT(iop), "memory", OBJECT(iop_mem),
                              &error_abort);
     qdev_realize_and_unref(iop, NULL, &error_fatal);
+    qdev_connect_gpio_out_named(iop, "sbus", 0,
+                                qdev_get_gpio_in(ee, PS2_INTC_SBUS));
 
     /* Both interrupt controllers see the start and the end of vblank. */
     sysbus_connect_irq(SYS_BUS_DEVICE(gs), 0,

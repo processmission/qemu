@@ -1749,6 +1749,7 @@ F: hw/intc/ps2_iop_intc.c
 F: hw/mips/ps2.c
 F: hw/mips/ps2_ee.c
 F: hw/mips/ps2_iop.c
+F: hw/misc/ps2_iop_ssbus.c
 F: hw/misc/ps2_mch.c
 F: hw/misc/ps2_sif.c
 F: hw/timer/ps2_iop_rcnt.c
@@ -1767,6 +1768,7 @@ F: include/hw/intc/ps2_iop_intc.h
 F: include/hw/mips/ps2_ee.h
 F: include/hw/mips/ps2_iop.h
 F: include/hw/mips/r5900_cop2.h
+F: include/hw/misc/ps2_iop_ssbus.h
 F: include/hw/misc/ps2_mch.h
 F: include/hw/misc/ps2_sif.h
 F: include/hw/timer/ps2_iop_rcnt.h
