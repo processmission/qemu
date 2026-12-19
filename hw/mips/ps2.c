@@ -11,6 +11,7 @@
 #include "qemu/units.h"
 #include "qapi/error.h"
 #include "qemu/ctype.h"
+#include "qemu/datadir.h"
 #include "qemu/error-report.h"
 #include "target/mips/cpu.h"
 #include "hw/core/boards.h"
@@ -78,6 +79,7 @@ struct PS2MachineState {
     MemoryRegion ata_cmd;
     char *nvm;
     char *mec;
+    char *litebios;
 };
 
 static const UnimplementedDeviceConfig ps2_unimpl_devices[] = {
@@ -103,6 +105,17 @@ typedef struct PS2RomDirEntry {
     uint16_t extinfo_size;
     uint32_t size;
 } QEMU_PACKED PS2RomDirEntry;
+
+/*
+ * The ROM that starts an ELF kernel, and its header.
+ * Keep in sync with pc-bios/ps2-lite-bios/lite-bios.h and
+ * tests/qtest/ps2-test.c.
+ */
+#define PS2_LITE_BIOS               "ps2-lite-bios.bin"
+#define PS2_LITE_BIOS_MAGIC         0x4c325350  /* "PS2L" */
+#define PS2_LITE_BIOS_VERSION       1
+#define PS2_LITE_BIOS_HEADER        0x40
+#define PS2_LITE_BIOS_EE_ENTRY      0x48
 
 /*
  * A BIOS image has a ROMDIR, which starts with RESET, the file at offset 0,
@@ -135,43 +148,45 @@ static bool ps2_find_romver(const uint8_t *image, size_t size,
     return false;
 }
 
-/*
- * Reset code for an ELF kernel: the EE leaves Status as a BIOS does
- * (0x10410000 = CU0 | BEV | EIE) and jumps to the kernel entry, while
- * the IOP, which has a smaller processor ID, waits in a loop.
- */
-static void ps2_write_elf_reset(uint8_t *rom, uint32_t entry)
+/* Load the lite BIOS into ROM0 and write its ROM version to romver. */
+static void ps2_load_lite_bios(PS2MachineState *pms, uint8_t *rom,
+                               char *romver)
 {
-    const uint32_t code[] = {
-        0x401a7800,                     /* mfc0 k0, PRId */
-        0x00000000,                     /* nop */
-        0x2f5a0100,                     /* sltiu k0, k0, 0x100 */
-        0x17400008,                     /* bnez k0, 1f */
-        0x00000000,                     /* nop */
-        0x3c081041,                     /* lui t0, 0x1041 (CU0 | BEV | EIE) */
-        0x40886000,                     /* mtc0 t0, Status */
-        0x0000040f,                     /* sync.p */
-        0x3c080000 | (entry >> 16),     /* lui t0, %hi(entry) */
-        0x35080000 | (entry & 0xffff),  /* ori t0, t0, %lo(entry) */
-        0x01000008,                     /* jr t0 */
-        0x00000000,                     /* nop */
-        0x1000ffff,                     /* 1: b 1b */
-        0x00000000,                     /* nop */
-    };
+    const char *name = pms->litebios && pms->litebios[0] ? pms->litebios
+                                                         : PS2_LITE_BIOS;
+    g_autofree char *filename = qemu_find_file(QEMU_FILE_TYPE_BIOS, name);
+    uint64_t offset;
+    ssize_t size;
 
-    for (int i = 0; i < ARRAY_SIZE(code); i++) {
-        stl_le_p(rom + i * 4, code[i]);
+    if (!filename) {
+        error_report("could not find the PS2 lite BIOS '%s'", name);
+        exit(1);
     }
+    size = load_image_size(filename, rom, PS2_ROM_SIZE);
+    if (size < 0) {
+        error_report("could not read '%s'", filename);
+        exit(1);
+    }
+    if (size < PS2_LITE_BIOS_EE_ENTRY + 4 ||
+        ldl_le_p(rom + PS2_LITE_BIOS_HEADER) != PS2_LITE_BIOS_MAGIC ||
+        ldl_le_p(rom + PS2_LITE_BIOS_HEADER + 4) != PS2_LITE_BIOS_VERSION ||
+        !ps2_find_romver(rom, size, &offset)) {
+        error_report("'%s' is not a PS2 lite BIOS", filename);
+        exit(1);
+    }
+    memcpy(romver, rom + offset, PS2_ROMVER_LEN);
 }
 
 /*
- * ROM0 holds a PS2 BIOS image given with -kernel, or reset code that
- * starts an ELF kernel.  Return whether an ELF kernel was loaded.
+ * ROM0 holds a PS2 BIOS image given with -kernel, or the lite BIOS, which
+ * starts an ELF kernel.  Return whether the lite BIOS was loaded, and write
+ * the ROM version to romver.
  */
 static bool ps2_load_rom0(PS2MachineState *pms, uint8_t *rom, char *romver)
 {
     MachineState *machine = MACHINE(pms);
     const char *filename = machine->kernel_filename;
+    bool has_litebios = pms->litebios && pms->litebios[0];
     uint8_t ident[EI_NIDENT] = { 0 };
     uint64_t entry, offset;
     int64_t file_size;
@@ -180,7 +195,13 @@ static bool ps2_load_rom0(PS2MachineState *pms, uint8_t *rom, char *romver)
     if (machine->initrd_filename) {
         warn_report("-initrd is ignored: the kernel has no way to find it");
     }
+    if (machine->kernel_cmdline && *machine->kernel_cmdline) {
+        warn_report("-append is ignored: the kernel has no way to find it");
+    }
     if (!filename) {
+        if (has_litebios) {
+            warn_report("litebios is ignored without an ELF kernel");
+        }
         return false;
     }
 
@@ -207,6 +228,9 @@ static bool ps2_load_rom0(PS2MachineState *pms, uint8_t *rom, char *romver)
             exit(1);
         }
         memcpy(romver, rom + offset, PS2_ROMVER_LEN);
+        if (has_litebios) {
+            warn_report("litebios is ignored with a BIOS image");
+        }
         return false;
     }
 
@@ -217,6 +241,7 @@ static bool ps2_load_rom0(PS2MachineState *pms, uint8_t *rom, char *romver)
         exit(1);
     }
 
+    ps2_load_lite_bios(pms, rom, romver);
     size = load_elf(filename, NULL, cpu_mips_kseg0_to_phys, NULL, &entry,
                     NULL, NULL, NULL, ELFDATA2LSB, EM_MIPS, 1, 0);
     if (size < 0) {
@@ -230,7 +255,8 @@ static bool ps2_load_rom0(PS2MachineState *pms, uint8_t *rom, char *romver)
                      "in KSEG0", filename, entry);
         exit(1);
     }
-    ps2_write_elf_reset(rom, entry);
+    /* The kernel is a 32-bit ELF linked in KSEG0. */
+    stl_le_p(rom + PS2_LITE_BIOS_EE_ENTRY, entry);
     return true;
 }
 
@@ -279,16 +305,13 @@ static void ps2_init_cdvd(PS2MachineState *pms, MemoryRegion *iop_mem,
     if (mec) {
         qdev_prop_set_string(dev, "mec", mec);
     }
-    /* Match European v2.30 NVM layout when booting an ELF with SCPH-50004. */
-    if (lite_bios && !romver[0]) {
-        romver = "0230EC20040614";
-    }
     /* Version digits and a region letter, as in 0160A */
     if (qemu_isdigit(romver[0]) && qemu_isdigit(romver[1]) &&
         qemu_isdigit(romver[2]) && qemu_isdigit(romver[3]) &&
         qemu_isupper(romver[4])) {
         qdev_prop_set_string(dev, "romver", romver);
     }
+    /* Match the European v2.30 ROMVER (0230EC20040614) in the lite BIOS. */
     if (lite_bios) {
         qdev_prop_set_string(dev, "machine-name", "SCPH-50004");
     }
@@ -517,12 +540,26 @@ static void ps2_set_mec(Object *obj, const char *value, Error **errp)
     pms->mec = g_strdup(value);
 }
 
+static char *ps2_get_litebios(Object *obj, Error **errp)
+{
+    return g_strdup(PS2_MACHINE(obj)->litebios);
+}
+
+static void ps2_set_litebios(Object *obj, const char *value, Error **errp)
+{
+    PS2MachineState *pms = PS2_MACHINE(obj);
+
+    g_free(pms->litebios);
+    pms->litebios = g_strdup(value);
+}
+
 static void ps2_machine_finalize(Object *obj)
 {
     PS2MachineState *pms = PS2_MACHINE(obj);
 
     g_free(pms->nvm);
     g_free(pms->mec);
+    g_free(pms->litebios);
 }
 
 static void ps2_machine_class_init(ObjectClass *oc, const void *data)
@@ -550,6 +587,11 @@ static void ps2_machine_class_init(ObjectClass *oc, const void *data)
     object_class_property_set_description(oc, "mec",
         "MechaCon version file, 4 bytes; by default the .MEC file next to "
         "the BIOS image");
+    object_class_property_add_str(oc, "litebios", ps2_get_litebios,
+                                  ps2_set_litebios);
+    object_class_property_set_description(oc, "litebios",
+        "ROM image that starts an ELF kernel given with -kernel; by default "
+        PS2_LITE_BIOS);
 }
 
 static const TypeInfo ps2_machine_types[] = {
