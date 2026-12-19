@@ -12,6 +12,7 @@
 #include "hw/core/qdev.h"
 #include "hw/char/ps2_sio.h"
 #include "hw/cpu/cluster.h"
+#include "hw/display/ps2_gs.h"
 #include "hw/dma/ps2_dmac.h"
 #include "hw/intc/ps2_intc.h"
 #include "hw/timer/ps2_timer.h"
@@ -45,6 +46,7 @@ struct PS2EEState {
 
     char *cpu_type;
     MemoryRegion *memory;
+    PS2GSState *gs;
 };
 
 #endif

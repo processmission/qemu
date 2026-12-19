@@ -11,6 +11,7 @@
 #include <sys/un.h>
 #include "qemu/bswap.h"
 #include "qemu/cutils.h"
+#include "qobject/qdict.h"
 #include "elf.h"
 #include "libqtest.h"
 
@@ -56,6 +57,7 @@
 #define MCH_INIT_ACK    0x1f
 
 #define EE_DMAC_TO_SPR  0x1000d400
+#define EE_DMAC_GIF     0x1000a000
 #define EE_DMAC_CTRL    0x1000e000
 #define EE_DMAC_STAT    0x1000e010
 #define EE_DMAC_PCR     0x1000e020
@@ -87,6 +89,17 @@
 #define DVE_ADDR_WRITE  0x42
 #define DVE_ADDR_READ   0x43
 #define DVE_REG_ID      0x7e
+
+#define GIF_CTRL        0x10003000
+#define GIF_MODE        0x10003010
+#define GIF_STAT        0x10003020
+#define GIF_FIFO        0x10006000
+#define GS_PMODE        0x12000000
+#define GS_SMODE2       0x12000020
+#define GS_DISPFB2      0x12000090
+#define GS_DISPLAY2     0x120000a0
+#define GS_CSR          0x12001000
+#define GS_SIGLBLID     0x12001080
 
 #define ROM0_BASE       0x1fc00000
 #define ROM1_BASE       0x1e000000
@@ -236,6 +249,8 @@ static const char *const ps2_mtree[] = {
     "0000000000000000-0000000001ffffff (prio 0, ram): ps2.ram",
     "0000000010000000-0000000010001fff (prio 0, i/o): ps2-timer",
     "0000000010002000-0000000010002fff (prio -1000, i/o): ps2.ipu",
+    "0000000010003000-00000000100030ff (prio 0, i/o): ps2-gs-gif",
+    "0000000010006000-0000000010006fff (prio 0, i/o): ps2-gs-gif-fifo",
     "0000000010007000-0000000010007fff (prio -1000, i/o): ps2.ipu-fifo",
     "0000000010008000-000000001000e0ff (prio 0, i/o): ps2-dmac",
     "000000001000e000-000000001000efff (prio -1000, i/o): ps2.dmac-ctrl",
@@ -244,6 +259,7 @@ static const char *const ps2_mtree[] = {
     "000000001000f430-000000001000f44f (prio 0, i/o): ps2-mch",
     "000000001000f500-000000001000f5ff (prio 0, i/o): ps2-dmac-enable",
     "000000001000f000-000000001000ffff (prio -1000, i/o): ps2.ee-sysregs",
+    "0000000012000000-0000000013ffffff (prio 0, i/o): ps2-gs",
     "000000001a000000-000000001a00001f (prio 0, i/o): ps2-dve",
     "000000001a000000-000000001a00ffff (prio -1000, i/o): ps2.dve",
     "000000001e000000-000000001e3fffff (prio 0, rom): ps2.rom1",
@@ -688,6 +704,295 @@ static void test_dve(void)
     qtest_quit(qts);
 }
 
+static void gif_fifo_qword(QTestState *qts, const uint64_t qw[2])
+{
+    qtest_writeq(qts, GIF_FIFO, qw[0]);
+    qtest_writeq(qts, GIF_FIFO + 8, qw[1]);
+}
+
+static void gif_tag_ad(uint64_t qw[2], uint32_t nloop, bool eop)
+{
+    qw[0] = nloop | ((uint64_t)eop << 15) | (1ULL << 60);
+    qw[1] = 0x0e;
+}
+
+static void gif_fifo_ad(QTestState *qts, uint32_t reg, uint64_t val)
+{
+    uint64_t qw[2];
+
+    gif_tag_ad(qw, 1, true);
+    gif_fifo_qword(qts, qw);
+    qw[0] = val;
+    qw[1] = reg;
+    gif_fifo_qword(qts, qw);
+}
+
+static void test_gs_gif(void)
+{
+    QTestState *qts = ps2_start();
+    uint64_t qw[2];
+
+    /* PSE pauses PATH3 DMA until cleared; GIF_STAT reports PSE and FQC. */
+    gif_tag_ad(qw, 1, true);
+    qtest_writeq(qts, 0x200000, qw[0]);
+    qtest_writeq(qts, 0x200008, qw[1]);
+    qtest_writeq(qts, 0x200010, 0);
+    qtest_writeq(qts, 0x200018, 0x61); /* FINISH */
+    qtest_writel(qts, GIF_CTRL, 1 << 3);
+    qtest_writel(qts, EE_DMAC_CTRL, 1);
+    qtest_writel(qts, EE_DMAC_GIF + 0x10, 0x200000);
+    qtest_writel(qts, EE_DMAC_GIF + 0x20, 2);
+    qtest_writel(qts, EE_DMAC_GIF, EE_DMA_CHCR_STR);
+    g_assert_cmphex(qtest_readl(qts, GIF_STAT) & ((1 << 3) | (0x1f << 24)), ==,
+                    (1 << 3) | (2 << 24));
+    g_assert_cmphex(qtest_readq(qts, GS_CSR) & 2, ==, 0);
+    qtest_writel(qts, GIF_CTRL, 0);
+    g_assert_cmphex(qtest_readq(qts, GS_CSR) & 2, ==, 2);
+    qtest_writeq(qts, GS_CSR, 2);
+
+    /* M3R masks PATH3 until cleared. */
+    qtest_writel(qts, GIF_MODE, 1);
+    qtest_writel(qts, EE_DMAC_GIF + 0x10, 0x200000);
+    qtest_writel(qts, EE_DMAC_GIF + 0x20, 2);
+    qtest_writel(qts, EE_DMAC_GIF, EE_DMA_CHCR_STR);
+    g_assert_cmphex(qtest_readl(qts, GIF_STAT) & 1, ==, 1);
+    g_assert_cmphex(qtest_readq(qts, GS_CSR) & 2, ==, 0);
+    qtest_writel(qts, GIF_MODE, 0);
+    g_assert_cmphex(qtest_readq(qts, GS_CSR) & 2, ==, 2);
+    qtest_writeq(qts, GS_CSR, 2);
+
+    /* Consecutive SIGNAL events queue the second until W1C. */
+    gif_fifo_ad(qts, 0x60, 0x11ULL | (0xffffffffULL << 32));
+    gif_fifo_ad(qts, 0x60, 0x22ULL | (0xffffffffULL << 32));
+    gif_fifo_ad(qts, 0x61, 0);
+    g_assert_cmphex(qtest_readq(qts, GS_CSR) & 3, ==, 3);
+    g_assert_cmphex(qtest_readq(qts, GS_SIGLBLID) & 0xffffffffULL, ==, 0x11);
+    qtest_writeq(qts, GS_CSR, 1);
+    g_assert_cmphex(qtest_readq(qts, GS_CSR) & 3, ==, 3);
+    g_assert_cmphex(qtest_readq(qts, GS_SIGLBLID) & 0xffffffffULL, ==, 0x22);
+    qtest_writeq(qts, GS_CSR, 3);
+    g_assert_cmphex(qtest_readq(qts, GS_CSR) & 3, ==, 0);
+    qtest_quit(qts);
+}
+
+static void wait_migrate_done(QTestState *qts)
+{
+    gint64 end = g_get_monotonic_time() + 10 * G_USEC_PER_SEC;
+
+    for (;;) {
+        QDict *rsp = qtest_qmp(qts, "{ 'execute': 'query-migrate' }");
+        QDict *ret = qdict_get_qdict(rsp, "return");
+        const char *status = qdict_get_str(ret, "status");
+
+        if (g_str_equal(status, "completed")) {
+            qobject_unref(rsp);
+            return;
+        }
+        g_assert_cmpstr(status, !=, "failed");
+        qobject_unref(rsp);
+        g_assert_cmpint(g_get_monotonic_time(), <=, end);
+        g_usleep(10 * 1000);
+    }
+}
+
+static void test_gs_migrate_idle(void)
+{
+    g_autofree char *dir = g_dir_make_tmp("ps2-mig-XXXXXX", NULL);
+    g_autofree char *mig = g_build_filename(dir, "state", NULL);
+    g_autofree char *src_k = make_kernel(kernel_code, ARRAY_SIZE(kernel_code));
+    g_autofree char *dst_k = g_strdup(src_k);
+    g_autofree char *uri = g_strdup_printf("exec:cat > %s", mig);
+    g_autofree char *in_uri = g_strdup_printf("exec:cat %s", mig);
+    g_autofree char *in_args = g_strdup_printf("-incoming '%s'", in_uri);
+    QTestState *src, *dst;
+
+    /* Migrate before any GIFtag has arrived (gif_nreg == 0). */
+    src = qtest_initf("-M ps2 -kernel %s", src_k);
+    qtest_qmp_assert_success(src, "{ 'execute': 'migrate', "
+                             "'arguments': { 'uri': %s } }", uri);
+    wait_migrate_done(src);
+    qtest_quit(src);
+
+    dst = qtest_initf("-M ps2 -kernel %s %s", dst_k, in_args);
+    wait_migrate_done(dst);
+    gif_fifo_ad(dst, 0x61, 0);
+    g_assert_cmphex(qtest_readq(dst, GS_CSR) & 2, ==, 2);
+    qtest_quit(dst);
+
+    unlink(src_k);
+    unlink(mig);
+    rmdir(dir);
+}
+
+#ifdef CONFIG_PIXMAN
+/* The red, green and blue of each pixel of a screendump */
+static uint8_t *gs_screendump(QTestState *qts, int *w, int *h)
+{
+    g_autofree char *path = g_strdup_printf("%s/ps2-gs-%d.ppm",
+                                            g_get_tmp_dir(), getpid());
+    g_autofree char *ppm = NULL;
+    uint8_t *rgb;
+    size_t len;
+    bool ok;
+    int n;
+
+    qtest_qmp_assert_success(qts, "{ 'execute': 'screendump', "
+                             "'arguments': { 'filename': %s } }", path);
+    ok = g_file_get_contents(path, &ppm, &len, NULL);
+    unlink(path);
+    g_assert(ok);
+    g_assert_cmpint(sscanf(ppm, "P6 %d %d 255%n", w, h, &n), ==, 2);
+    g_assert_cmpuint(len, ==, n + 1 + *w * *h * 3);
+    rgb = g_malloc(*w * *h * 3);
+    memcpy(rgb, ppm + n + 1, *w * *h * 3);
+    return rgb;
+}
+
+static void gs_set_display(QTestState *qts, uint32_t fbp, uint32_t fbw,
+                           uint32_t psm, uint32_t w, uint32_t h)
+{
+    qtest_writeq(qts, GS_DISPFB2, (uint64_t)fbp | ((uint64_t)fbw << 9) |
+                 ((uint64_t)psm << 15));
+    qtest_writeq(qts, GS_DISPLAY2, ((uint64_t)(w - 1) << 32) |
+                 ((uint64_t)(h - 1) << 44));
+    qtest_writeq(qts, GS_PMODE, 2);
+    qtest_writeq(qts, GS_SMODE2, 1);
+}
+
+static void gs_fill_rect(QTestState *qts, uint32_t w, uint32_t h,
+                         uint32_t rgba, uint32_t z, bool nloop0_mid)
+{
+    uint64_t qw[2];
+
+    gif_fifo_ad(qts, 0x1a, 1); /* PRMODECONT.AC = 1 */
+    gif_fifo_ad(qts, 0x00, 6); /* PRIM = sprite (untextured, Q = 0) */
+    gif_fifo_ad(qts, 0x01, rgba);
+    gif_fifo_ad(qts, 0x05, (uint64_t)z << 32);
+    if (nloop0_mid) {
+        /* NLOOP=0 with PRE=1 and PRIM=6 must not clear the pending vertex. */
+        qw[0] = (1ULL << 46) | (6ULL << 47);
+        qw[1] = 0;
+        gif_fifo_qword(qts, qw);
+    }
+    gif_fifo_ad(qts, 0x05, ((uint64_t)(w * 16)) |
+                ((uint64_t)(h * 16) << 16) | ((uint64_t)z << 32));
+}
+
+static void test_gs_field(void)
+{
+    QTestState *qts = ps2_start();
+    g_autofree uint8_t *rgb = NULL;
+    int w, h;
+
+    /* 8x2 pixels of PSMCT32 at 0: a red line, then a green one */
+    gif_fifo_ad(qts, 0x50, 1ULL << 48);         /* BITBLTBUF DBW 1 */
+    gif_fifo_ad(qts, 0x51, 0);                  /* TRXPOS */
+    gif_fifo_ad(qts, 0x52, 8 | 2ULL << 32);     /* TRXREG 8x2 */
+    gif_fifo_ad(qts, 0x53, 0);                  /* TRXDIR host to local */
+    qtest_writeq(qts, GIF_FIFO, 4 | 1ULL << 15 | 2ULL << 58); /* IMAGE */
+    qtest_writeq(qts, GIF_FIFO + 8, 0);
+    for (int i = 0; i < 8; i++) {
+        uint64_t px = i < 4 ? 0x000000ff : 0x0000ff00;
+
+        qtest_writeq(qts, GIF_FIFO + (i & 1) * 8, px | px << 32);
+    }
+
+    qtest_writeq(qts, GS_DISPFB2, 1 << 9);
+    qtest_writeq(qts, GS_DISPLAY2, 7ULL << 32 | 3ULL << 44);
+    qtest_writeq(qts, GS_PMODE, 2);
+
+    /* Non-double-scanline modes (INT alone or FFMD alone). */
+    for (int smode2 = 1; smode2 <= 2; smode2++) {
+        qtest_writeq(qts, GS_SMODE2, smode2);
+        rgb = gs_screendump(qts, &w, &h);
+        g_assert_cmpint(w, ==, 8);
+        g_assert_cmpint(h, ==, 4);
+        g_assert_cmphex(rgb[0 * 24], ==, 0xff);
+        g_assert_cmphex(rgb[1 * 24 + 1], ==, 0xff);
+        g_assert_cmphex(rgb[2 * 24 + 1], ==, 0);
+        g_free(rgb);
+    }
+
+    /* Interlaced FRAME mode (INT=1, FFMD=1): each buffer line shown twice. */
+    qtest_writeq(qts, GS_SMODE2, 3);
+    rgb = gs_screendump(qts, &w, &h);
+    for (int y = 0; y < 4; y++) {
+        for (int x = 0; x < 8; x++) {
+            const uint8_t *p = &rgb[(y * 8 + x) * 3];
+
+            g_assert_cmphex(p[0], ==, y < 2 ? 0xff : 0);
+            g_assert_cmphex(p[1], ==, y < 2 ? 0 : 0xff);
+            g_assert_cmphex(p[2], ==, 0);
+        }
+    }
+    qtest_quit(qts);
+}
+
+static void test_gs_raster(void)
+{
+    QTestState *qts = ps2_start();
+    g_autofree uint8_t *rgb = NULL;
+    int w, h;
+
+    /* Untextured sprite with Q=0 and NLOOP=0 GIFtag between vertices. */
+    gif_fifo_ad(qts, 0x40, 63ULL << 16 | 31ULL << 48); /* SCISSOR 64x32 */
+    gif_fifo_ad(qts, 0x4c, 1ULL << 16);            /* FRAME FBW=1 PSMCT32 */
+    gif_fifo_ad(qts, 0x4e, 0);                     /* ZBUF ZBP=0 PSMZ32 */
+    gif_fifo_ad(qts, 0x47, 1ULL << 16 | 1ULL << 17); /* ZTE=1 ZTST=ALWAYS */
+    gs_fill_rect(qts, 64, 32, 0x000000ff, 1, true);
+    /* Interleaved clear: ZBP=0 clears the right half of page 0 via XOR 0x18. */
+    gs_fill_rect(qts, 32, 32, 0x00000000, 0, false);
+    gs_set_display(qts, 0, 1, 0, 64, 32);
+    rgb = gs_screendump(qts, &w, &h);
+    g_assert_cmphex(rgb[0], ==, 0);
+    g_assert_cmphex(rgb[(32) * 3], ==, 0);
+    g_free(rgb);
+
+    /* Adjacent triangles sharing a diagonal must not double-blend. */
+    gif_fifo_ad(qts, 0x47, 0);
+    gif_fifo_ad(qts, 0x4c, 1ULL << 16);
+    gs_fill_rect(qts, 4, 4, 0, 0, false);
+    gif_fifo_ad(qts, 0x42, 0x00 | (0x02 << 2) | (0x02 << 4) | (0x01 << 6) |
+                (0x80ULL << 32)); /* (Cs - 0) * FIX(0x80) + Cd = Cs + Cd */
+    gif_fifo_ad(qts, 0x00, 3 | (1 << 6)); /* TRIANGLE, ABE=1 */
+    gif_fifo_ad(qts, 0x01, 0x00000040);
+    gif_fifo_ad(qts, 0x05, 0);
+    gif_fifo_ad(qts, 0x05, 4 * 16);
+    gif_fifo_ad(qts, 0x05, (4 * 16) << 16);
+    gif_fifo_ad(qts, 0x05, 4 * 16);
+    gif_fifo_ad(qts, 0x05, (4 * 16) | ((4 * 16) << 16));
+    gif_fifo_ad(qts, 0x05, (4 * 16) << 16);
+    rgb = gs_screendump(qts, &w, &h);
+    for (int y = 0; y < 4; y++) {
+        for (int x = 0; x < 4; x++) {
+            g_assert_cmphex(rgb[(y * 64 + x) * 3], ==, 0x40);
+        }
+    }
+    g_free(rgb);
+
+    /* DATE on PSMCT16 (bit 15 = 0) and PSMCT24 (always passes). */
+    gif_fifo_ad(qts, 0x4c, (1ULL << 16) | (2ULL << 24)); /* PSMCT16 */
+    gif_fifo_ad(qts, 0x47, 0);
+    gs_fill_rect(qts, 2, 2, 0x00000000, 0, false);
+    gif_fifo_ad(qts, 0x47, (1ULL << 14) | (0ULL << 15)); /* DATE=1 DATM=0 */
+    gs_fill_rect(qts, 1, 1, 0x000000ff, 0, false);
+    gs_set_display(qts, 0, 1, 2, 4, 2);
+    rgb = gs_screendump(qts, &w, &h);
+    g_assert_cmphex(rgb[0], ==, 0xf8);
+    g_free(rgb);
+
+    gif_fifo_ad(qts, 0x4c, (1ULL << 16) | (1ULL << 24)); /* PSMCT24 */
+    gif_fifo_ad(qts, 0x47, 0);
+    gs_fill_rect(qts, 2, 2, 0x00000000, 0, false);
+    gif_fifo_ad(qts, 0x47, (1ULL << 14) | (0ULL << 15)); /* DATE=1 DATM=0 */
+    gs_fill_rect(qts, 1, 1, 0x000000ff, 0, false);
+    gs_set_display(qts, 0, 1, 1, 4, 2);
+    rgb = gs_screendump(qts, &w, &h);
+    g_assert_cmphex(rgb[0], ==, 0xff);
+    qtest_quit(qts);
+}
+#endif
+
 static void test_boot_bios(gconstpointer data)
 {
     size_t size = GPOINTER_TO_SIZE(data);
@@ -808,6 +1113,12 @@ int main(int argc, char **argv)
     qtest_add_func("ps2/mch", test_mch);
     qtest_add_func("ps2/dmac", test_dmac);
     qtest_add_func("ps2/dve", test_dve);
+    qtest_add_func("ps2/gs/gif", test_gs_gif);
+    qtest_add_func("ps2/gs/migrate-idle", test_gs_migrate_idle);
+#ifdef CONFIG_PIXMAN
+    qtest_add_func("ps2/gs/field", test_gs_field);
+    qtest_add_func("ps2/gs/raster", test_gs_raster);
+#endif
     qtest_add_data_func("ps2/boot/bios", GSIZE_TO_POINTER(BIOS_TEST_SIZE),
                         test_boot_bios);
     qtest_add_data_func("ps2/boot/bios-large", GSIZE_TO_POINTER(ROM_SIZE + 1),
