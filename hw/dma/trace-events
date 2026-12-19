@@ -51,3 +51,10 @@ xilinx_axidma_loading_desc_fail(uint32_t res) "error:%u"
 # ps2_dmac.c
 ps2_dmac_write(uint64_t addr, uint64_t value) "addr 0x%04" PRIx64 " value 0x%08" PRIx64
 ps2_dmac_irq(uint32_t stat, int level) "stat 0x%08" PRIx32 " irq %d"
+
+# ps2_iop_dma.c
+ps2_iop_dma_read(unsigned bank, uint64_t addr, unsigned size, uint32_t value) "bank %u addr 0x%02" PRIx64 " size %u value 0x%08" PRIx32
+ps2_iop_dma_write(unsigned bank, uint64_t addr, unsigned size, uint64_t value) "bank %u addr 0x%02" PRIx64 " size %u value 0x%08" PRIx64
+ps2_iop_dma_start(int ch, uint32_t madr, uint32_t bcr, uint32_t chcr, uint32_t tadr) "ch %d madr 0x%08" PRIx32 " bcr 0x%08" PRIx32 " chcr 0x%08" PRIx32 " tadr 0x%08" PRIx32
+ps2_iop_dma_done(int ch) "ch %d"
+ps2_iop_dma_irq(uint32_t dicr, uint32_t dicr2, int level) "dicr 0x%08" PRIx32 " dicr2 0x%08" PRIx32 " irq %d"
