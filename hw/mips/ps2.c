@@ -1,0 +1,251 @@
+/*
+ * Sony PlayStation 2
+ *
+ * Copyright (c) 2026 Process Mission
+ * Copyright (c) 2026 Mig Yang <temashking@foxmail.com>
+ *
+ * SPDX-License-Identifier: GPL-2.0-or-later
+ */
+
+#include "qemu/osdep.h"
+#include "qemu/units.h"
+#include "qapi/error.h"
+#include "qemu/error-report.h"
+#include "target/mips/cpu.h"
+#include "hw/core/boards.h"
+#include "hw/core/loader.h"
+#include "hw/core/qdev-properties.h"
+#include "hw/core/sysbus.h"
+#include "hw/mips/mips.h"
+#include "hw/mips/ps2_ee.h"
+#include "hw/misc/unimp.h"
+#include "system/address-spaces.h"
+#include "system/system.h"
+#include "elf.h"
+
+#define PS2_RAM_SIZE        (32 * MiB)
+#define PS2_ROM1_BASE       0x1e000000
+#define PS2_ROM2_BASE       0x1e400000
+#define PS2_ROM0_BASE       0x1fc00000
+#define PS2_ROM_SIZE        (4 * MiB)
+
+#define PS2_UNIMPLEMENTED(name, base, size) \
+    { "unimpl-" name, "ps2." name, base, size, -1000 }
+
+static const hwaddr ps2_rom_base[] = {
+    PS2_ROM0_BASE, PS2_ROM1_BASE, PS2_ROM2_BASE,
+};
+
+#define TYPE_PS2_MACHINE    MACHINE_TYPE_NAME("ps2")
+OBJECT_DECLARE_SIMPLE_TYPE(PS2MachineState, PS2_MACHINE)
+
+struct PS2MachineState {
+    MachineState parent_obj;
+
+    MemoryRegion rom[ARRAY_SIZE(ps2_rom_base)];
+};
+
+static const UnimplementedDeviceConfig ps2_unimpl_devices[] = {
+    PS2_UNIMPLEMENTED("dve", 0x1a000000, 0x10000),
+    { }
+};
+
+#define PS2_ROMVER_LEN      14
+
+/* Each ROM file is padded to a multiple of 16 bytes. */
+#define PS2_ROM_ALIGN       16
+
+typedef struct PS2RomDirEntry {
+    char name[10];
+    uint16_t extinfo_size;
+    uint32_t size;
+} QEMU_PACKED PS2RomDirEntry;
+
+/*
+ * A BIOS image has a ROMDIR, which starts with RESET, the file at offset 0,
+ * and lists a ROMVER file inside the image.  Small images (such as FPS2BIOS
+ * or test images) are accepted as long as ROMVER lies inside the image.
+ * Store the offset of ROMVER in *romver and return false if there is none.
+ */
+static bool ps2_find_romver(const uint8_t *image, size_t size,
+                            uint64_t *romver)
+{
+    const PS2RomDirEntry *dir = (const PS2RomDirEntry *)image;
+    size_t n = size / sizeof(PS2RomDirEntry), i;
+    uint64_t offset = 0;
+
+    for (i = 0; i < n; i++) {
+        if (!strncmp(dir[i].name, "RESET", sizeof(dir[i].name))) {
+            break;
+        }
+    }
+    for (; i < n && dir[i].name[0] &&
+           strnlen(dir[i].name, sizeof(dir[i].name)) < sizeof(dir[i].name);
+         i++) {
+        if (!strncmp(dir[i].name, "ROMVER", sizeof(dir[i].name))) {
+            *romver = offset;
+            return offset + PS2_ROMVER_LEN <= size;
+        }
+        offset += ROUND_UP((uint64_t)(uint32_t)ldl_le_p(&dir[i].size),
+                           PS2_ROM_ALIGN);
+    }
+    return false;
+}
+
+/*
+ * Reset code for an ELF kernel: the EE leaves Status as a BIOS does
+ * (0x10410000 = CU0 | BEV | EIE) and jumps to the kernel entry, while
+ * the IOP, which has a smaller processor ID, waits in a loop.
+ */
+static void ps2_write_elf_reset(uint8_t *rom, uint32_t entry)
+{
+    const uint32_t code[] = {
+        0x401a7800,                     /* mfc0 k0, PRId */
+        0x00000000,                     /* nop */
+        0x2f5a0100,                     /* sltiu k0, k0, 0x100 */
+        0x17400008,                     /* bnez k0, 1f */
+        0x00000000,                     /* nop */
+        0x3c081041,                     /* lui t0, 0x1041 (CU0 | BEV | EIE) */
+        0x40886000,                     /* mtc0 t0, Status */
+        0x0000040f,                     /* sync.p */
+        0x3c080000 | (entry >> 16),     /* lui t0, %hi(entry) */
+        0x35080000 | (entry & 0xffff),  /* ori t0, t0, %lo(entry) */
+        0x01000008,                     /* jr t0 */
+        0x00000000,                     /* nop */
+        0x1000ffff,                     /* 1: b 1b */
+        0x00000000,                     /* nop */
+    };
+
+    for (int i = 0; i < ARRAY_SIZE(code); i++) {
+        stl_le_p(rom + i * 4, code[i]);
+    }
+}
+
+/*
+ * ROM0 holds a PS2 BIOS image given with -kernel, or reset code that
+ * starts an ELF kernel.
+ */
+static void ps2_load_rom0(PS2MachineState *pms, uint8_t *rom)
+{
+    MachineState *machine = MACHINE(pms);
+    const char *filename = machine->kernel_filename;
+    uint8_t ident[EI_NIDENT] = { 0 };
+    uint64_t entry, offset;
+    int64_t file_size;
+    ssize_t size;
+
+    if (machine->initrd_filename) {
+        warn_report("-initrd is ignored: the kernel has no way to find it");
+    }
+    if (!filename) {
+        return;
+    }
+
+    size = load_image_size(filename, ident, sizeof(ident));
+    if (size < 0) {
+        error_report("could not read '%s'", filename);
+        exit(1);
+    }
+    if (size < SELFMAG || memcmp(ident, ELFMAG, SELFMAG)) {
+        file_size = get_image_size(filename, NULL);
+        if (file_size > PS2_ROM_SIZE) {
+            warn_report("'%s' is larger than 4 MiB; only the first 4 MiB are "
+                        "mapped", filename);
+        }
+        /* As on a real ROM, only the first 4 MiB of a BIOS image are seen. */
+        size = load_image_size(filename, rom, PS2_ROM_SIZE);
+        if (size < 0) {
+            error_report("could not read '%s'", filename);
+            exit(1);
+        }
+        if (!ps2_find_romver(rom, size, &offset)) {
+            error_report("'%s' is neither a PS2 BIOS image nor an ELF kernel",
+                         filename);
+            exit(1);
+        }
+        return;
+    }
+
+    if (size < EI_NIDENT || ident[EI_CLASS] != ELFCLASS32 ||
+        ident[EI_DATA] != ELFDATA2LSB) {
+        error_report("kernel '%s' must be a 32-bit little-endian ELF",
+                     filename);
+        exit(1);
+    }
+
+    size = load_elf(filename, NULL, cpu_mips_kseg0_to_phys, NULL, &entry,
+                    NULL, NULL, NULL, ELFDATA2LSB, EM_MIPS, 1, 0);
+    if (size < 0) {
+        error_report("could not load kernel '%s': %s", filename,
+                     load_elf_strerror(size));
+        exit(1);
+    }
+    if (entry < 0x80000000u || entry >= 0xa0000000u ||
+        !QEMU_IS_ALIGNED(entry, 4)) {
+        error_report("kernel '%s' entry 0x%" PRIx64 " must be word-aligned "
+                     "in KSEG0", filename, entry);
+        exit(1);
+    }
+    ps2_write_elf_reset(rom, entry);
+}
+
+static void ps2_init(MachineState *machine)
+{
+    PS2MachineState *pms = PS2_MACHINE(machine);
+    MemoryRegion *sysmem = get_system_memory();
+    DeviceState *ee;
+
+    if (machine->ram_size != PS2_RAM_SIZE) {
+        error_report("the PS2 has 32 MiB of RAM");
+        exit(1);
+    }
+
+    memory_region_add_subregion(sysmem, 0, machine->ram);
+    /* The boot ROM, the DVD player ROM and the Chinese font ROM. */
+    for (int i = 0; i < ARRAY_SIZE(ps2_rom_base); i++) {
+        g_autofree char *name = g_strdup_printf("ps2.rom%d", i);
+
+        /* memory_region_register_ram() needs a NULL or DeviceState owner. */
+        memory_region_init_rom(&pms->rom[i], NULL, name, PS2_ROM_SIZE,
+                               &error_fatal);
+        memory_region_add_subregion(sysmem, ps2_rom_base[i], &pms->rom[i]);
+    }
+
+    ee = qdev_new(TYPE_PS2_EE);
+    object_property_add_child(OBJECT(machine), "ee", OBJECT(ee));
+    qdev_prop_set_string(ee, "cpu-type", machine->cpu_type);
+    object_property_set_link(OBJECT(ee), "memory", OBJECT(sysmem),
+                             &error_abort);
+    qdev_realize_and_unref(ee, NULL, &error_fatal);
+
+    create_unimplemented_devices(OBJECT(machine), sysmem, ps2_unimpl_devices);
+
+    ps2_load_rom0(pms, memory_region_get_ram_ptr(&pms->rom[0]));
+}
+
+static void ps2_machine_class_init(ObjectClass *oc, const void *data)
+{
+    static const char *const valid_cpu_types[] = {
+        MIPS_CPU_TYPE_NAME("R5900"),
+        NULL
+    };
+    MachineClass *mc = MACHINE_CLASS(oc);
+
+    mc->desc = "Sony PlayStation 2";
+    mc->init = ps2_init;
+    mc->default_cpu_type = MIPS_CPU_TYPE_NAME("R5900");
+    mc->valid_cpu_types = valid_cpu_types;
+    mc->default_ram_size = PS2_RAM_SIZE;
+    mc->default_ram_id = "ps2.ram";
+}
+
+static const TypeInfo ps2_machine_types[] = {
+    {
+        .name = TYPE_PS2_MACHINE,
+        .parent = TYPE_MACHINE,
+        .instance_size = sizeof(PS2MachineState),
+        .class_init = ps2_machine_class_init,
+    },
+};
+
+DEFINE_TYPES(ps2_machine_types)

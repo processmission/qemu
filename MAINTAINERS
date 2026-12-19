@@ -1736,9 +1736,13 @@ PlayStation 2
 M: Mig Yang <temashking@foxmail.com>
 S: Odd Fixes
 F: hw/intc/ps2_intc.c
+F: hw/mips/ps2.c
+F: hw/mips/ps2_ee.c
 F: include/hw/intc/ps2_intc.h
+F: include/hw/mips/ps2_ee.h
 F: target/mips/tcg/system/tx79*
 F: target/mips/tcg/tx79*
+F: tests/qtest/ps2-test.c
 
 OpenRISC Machines
 -----------------

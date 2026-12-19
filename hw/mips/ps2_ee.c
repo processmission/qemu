@@ -1,0 +1,127 @@
+/*
+ * Sony PlayStation 2 Emotion Engine
+ *
+ * Copyright (c) 2026 Process Mission
+ * Copyright (c) 2026 Mig Yang <temashking@foxmail.com>
+ *
+ * SPDX-License-Identifier: GPL-2.0-or-later
+ */
+
+#include "qemu/osdep.h"
+#include "qemu/units.h"
+#include "qapi/error.h"
+#include "hw/core/clock.h"
+#include "hw/core/qdev-clock.h"
+#include "hw/core/qdev-properties.h"
+#include "hw/mips/mips.h"
+#include "hw/mips/ps2_ee.h"
+#include "hw/misc/unimp.h"
+#include "system/reset.h"
+
+#define PS2_EE_INTC_BASE        0x1000f000
+
+#define PS2_EE_UNIMPLEMENTED(name, base, size) \
+    { "unimpl-" name, "ps2." name, base, size, -1000 }
+
+static const UnimplementedDeviceConfig ps2_ee_unimpl_devices[] = {
+    PS2_EE_UNIMPLEMENTED("ipu", 0x10002000, 0x1000),
+    PS2_EE_UNIMPLEMENTED("ipu-fifo", 0x10007000, 0x1000),
+    PS2_EE_UNIMPLEMENTED("dmac-ctrl", 0x1000e000, 0x1000),
+    /* The rest of the INTC, SIO, SIF, MCH and DMAC page */
+    PS2_EE_UNIMPLEMENTED("ee-sysregs", 0x1000f000, 0x1000),
+    { }
+};
+
+static void ps2_ee_map(PS2EEState *s, SysBusDevice *sbd, int n, hwaddr base)
+{
+    memory_region_add_subregion(s->memory, base,
+                                sysbus_mmio_get_region(sbd, n));
+}
+
+static void ps2_ee_init(Object *obj)
+{
+    PS2EEState *s = PS2_EE(obj);
+
+    s->cpuclk = clock_new(obj, "cpu-refclk");
+    object_initialize_child(obj, "cluster", &s->cluster, TYPE_CPU_CLUSTER);
+    qdev_prop_set_uint32(DEVICE(&s->cluster), "cluster-id", 0);
+    object_initialize_child(obj, "intc", &s->intc, TYPE_PS2_INTC);
+    qdev_pass_gpios(DEVICE(&s->intc), DEVICE(obj), NULL);
+}
+
+static void ps2_ee_realize(DeviceState *dev, Error **errp)
+{
+    PS2EEState *s = PS2_EE(dev);
+    DeviceState *cpu;
+    SysBusDevice *sbd;
+    CPUMIPSState *env;
+
+    if (!s->memory || !s->cpu_type) {
+        error_setg(errp, "%s: the memory and cpu-type properties must be set",
+                   TYPE_PS2_EE);
+        return;
+    }
+
+    if (strcmp(s->cpu_type, MIPS_CPU_TYPE_NAME("R5900"))) {
+        error_setg(errp, "%s requires an R5900 CPU", TYPE_PS2_EE);
+        return;
+    }
+
+    clock_set_hz(s->cpuclk, PS2_EE_CLOCK_HZ);
+    cpu = qdev_new(s->cpu_type);
+    env = &MIPS_CPU(cpu)->env;
+    object_property_add_child(OBJECT(&s->cluster), "cpu", OBJECT(cpu));
+    qdev_connect_clock_in(cpu, "clk-in", s->cpuclk);
+    object_property_set_bool(OBJECT(cpu), "big-endian", false, &error_abort);
+    object_property_set_link(OBJECT(cpu), "memory", OBJECT(s->memory),
+                             &error_abort);
+    /* The cluster must hold the CPU when it is realized. */
+    if (!qdev_realize(DEVICE(&s->cluster), NULL, errp)) {
+        object_unref(OBJECT(cpu));
+        return;
+    }
+    if (!qdev_realize_and_unref(cpu, NULL, errp)) {
+        return;
+    }
+    s->cpu = MIPS_CPU(cpu);
+    cpu_mips_irq_init_cpu(s->cpu);
+    cpu_mips_clock_init(s->cpu);
+    qemu_register_resettable(OBJECT(s->cpu));
+
+    sbd = SYS_BUS_DEVICE(&s->intc);
+    if (!sysbus_realize(sbd, errp)) {
+        return;
+    }
+    ps2_ee_map(s, sbd, 0, PS2_EE_INTC_BASE);
+    sysbus_connect_irq(sbd, 0, env->irq[2]);
+
+    create_unimplemented_devices(OBJECT(s), s->memory, ps2_ee_unimpl_devices);
+}
+
+static const Property ps2_ee_properties[] = {
+    DEFINE_PROP_STRING("cpu-type", PS2EEState, cpu_type),
+    DEFINE_PROP_LINK("memory", PS2EEState, memory, TYPE_MEMORY_REGION,
+                     MemoryRegion *),
+};
+
+static void ps2_ee_class_init(ObjectClass *klass, const void *data)
+{
+    DeviceClass *dc = DEVICE_CLASS(klass);
+
+    dc->realize = ps2_ee_realize;
+    /* The EE is part of the PS2 machine. */
+    dc->user_creatable = false;
+    device_class_set_props(dc, ps2_ee_properties);
+}
+
+static const TypeInfo ps2_ee_types[] = {
+    {
+        .name = TYPE_PS2_EE,
+        .parent = TYPE_DEVICE,
+        .instance_size = sizeof(PS2EEState),
+        .instance_init = ps2_ee_init,
+        .class_init = ps2_ee_class_init,
+    },
+};
+
+DEFINE_TYPES(ps2_ee_types);
