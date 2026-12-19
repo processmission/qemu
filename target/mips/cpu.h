@@ -67,6 +67,22 @@ struct CPUMIPSFPUContext {
     /* fcsr */
     uint32_t fcr31_rw_bitmask;
     uint32_t fcr31;
+    /* TX79 FPU accumulator, for ADDA/MULA/MADD and related instructions. */
+    uint32_t tx79_acc;
+/* The TX79 FCR31: C, the I/D/O/U flags and their sticky SI/SD/SO/SU. */
+#define TX79_FCR31_C           (1 << 23)
+#define TX79_FCR31_I           (1 << 17)
+#define TX79_FCR31_D           (1 << 16)
+#define TX79_FCR31_O           (1 << 15)
+#define TX79_FCR31_U           (1 << 14)
+#define TX79_FCR31_SI          (1 << 6)
+#define TX79_FCR31_SD          (1 << 5)
+#define TX79_FCR31_SO          (1 << 4)
+#define TX79_FCR31_SU          (1 << 3)
+#define TX79_FCR31_OU          (TX79_FCR31_O | TX79_FCR31_U)
+#define TX79_FCR31_SOU         (TX79_FCR31_SO | TX79_FCR31_SU)
+#define TX79_FCR31_MASK        0x0083c078
+#define TX79_FCR31_ONES        0x01000001
 #define FCR31_FS 24
 #define FCR31_ABS2008 19
 #define FCR31_NAN2008 18

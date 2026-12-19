@@ -694,7 +694,317 @@ static bool trans_BC0(DisasContext *ctx, arg_BC0 *a)
     ctx->btarget = ctx->base.pc_next + 4 + (a->offset << 2);
     return true;
 }
+/*
+ *     COP1 (FPU)
+ *     ----------
+ * The FPU has single format only, rounds toward zero, and clamps
+ * operands and results to normal numbers (see tx79_fpu_helper.c).
+ * ADDA.S, SUBA.S, MULA.S, MADDA.S and MSUBA.S write the accumulator,
+ * which MADD.S and MSUB.S read.
+ */
+
+static bool tx79_cp1_enabled(DisasContext *ctx)
+{
+    if (!(ctx->hflags & MIPS_HFLAG_FPU)) {
+        generate_exception_err(ctx, EXCP_CpU, 1);
+        return false;
+    }
+    return true;
+}
+
+static void gen_store_acc(TCGv_i32 t)
+{
+    tcg_gen_st_i32(t, tcg_env, offsetof(CPUMIPSState, active_fpu.tx79_acc));
+}
+
+static bool trans_CFC1(DisasContext *ctx, arg_cop1 *a)
+{
+    TCGv t0 = tcg_temp_new();
+
+    if (!tx79_cp1_enabled(ctx)) {
+        return true;
+    }
+    switch (a->fs) {
+    case 0:
+        tcg_gen_movi_tl(t0, 0x2e00);
+        break;
+    case 31:
+        {
+            TCGv_i32 t32 = tcg_temp_new_i32();
+
+            tcg_gen_andi_i32(t32, fpu_fcr31, TX79_FCR31_MASK);
+            tcg_gen_ori_i32(t32, t32, TX79_FCR31_ONES);
+            tcg_gen_ext_i32_tl(t0, t32);
+        }
+        break;
+    default:
+        tcg_gen_movi_tl(t0, 0);
+        break;
+    }
+    gen_store_gpr(t0, a->rt);
+    return true;
+}
+
+static bool trans_CTC1(DisasContext *ctx, arg_cop1 *a)
+{
+    TCGv t0 = tcg_temp_new();
+
+    if (!tx79_cp1_enabled(ctx)) {
+        return true;
+    }
+    if (a->fs == 31) {
+        gen_load_gpr(t0, a->rt);
+        tcg_gen_trunc_tl_i32(fpu_fcr31, t0);
+        tcg_gen_andi_i32(fpu_fcr31, fpu_fcr31, TX79_FCR31_MASK);
+        tcg_gen_ori_i32(fpu_fcr31, fpu_fcr31, TX79_FCR31_ONES);
+    }
+    return true;
+}
+
+typedef void gen_fp3_fn(TCGv_i32, TCGv_env, TCGv_i32, TCGv_i32);
+
+/* fd, or ACC for a negative fd, = fn(fs, ft) */
+static bool gen_fp3(DisasContext *ctx, arg_fp *a, gen_fp3_fn *fn, int fd)
+{
+    TCGv_i32 fs = tcg_temp_new_i32();
+    TCGv_i32 ft = tcg_temp_new_i32();
+
+    if (!tx79_cp1_enabled(ctx)) {
+        return true;
+    }
+    gen_load_fpr32(ctx, fs, a->fs);
+    gen_load_fpr32(ctx, ft, a->ft);
+    fn(fs, tcg_env, fs, ft);
+    if (fd < 0) {
+        gen_store_acc(fs);
+    } else {
+        gen_store_fpr32(ctx, fs, fd);
+    }
+    return true;
+}
+
+static bool trans_ADD_S(DisasContext *ctx, arg_fp *a)
+{
+    return gen_fp3(ctx, a, gen_helper_tx79_add_s, a->fd);
+}
+
+static bool trans_SUB_S(DisasContext *ctx, arg_fp *a)
+{
+    return gen_fp3(ctx, a, gen_helper_tx79_sub_s, a->fd);
+}
+
+static bool trans_MUL_S(DisasContext *ctx, arg_fp *a)
+{
+    return gen_fp3(ctx, a, gen_helper_tx79_mul_s, a->fd);
+}
+
+static bool trans_DIV_S(DisasContext *ctx, arg_fp *a)
+{
+    return gen_fp3(ctx, a, gen_helper_tx79_div_s, a->fd);
+}
+
+static bool trans_RSQRT_S(DisasContext *ctx, arg_fp *a)
+{
+    return gen_fp3(ctx, a, gen_helper_tx79_rsqrt_s, a->fd);
+}
+
+static bool trans_ADDA_S(DisasContext *ctx, arg_fp *a)
+{
+    return gen_fp3(ctx, a, gen_helper_tx79_add_s, -1);
+}
+
+static bool trans_SUBA_S(DisasContext *ctx, arg_fp *a)
+{
+    return gen_fp3(ctx, a, gen_helper_tx79_sub_s, -1);
+}
+
+static bool trans_MULA_S(DisasContext *ctx, arg_fp *a)
+{
+    return gen_fp3(ctx, a, gen_helper_tx79_mul_s, -1);
+}
+
+static bool gen_madd(DisasContext *ctx, arg_fp *a, bool sub, int fd)
+{
+    TCGv_i32 fs = tcg_temp_new_i32();
+    TCGv_i32 ft = tcg_temp_new_i32();
+
+    if (!tx79_cp1_enabled(ctx)) {
+        return true;
+    }
+    gen_load_fpr32(ctx, fs, a->fs);
+    gen_load_fpr32(ctx, ft, a->ft);
+    gen_helper_tx79_madd_s(fs, tcg_env, fs, ft, tcg_constant_i32(sub));
+    if (fd < 0) {
+        gen_store_acc(fs);
+    } else {
+        gen_store_fpr32(ctx, fs, fd);
+    }
+    return true;
+}
+
+static bool trans_MADD_S(DisasContext *ctx, arg_fp *a)
+{
+    return gen_madd(ctx, a, false, a->fd);
+}
+
+static bool trans_MSUB_S(DisasContext *ctx, arg_fp *a)
+{
+    return gen_madd(ctx, a, true, a->fd);
+}
+
+static bool trans_MADDA_S(DisasContext *ctx, arg_fp *a)
+{
+    return gen_madd(ctx, a, false, -1);
+}
+
+static bool trans_MSUBA_S(DisasContext *ctx, arg_fp *a)
+{
+    return gen_madd(ctx, a, true, -1);
+}
+
+static bool trans_SQRT_S(DisasContext *ctx, arg_fp *a)
+{
+    TCGv_i32 t0 = tcg_temp_new_i32();
+
+    if (!tx79_cp1_enabled(ctx)) {
+        return true;
+    }
+    gen_load_fpr32(ctx, t0, a->ft);
+    gen_helper_tx79_sqrt_s(t0, tcg_env, t0);
+    gen_store_fpr32(ctx, t0, a->fd);
+    return true;
+}
+
+/* ABS.S, MOV.S and NEG.S: fd = fs with the sign cleared, kept or flipped */
+static bool gen_fp_sign(DisasContext *ctx, arg_fp *a, int op)
+{
+    TCGv_i32 t0 = tcg_temp_new_i32();
+
+    if (!tx79_cp1_enabled(ctx)) {
+        return true;
+    }
+    gen_load_fpr32(ctx, t0, a->fs);
+    if (op < 0) {
+        tcg_gen_andi_i32(t0, t0, 0x7fffffff);
+    } else if (op > 0) {
+        tcg_gen_xori_i32(t0, t0, 0x80000000);
+    }
+    if (op) {
+        tcg_gen_andi_i32(fpu_fcr31, fpu_fcr31, ~TX79_FCR31_OU);
+    }
+    gen_store_fpr32(ctx, t0, a->fd);
+    return true;
+}
+
+static bool trans_ABS_S(DisasContext *ctx, arg_fp *a)
+{
+    return gen_fp_sign(ctx, a, -1);
+}
+
+static bool trans_MOV_S(DisasContext *ctx, arg_fp *a)
+{
+    return gen_fp_sign(ctx, a, 0);
+}
+
+static bool trans_NEG_S(DisasContext *ctx, arg_fp *a)
+{
+    return gen_fp_sign(ctx, a, 1);
+}
+
+/*
+ * MAX.S and MIN.S compare the bits as signed integers, which orders two
+ * floats unless both are negative.
+ */
+static bool gen_fp_minmax(DisasContext *ctx, arg_fp *a, bool max)
+{
+    TCGv_i32 fs = tcg_temp_new_i32();
+    TCGv_i32 ft = tcg_temp_new_i32();
+    TCGv_i32 lo = tcg_temp_new_i32();
+    TCGv_i32 hi = tcg_temp_new_i32();
+    TCGv_i32 neg = tcg_temp_new_i32();
+
+    if (!tx79_cp1_enabled(ctx)) {
+        return true;
+    }
+    gen_load_fpr32(ctx, fs, a->fs);
+    gen_load_fpr32(ctx, ft, a->ft);
+    tcg_gen_smin_i32(lo, fs, ft);
+    tcg_gen_smax_i32(hi, fs, ft);
+    tcg_gen_and_i32(neg, fs, ft);
+    tcg_gen_movcond_i32(TCG_COND_LT, fs, neg, tcg_constant_i32(0),
+                        max ? lo : hi, max ? hi : lo);
+    tcg_gen_andi_i32(fpu_fcr31, fpu_fcr31, ~TX79_FCR31_OU);
+    gen_store_fpr32(ctx, fs, a->fd);
+    return true;
+}
+
+static bool trans_MAX_S(DisasContext *ctx, arg_fp *a)
+{
+    return gen_fp_minmax(ctx, a, true);
+}
+
+static bool trans_MIN_S(DisasContext *ctx, arg_fp *a)
+{
+    return gen_fp_minmax(ctx, a, false);
+}
+
+static bool trans_C_S(DisasContext *ctx, arg_C_S *a)
+{
+    TCGv_i32 fs = tcg_temp_new_i32();
+    TCGv_i32 ft = tcg_temp_new_i32();
+
+    if (!tx79_cp1_enabled(ctx)) {
+        return true;
+    }
+    gen_load_fpr32(ctx, fs, a->fs);
+    gen_load_fpr32(ctx, ft, a->ft);
+    gen_helper_tx79_c_s(tcg_env, fs, ft, tcg_constant_i32(a->cond));
+    return true;
+}
+
+static bool gen_fp_cvt(DisasContext *ctx, arg_fp *a,
+                       void (*fn)(TCGv_i32, TCGv_i32))
+{
+    TCGv_i32 t0 = tcg_temp_new_i32();
+
+    if (!tx79_cp1_enabled(ctx)) {
+        return true;
+    }
+    gen_load_fpr32(ctx, t0, a->fs);
+    fn(t0, t0);
+    gen_store_fpr32(ctx, t0, a->fd);
+    return true;
+}
+
+static bool trans_CVT_S_W(DisasContext *ctx, arg_fp *a)
+{
+    return gen_fp_cvt(ctx, a, gen_helper_tx79_cvt_s_w);
+}
+
+static bool trans_CVT_W_S(DisasContext *ctx, arg_fp *a)
+{
+    return gen_fp_cvt(ctx, a, gen_helper_tx79_cvt_w_s);
+}
+
+/* Any other COP1 instruction is reserved. */
+static bool trans_COP1(DisasContext *ctx, arg_COP1 *a)
+{
+    switch (a->rs) {
+    case 0:     /* MFC1 */
+    case 4:     /* MTC1 */
+    case 8:     /* BC1 */
+        return false;
+    }
+    if (tx79_cp1_enabled(ctx)) {
+        gen_reserved_instruction(ctx);
+    }
+    return true;
+}
 #else
+/*
+ * User-mode emulation keeps the common IEEE 754 FPU decoder, matching
+ * Linux kernel trapping/emulation on the R5900.
+ */
 #define GEN_FALSE_TRANS(name)                                   \
 static bool trans_##name(DisasContext *ctx, arg_##name * a)     \
 {                                                               \
@@ -704,4 +1014,28 @@ static bool trans_##name(DisasContext *ctx, arg_##name * a)     \
 GEN_FALSE_TRANS(EI)
 GEN_FALSE_TRANS(DI)
 GEN_FALSE_TRANS(BC0)
+GEN_FALSE_TRANS(C_S)
+GEN_FALSE_TRANS(COP1)
+GEN_FALSE_TRANS(CFC1)
+GEN_FALSE_TRANS(CTC1)
+GEN_FALSE_TRANS(ADD_S)
+GEN_FALSE_TRANS(SUB_S)
+GEN_FALSE_TRANS(MUL_S)
+GEN_FALSE_TRANS(DIV_S)
+GEN_FALSE_TRANS(SQRT_S)
+GEN_FALSE_TRANS(ABS_S)
+GEN_FALSE_TRANS(MOV_S)
+GEN_FALSE_TRANS(NEG_S)
+GEN_FALSE_TRANS(RSQRT_S)
+GEN_FALSE_TRANS(ADDA_S)
+GEN_FALSE_TRANS(SUBA_S)
+GEN_FALSE_TRANS(MULA_S)
+GEN_FALSE_TRANS(MADD_S)
+GEN_FALSE_TRANS(MSUB_S)
+GEN_FALSE_TRANS(MADDA_S)
+GEN_FALSE_TRANS(MSUBA_S)
+GEN_FALSE_TRANS(CVT_W_S)
+GEN_FALSE_TRANS(MAX_S)
+GEN_FALSE_TRANS(MIN_S)
+GEN_FALSE_TRANS(CVT_S_W)
 #endif
