@@ -361,3 +361,8 @@ riscv_aplic_write(uint64_t offset, unsigned size, uint64_t value) "offset: 0x%" 
 # ps2_intc.c
 ps2_intc_set_irq(int irq, int level, uint32_t stat, uint32_t mask) "irq %d level %d stat 0x%04" PRIx32 " mask 0x%04" PRIx32
 ps2_intc_write(uint32_t addr, uint32_t value, uint32_t stat, uint32_t mask) "addr 0x%02" PRIx32 " value 0x%04" PRIx32 " stat 0x%04" PRIx32 " mask 0x%04" PRIx32
+
+# ps2_iop_intc.c
+ps2_iop_intc_read(uint64_t addr, unsigned size, uint32_t value) "addr 0x%02" PRIx64 " size %u value 0x%08x"
+ps2_iop_intc_write(uint64_t addr, unsigned size, uint64_t value) "addr 0x%02" PRIx64 " size %u value 0x%08" PRIx64
+ps2_iop_intc_update(uint32_t stat, uint32_t mask, uint32_t ctrl, int level) "stat 0x%08x mask 0x%08x ctrl %u irq %d"

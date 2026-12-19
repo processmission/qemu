@@ -127,3 +127,6 @@ config LOONGARCH_DINTC
 
 config PS2_INTC
     bool
+
+config PS2_IOP_INTC
+    bool
