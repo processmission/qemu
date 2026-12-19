@@ -157,6 +157,74 @@ static bool trans_PSUBW(DisasContext *ctx, arg_r *a)
     return trans_parallel_arith(ctx, a, tcg_gen_vec_sub32_i64);
 }
 
+/* Parallel Add Byte */
+static bool trans_PADDB(DisasContext *ctx, arg_r *a)
+{
+    return trans_parallel_arith(ctx, a, tcg_gen_vec_add8_i64);
+}
+
+/* Parallel Add Halfword */
+static bool trans_PADDH(DisasContext *ctx, arg_r *a)
+{
+    return trans_parallel_arith(ctx, a, tcg_gen_vec_add16_i64);
+}
+
+/* Parallel Add Word */
+static bool trans_PADDW(DisasContext *ctx, arg_r *a)
+{
+    return trans_parallel_arith(ctx, a, tcg_gen_vec_add32_i64);
+}
+
+/*
+ * The other MMIs work on the 128-bit GPRs, HI and LO in env through
+ * helpers, given the register numbers.
+ */
+typedef void gen_mmi_fn(TCGv_env, TCGv_i32, TCGv_i32, TCGv_i32);
+
+static bool gen_mmi(DisasContext *ctx, arg_r *a, gen_mmi_fn *fn)
+{
+    fn(tcg_env, tcg_constant_i32(a->rd), tcg_constant_i32(a->rs),
+       tcg_constant_i32(a->rt));
+    return true;
+}
+
+TRANS(PADSBH, gen_mmi, gen_helper_mmi_padsbh)
+TRANS(PADDSB, gen_mmi, gen_helper_mmi_paddsb)
+TRANS(PSUBSB, gen_mmi, gen_helper_mmi_psubsb)
+TRANS(PADDSH, gen_mmi, gen_helper_mmi_paddsh)
+TRANS(PSUBSH, gen_mmi, gen_helper_mmi_psubsh)
+TRANS(PADDSW, gen_mmi, gen_helper_mmi_paddsw)
+TRANS(PSUBSW, gen_mmi, gen_helper_mmi_psubsw)
+TRANS(PADDUB, gen_mmi, gen_helper_mmi_paddub)
+TRANS(PSUBUB, gen_mmi, gen_helper_mmi_psubub)
+TRANS(PADDUH, gen_mmi, gen_helper_mmi_padduh)
+TRANS(PSUBUH, gen_mmi, gen_helper_mmi_psubuh)
+TRANS(PSUBUW, gen_mmi, gen_helper_mmi_psubuw)
+
+static void gen_paddusw_i64(TCGv_i64 d, TCGv_i64 a, TCGv_i64 b)
+{
+    TCGv_i64 max = tcg_constant_i64(UINT32_MAX);
+    TCGv_i64 lo = tcg_temp_new_i64();
+    TCGv_i64 hi = tcg_temp_new_i64();
+    TCGv_i64 t = tcg_temp_new_i64();
+
+    tcg_gen_ext32u_i64(lo, a);
+    tcg_gen_ext32u_i64(t, b);
+    tcg_gen_add_i64(lo, lo, t);
+    tcg_gen_umin_i64(lo, lo, max);
+    tcg_gen_shri_i64(hi, a, 32);
+    tcg_gen_shri_i64(t, b, 32);
+    tcg_gen_add_i64(hi, hi, t);
+    tcg_gen_umin_i64(hi, hi, max);
+    tcg_gen_deposit_i64(d, lo, hi, 32, 32);
+}
+
+/* Parallel Add with Unsigned saturation Word */
+static bool trans_PADDUW(DisasContext *ctx, arg_r *a)
+{
+    return trans_parallel_arith(ctx, a, gen_paddusw_i64);
+}
+
 /*
  *     Min/Max (4 instructions)
  *     ------------------------
@@ -166,12 +234,20 @@ static bool trans_PSUBW(DisasContext *ctx, arg_r *a)
  * PMINW   rd, rs, rt        Parallel Minimum Word
  */
 
+TRANS(PMAXH, gen_mmi, gen_helper_mmi_pmaxh)
+TRANS(PMINH, gen_mmi, gen_helper_mmi_pminh)
+TRANS(PMAXW, gen_mmi, gen_helper_mmi_pmaxw)
+TRANS(PMINW, gen_mmi, gen_helper_mmi_pminw)
+
 /*
  *     Absolute (2 instructions)
  *     -------------------------
  * PABSH   rd, rt            Parallel Absolute Halfword
  * PABSW   rd, rt            Parallel Absolute Word
  */
+
+TRANS(PABSH, gen_mmi, gen_helper_mmi_pabsh)
+TRANS(PABSW, gen_mmi, gen_helper_mmi_pabsw)
 
 /*
  *     Logical (4 instructions)
@@ -219,6 +295,57 @@ static bool trans_PNOR(DisasContext *ctx, arg_r *a)
  * PSRLVW  rd, rt, rs        Parallel Shift Right Logical Variable Word
  * PSRAVW  rd, rt, rs        Parallel Shift Right Arithmetic Variable Word
  */
+
+/* op: -1 shifts left, 0 right logical, 1 right arithmetic */
+static bool trans_parallel_shift(DisasContext *ctx, arg_r *a, unsigned wlen,
+                                 int op)
+{
+    int sh = wlen == 16 ? a->sa & 0xf : a->sa;
+    TCGv_i64 t0, t1, t2;
+
+    if (a->rd == 0) {
+        /* nop */
+        return true;
+    }
+
+    t0 = tcg_temp_new_i64();
+    t1 = tcg_temp_new_i64();
+    t2 = tcg_temp_new_i64();
+
+    for (int half = 0; half < 2; half++) {
+        if (half) {
+            gen_load_gpr_hi(t0, a->rt);
+        } else {
+            gen_load_gpr(t0, a->rt);
+        }
+        tcg_gen_movi_i64(t1, 0);
+        for (int i = 0; i < 64 / wlen; i++) {
+            if (op > 0) {
+                tcg_gen_sextract_i64(t2, t0, wlen * i, wlen);
+                tcg_gen_sari_i64(t2, t2, sh);
+            } else if (op == 0) {
+                tcg_gen_extract_i64(t2, t0, wlen * i, wlen);
+                tcg_gen_shri_i64(t2, t2, sh);
+            } else {
+                tcg_gen_extract_i64(t2, t0, wlen * i, wlen);
+                tcg_gen_shli_i64(t2, t2, sh);
+            }
+            tcg_gen_deposit_i64(t1, t1, t2, wlen * i, wlen);
+        }
+        tcg_gen_mov_i64(half ? cpu_gpr_hi[a->rd] : cpu_gpr[a->rd], t1);
+    }
+    return true;
+}
+
+TRANS(PSLLH, trans_parallel_shift, 16, -1)
+TRANS(PSRLH, trans_parallel_shift, 16, 0)
+TRANS(PSRAH, trans_parallel_shift, 16, 1)
+TRANS(PSLLW, trans_parallel_shift, 32, -1)
+TRANS(PSRLW, trans_parallel_shift, 32, 0)
+TRANS(PSRAW, trans_parallel_shift, 32, 1)
+TRANS(PSLLVW, gen_mmi, gen_helper_mmi_psllvw)
+TRANS(PSRLVW, gen_mmi, gen_helper_mmi_psrlvw)
+TRANS(PSRAVW, gen_mmi, gen_helper_mmi_psravw)
 
 /*
  *     Compare (6 instructions)
@@ -312,6 +439,29 @@ static bool trans_PCEQW(DisasContext *ctx, arg_r *a)
  * PLZCW   rd, rs            Parallel Leading Zero or One Count Word
  */
 
+/* Each word of rd[63:0] is the count of leading sign bits of rs, minus one. */
+static bool trans_PLZCW(DisasContext *ctx, arg_r *a)
+{
+    TCGv_i64 t0;
+    TCGv_i32 lo, hi;
+
+    if (a->rd == 0) {
+        /* nop */
+        return true;
+    }
+
+    t0 = tcg_temp_new_i64();
+    lo = tcg_temp_new_i32();
+    hi = tcg_temp_new_i32();
+
+    gen_load_gpr(t0, a->rs);
+    tcg_gen_extr_i64_i32(lo, hi, t0);
+    tcg_gen_clrsb_i32(lo, lo);
+    tcg_gen_clrsb_i32(hi, hi);
+    tcg_gen_concat_i32_i64(cpu_gpr[a->rd], lo, hi);
+    return true;
+}
+
 /*
  *     Quadword Load and Store (2 instructions)
  *     ----------------------------------------
@@ -396,6 +546,73 @@ static bool trans_SQ(DisasContext *ctx, arg_i *a)
  * PMFHL   rd                Parallel Move From HI/LO Register
  * PMTHL   rs                Parallel Move To HI/LO Register
  */
+
+/* HI1:HI0 and LO1:LO0 are the upper and lower halves of 128-bit HI/LO. */
+static bool trans_PMFHI(DisasContext *ctx, arg_r *a)
+{
+    if (a->rd != 0) {
+        tcg_gen_mov_i64(cpu_gpr[a->rd], cpu_HI[0]);
+        tcg_gen_mov_i64(cpu_gpr_hi[a->rd], cpu_HI[1]);
+    }
+    return true;
+}
+
+static bool trans_PMFLO(DisasContext *ctx, arg_r *a)
+{
+    if (a->rd != 0) {
+        tcg_gen_mov_i64(cpu_gpr[a->rd], cpu_LO[0]);
+        tcg_gen_mov_i64(cpu_gpr_hi[a->rd], cpu_LO[1]);
+    }
+    return true;
+}
+
+static bool trans_PMTHI(DisasContext *ctx, arg_r *a)
+{
+    gen_load_gpr(cpu_HI[0], a->rs);
+    gen_load_gpr_hi(cpu_HI[1], a->rs);
+    return true;
+}
+
+static bool trans_PMTLO(DisasContext *ctx, arg_r *a)
+{
+    gen_load_gpr(cpu_LO[0], a->rs);
+    gen_load_gpr_hi(cpu_LO[1], a->rs);
+    return true;
+}
+
+TRANS(PMULTW, gen_mmi, gen_helper_mmi_pmultw)
+TRANS(PMULTUW, gen_mmi, gen_helper_mmi_pmultuw)
+TRANS(PDIVW, gen_mmi, gen_helper_mmi_pdivw)
+TRANS(PDIVUW, gen_mmi, gen_helper_mmi_pdivuw)
+TRANS(PMADDW, gen_mmi, gen_helper_mmi_pmaddw)
+TRANS(PMADDUW, gen_mmi, gen_helper_mmi_pmadduw)
+TRANS(PMSUBW, gen_mmi, gen_helper_mmi_pmsubw)
+TRANS(PMULTH, gen_mmi, gen_helper_mmi_pmulth)
+TRANS(PMADDH, gen_mmi, gen_helper_mmi_pmaddh)
+TRANS(PMSUBH, gen_mmi, gen_helper_mmi_pmsubh)
+TRANS(PHMADH, gen_mmi, gen_helper_mmi_phmadh)
+TRANS(PHMSBH, gen_mmi, gen_helper_mmi_phmsbh)
+TRANS(PDIVBW, gen_mmi, gen_helper_mmi_pdivbw)
+
+/* Formats 5 to 31 are reserved. */
+static bool trans_PMFHL(DisasContext *ctx, arg_r *a)
+{
+    if (a->sa > 4) {
+        return false;
+    }
+    gen_helper_mmi_pmfhl(tcg_env, tcg_constant_i32(a->rd),
+                         tcg_constant_i32(a->sa));
+    return true;
+}
+
+/* Only the LW format moves anything, as PCSX2 models it. */
+static bool trans_PMTHL(DisasContext *ctx, arg_r *a)
+{
+    if (a->sa == 0) {
+        gen_helper_mmi_pmthl(tcg_env, tcg_constant_i32(a->rs));
+    }
+    return true;
+}
 
 /*
  *     Pack/Extend (11 instructions)
@@ -531,6 +748,13 @@ static bool trans_PEXTUW(DisasContext *ctx, arg_r *a)
     return true;
 }
 
+TRANS(PPAC5, gen_mmi, gen_helper_mmi_ppac5)
+TRANS(PPACB, gen_mmi, gen_helper_mmi_ppacb)
+TRANS(PPACH, gen_mmi, gen_helper_mmi_ppach)
+TRANS(PEXT5, gen_mmi, gen_helper_mmi_pext5)
+TRANS(PEXTUB, gen_mmi, gen_helper_mmi_pextub)
+TRANS(PEXTUH, gen_mmi, gen_helper_mmi_pextuh)
+
 /*
  *     Others (16 instructions)
  *     ------------------------
@@ -638,6 +862,65 @@ static bool trans_PROT3W(DisasContext *ctx, arg_r *a)
 
     tcg_gen_deposit_i64(cpu_gpr[a->rd], cpu_gpr[a->rt], ax, 0, 32);
     tcg_gen_rotri_i64(cpu_gpr[a->rd], cpu_gpr[a->rd], 32);
+    return true;
+}
+
+TRANS(PREVH, gen_mmi, gen_helper_mmi_prevh)
+TRANS(PINTH, gen_mmi, gen_helper_mmi_pinth)
+TRANS(PINTEH, gen_mmi, gen_helper_mmi_pinteh)
+TRANS(PEXEH, gen_mmi, gen_helper_mmi_pexeh)
+TRANS(PEXCH, gen_mmi, gen_helper_mmi_pexch)
+TRANS(PEXEW, gen_mmi, gen_helper_mmi_pexew)
+TRANS(PEXCW, gen_mmi, gen_helper_mmi_pexcw)
+TRANS(QFSRV, gen_mmi, gen_helper_mmi_qfsrv)
+
+/*
+ * The SA register holds a byte count, 0 to 15, as PCSX2 models it. MTSAB
+ * and MTSAH compute a byte and a halfword count, QFSRV uses it in bits.
+ */
+static void gen_store_sa(TCGv_i64 t)
+{
+    tcg_gen_andi_i64(t, t, 0xf);
+    tcg_gen_st_i64(t, tcg_env, offsetof(CPUMIPSState, active_tc.sa));
+}
+
+static bool trans_MFSA(DisasContext *ctx, arg_r *a)
+{
+    if (a->rd != 0) {
+        tcg_gen_ld_i64(cpu_gpr[a->rd], tcg_env,
+                       offsetof(CPUMIPSState, active_tc.sa));
+    }
+    return true;
+}
+
+static bool trans_MTSA(DisasContext *ctx, arg_r *a)
+{
+    TCGv_i64 t0 = tcg_temp_new_i64();
+
+    gen_load_gpr(t0, a->rs);
+    gen_store_sa(t0);
+    return true;
+}
+
+static bool trans_MTSAB(DisasContext *ctx, arg_MTSAB *a)
+{
+    TCGv_i64 t0 = tcg_temp_new_i64();
+
+    gen_load_gpr(t0, a->rs);
+    tcg_gen_xori_i64(t0, t0, a->imm & 0xf);
+    gen_store_sa(t0);
+    return true;
+}
+
+static bool trans_MTSAH(DisasContext *ctx, arg_MTSAH *a)
+{
+    TCGv_i64 t0 = tcg_temp_new_i64();
+
+    gen_load_gpr(t0, a->rs);
+    tcg_gen_xori_i64(t0, t0, a->imm & 0x7);
+    tcg_gen_andi_i64(t0, t0, 0x7);
+    tcg_gen_shli_i64(t0, t0, 1);
+    gen_store_sa(t0);
     return true;
 }
 

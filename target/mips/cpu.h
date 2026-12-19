@@ -492,6 +492,8 @@ struct TCState {
      * and the upper halves in gpr_hi[].
      */
     uint64_t gpr_hi[32];
+    /* TX79 shift amount register (in TCState alongside GPR, HI and LO). */
+    uint64_t sa;
 #endif /* TARGET_MIPS64 */
     target_ulong PC;
     target_ulong HI[MIPS_DSP_ACC];

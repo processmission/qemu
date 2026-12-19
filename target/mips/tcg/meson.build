@@ -28,6 +28,7 @@ mips_ss.add(files(
   'vr54xx_translate.c',
 ))
 mips_ss.add(when: 'TARGET_MIPS64', if_true: files(
+  'tx79_helper.c',
   'tx79_translate.c',
   'octeon_translate.c',
   'lcsr_translate.c',
