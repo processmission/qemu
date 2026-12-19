@@ -52,7 +52,9 @@ config PLAYSTATION2
     default y
     depends on MIPS64 && !TARGET_BIG_ENDIAN
     select CPU_CLUSTER
+    select IDE_MMIO
     select PS2_CDVD
+    select PS2_DEV9
     select PS2_DMAC
     select PS2_DVE
     select PS2_GS
@@ -71,6 +73,7 @@ config PLAYSTATION2
     select PS2_VU1
     select SPLIT_IRQ
     select UNIMP
+    select USB_OHCI_SYSBUS
 
 config LOONGSON3V
     bool

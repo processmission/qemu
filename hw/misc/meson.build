@@ -254,6 +254,7 @@ system_ss.add(when: 'CONFIG_AX650X_HWSPINLOCK',
               if_true: files('ax650x-hwspinlock.c'))
 
 system_ss.add(when: 'CONFIG_PS2_CDVD', if_true: files('ps2_cdvd.c'))
+system_ss.add(when: 'CONFIG_PS2_DEV9', if_true: files('ps2_dev9.c'))
 system_ss.add(when: 'CONFIG_PS2_IOP_SSBUS', if_true: files('ps2_iop_ssbus.c'))
 system_ss.add(when: 'CONFIG_PS2_MCH', if_true: files('ps2_mch.c'))
 system_ss.add(when: 'CONFIG_PS2_SIF', if_true: files('ps2_sif.c'))

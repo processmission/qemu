@@ -50,8 +50,35 @@
 #define SIF_CTRL_IOP    0xf0000002
 #define SIF_BD6_RESET   0x1d000060
 
+#define EE_SPEED_BASE   0x14000000
 #define EE_IOP_RAM_BASE 0x1c000000
 #define IOP_RAM_SIZE    0x200000
+#define EE_DEV9_BASE    0x1f801460
+#define EE_OHCI_BASE    0x1f801600
+#define DEV9_1462       0x02
+#define DEV9_REV        0x0e
+#define SPEED_REV_1     0x02
+#define SPEED_REV_3     0x04
+#define SPEED_REV_8     0x0e
+#define SPEED_REG_20    0x20
+#define SPEED_INTR_STAT 0x28
+#define SPEED_INTR_MASK 0x2a
+#define SPEED_ATA_DATA  0x40
+#define SPEED_ATA_NSECTOR 0x44
+#define SPEED_ATA_SECTOR 0x46
+#define SPEED_ATA_LCYL  0x48
+#define SPEED_ATA_HCYL  0x4a
+#define SPEED_ATA_DEVICE 0x4c
+#define SPEED_ATA_STATUS 0x4e  /* the command register on writes */
+#define ATA_READ_SECTORS 0x20
+#define ATA_CHECK_POWER 0xe5   /* a command without data */
+#define OHCI_REVISION   0x10
+#define OHCI_CONTROL    0x04
+#define OHCI_INTR_STATUS 0x0c
+#define OHCI_INTR_ENABLE 0x10
+#define OHCI_HCCA       0x18
+#define OHCI_OPERATIONAL 0x80
+#define OHCI_INTR_SF    (1 << 2)
 #define EE_IOP_INTC     0x1f801070
 #define EE_IOP_SSBUS    0x1f801000
 #define EE_IOP_SSBUS2   0x1f801400
@@ -86,6 +113,8 @@
 #define IOP_INTC_VBLANK_START 0
 #define IOP_INTC_VBLANK_END 11
 #define IOP_INTC_DMA    3
+#define IOP_INTC_DEV9   13
+#define IOP_INTC_USB    22
 #define CAUSE_IP2       0x400
 
 /* The IOP DMA banks, which the EE reaches at the same addresses. */
@@ -671,6 +700,8 @@ static const char *const ps2_mtree[] = {
     "0000000011008000-000000001100bfff (prio 0, ram): ps2.vu1-micro",
     "000000001100c000-000000001100ffff (prio 0, ram): ps2.vu1-data",
     "0000000012000000-0000000013ffffff (prio 0, i/o): ps2-gs",
+    "0000000014000000-000000001400ffff (prio 0, container): "
+        "alias ps2.sbus-speed @ps2.iop 0000000010000000-000000001000ffff",
     "000000001a000000-000000001a00001f (prio 0, i/o): ps2-dve",
     "000000001a000000-000000001a00ffff (prio -1000, i/o): ps2.dve",
     "000000001c000000-000000001c7fffff (prio 0, container): "
@@ -685,6 +716,11 @@ static const char *const ps2_mtree[] = {
     "0000000000000000-00000000001fffff (prio 0, ram): ps2.iop-ram",
     "0000000000600000-00000000007fffff (prio 0, ram): "
         "alias ps2.iop-ram-mirror3 @ps2.iop-ram",
+    "0000000010000000-000000001000ffff (prio 0, i/o): ps2-speed",
+    "0000000010000040-000000001000004f (prio 1, container): "
+        "alias ps2.ata-cmd @ide-mmio.1 0000000000000000-000000000000000f",
+    "000000001000005c-000000001000005f (prio 2, i/o): ide-mmio.2",
+    "0000000016000000-00000000161fffff (prio -1000, i/o): ps2.dev9-exp",
     "000000001d000000-000000001d0000ff (prio 0, i/o): ps2-sif-iop",
     "000000001e000000-000000001e3fffff (prio 0, rom): "
         "alias ps2.iop-rom1 @ps2.rom1",
@@ -701,9 +737,11 @@ static const char *const ps2_mtree[] = {
     "000000001f801100-000000001f80112f (prio 0, i/o): ps2-iop-rcnt",
     "000000001f801400-000000001f801423 (prio 0, i/o): ps2-iop-ssbus2",
     "000000001f801450-000000001f801453 (prio 0, i/o): ps2-iop-icfg",
+    "000000001f801460-000000001f80147f (prio 0, i/o): ps2-dev9",
     "000000001f801480-000000001f8014af (prio 0, i/o): ps2-iop-rcnt2",
     "000000001f8014c0-000000001f8014cf (prio -1000, i/o): ps2.iop-rtc",
     "000000001f801500-000000001f80157f (prio 0, i/o): ps2-iop-dma2",
+    "000000001f801600-000000001f8016ff (prio 0, i/o): ohci",
     "000000001f802000-000000001f802fff (prio -1001, i/o): ps2.iop-hw2",
     "000000001f803000-000000001f803fff (prio -1001, i/o): ps2.iop-hw3",
     "000000001f808000-000000001f808fff (prio -1001, i/o): ps2.iop-hw8",
@@ -2134,6 +2172,19 @@ static void test_sbus(void)
         g_assert_cmphex(qtest_readl(qts, EE_IOP_RAM_BASE + i * IOP_RAM_SIZE
                                     + 0x10), ==, 0x12345678);
     }
+
+    /* IOP devices: DEV9 bridge, SPEED (without HDD), and OHCI USB host. */
+    g_assert_cmphex(qtest_readw(qts, EE_DEV9_BASE + DEV9_REV), ==, 0x30);
+    g_assert_cmphex(qtest_readw(qts, EE_DEV9_BASE + DEV9_1462), ==, 0);
+    qtest_writew(qts, EE_DEV9_BASE + DEV9_REV, 0xffff);
+    g_assert_cmphex(qtest_readw(qts, EE_DEV9_BASE + DEV9_REV), ==, 0x30);
+    g_assert_cmphex(qtest_readw(qts, EE_SPEED_BASE + SPEED_REV_1), ==, 0x11);
+    g_assert_cmphex(qtest_readw(qts, EE_SPEED_BASE + SPEED_REV_3), ==, 0x02);
+    g_assert_cmphex(qtest_readw(qts, EE_SPEED_BASE + SPEED_REV_8), ==, 0);
+    g_assert_cmphex(qtest_readw(qts, EE_SPEED_BASE + SPEED_REG_20), ==, 1);
+    qtest_writew(qts, EE_SPEED_BASE + SPEED_REG_20, 0);
+    g_assert_cmphex(qtest_readw(qts, EE_SPEED_BASE + SPEED_REG_20), ==, 1);
+    g_assert_cmphex(qtest_readl(qts, EE_OHCI_BASE) & 0xff, ==, OHCI_REVISION);
     qtest_quit(qts);
 }
 
@@ -2447,6 +2498,27 @@ static void test_iop_intc(void)
     qtest_writeb(qts, EE_IOP_INTC + IOP_INTC_STAT + 1, 0xf7);
     g_assert_cmphex(qtest_readl(qts, EE_IOP_INTC + IOP_INTC_STAT), ==, 0);
     g_assert_cmphex(cpu_cause(qts, 1) & CAUSE_IP2, ==, 0);
+
+    /* The USB host controller interrupts the IOP and DMAs HCCA in IOP RAM. */
+    qtest_writel(qts, EE_IOP_RAM_BASE + 0x10080, 0);
+    qtest_writel(qts, EE_OHCI_BASE + OHCI_HCCA, 0x10000);
+    qtest_writel(qts, EE_OHCI_BASE + OHCI_INTR_ENABLE, OHCI_INTR_SF);
+    qtest_writel(qts, EE_OHCI_BASE + OHCI_CONTROL, OHCI_OPERATIONAL);
+    qtest_clock_step(qts, 2 * 1000 * 1000);
+    g_assert_cmphex(qtest_readl(qts, EE_IOP_INTC + IOP_INTC_STAT) &
+                    BIT(IOP_INTC_USB), ==, BIT(IOP_INTC_USB));
+    g_assert_cmpuint(qtest_readw(qts, EE_IOP_RAM_BASE + 0x10080), >=, 1);
+
+    /* A line that stays asserted is latched once. */
+    qtest_writel(qts, EE_IOP_INTC + IOP_INTC_STAT,
+                 (uint32_t)~BIT(IOP_INTC_USB));
+    qtest_clock_step(qts, 2 * 1000 * 1000);
+    g_assert_cmphex(qtest_readl(qts, EE_IOP_INTC + IOP_INTC_STAT) &
+                    BIT(IOP_INTC_USB), ==, 0);
+    qtest_writel(qts, EE_OHCI_BASE + OHCI_INTR_STATUS, OHCI_INTR_SF);
+    qtest_clock_step(qts, 2 * 1000 * 1000);
+    g_assert_cmphex(qtest_readl(qts, EE_IOP_INTC + IOP_INTC_STAT) &
+                    BIT(IOP_INTC_USB), ==, BIT(IOP_INTC_USB));
 
     qtest_system_reset(qts);
     g_assert_cmphex(qtest_readl(qts, EE_IOP_INTC + IOP_INTC_STAT), ==, 0);
@@ -4009,6 +4081,114 @@ static void test_spu2_dma(void)
     qtest_quit(qts);
 }
 
+static uint32_t speed_ata_command(QTestState *qts)
+{
+    qtest_writew(qts, EE_SPEED_BASE + SPEED_ATA_DEVICE, 0);
+    qtest_writew(qts, EE_SPEED_BASE + SPEED_ATA_STATUS, ATA_CHECK_POWER);
+    return qtest_readw(qts, EE_SPEED_BASE + SPEED_INTR_STAT);
+}
+
+/*
+ * SPEED INTR_STAT bit 0 follows the ATA interrupt line; INTR_MASK lets it
+ * interrupt the IOP on DEV9.  Verify HDD presence, non-mirrored SPEED
+ * registers 0x50..0x5b, and ATA PIO sector reads.
+ */
+static void test_dev9_intr(void)
+{
+    g_autofree uint8_t *disk = g_malloc0(1 * 1024 * 1024);
+    g_autofree char *path = NULL;
+    g_autofree char *args = NULL;
+    QTestState *qts;
+
+    stw_le_p(disk, 0x1234);
+    stw_le_p(disk + 2, 0x5678);
+    stw_le_p(disk + 510, 0xaa55);
+    path = write_tmp(disk, 1 * 1024 * 1024);
+    args = g_strdup_printf("-drive if=ide,format=raw,file=%s", path);
+    qts = ps2_boot_args(make_bios(true, BIOS_TEST_SIZE), args);
+
+    unlink(path);
+    g_assert_cmphex(qtest_readw(qts, EE_SPEED_BASE + SPEED_REV_8), ==, 0x0002);
+    g_assert_cmphex(qtest_readw(qts, EE_SPEED_BASE + SPEED_REG_20), ==, 1);
+
+    /* SPEED 0x50..0x5b must not mirror ATA task file 0x40..0x4b. */
+    qtest_writew(qts, EE_SPEED_BASE + SPEED_ATA_NSECTOR, 0x55);
+    g_assert_cmphex(qtest_readw(qts, EE_SPEED_BASE + SPEED_ATA_NSECTOR), ==,
+                    0x55);
+    g_assert_cmphex(qtest_readw(qts, EE_SPEED_BASE + 0x54), ==, 0);
+    qtest_writew(qts, EE_SPEED_BASE + 0x54, 0xbeef);
+    g_assert_cmphex(qtest_readw(qts, EE_SPEED_BASE + 0x54), ==, 0xbeef);
+    g_assert_cmphex(qtest_readw(qts, EE_SPEED_BASE + SPEED_ATA_NSECTOR), ==,
+                    0x55);
+
+    g_assert_cmphex(qtest_readw(qts, EE_SPEED_BASE + SPEED_INTR_STAT), ==, 0);
+    g_assert_cmphex(speed_ata_command(qts), ==, 1);
+    g_assert_cmphex(iop_stat(qts) & BIT(IOP_INTC_DEV9), ==, 0);
+    qtest_writew(qts, EE_SPEED_BASE + SPEED_INTR_MASK, 1);
+    g_assert_cmphex(qtest_readw(qts, EE_SPEED_BASE + SPEED_INTR_MASK), ==, 1);
+    g_assert_cmphex(iop_stat(qts) & BIT(IOP_INTC_DEV9), ==,
+                    BIT(IOP_INTC_DEV9));
+
+    /* Bytes are the halves of the registers. */
+    g_assert_cmphex(qtest_readb(qts, EE_SPEED_BASE + SPEED_INTR_STAT), ==, 1);
+    g_assert_cmphex(qtest_readb(qts, EE_SPEED_BASE + SPEED_INTR_STAT + 1), ==,
+                    0);
+    qtest_writeb(qts, EE_SPEED_BASE + SPEED_INTR_MASK + 1, 0x12);
+    g_assert_cmphex(qtest_readw(qts, EE_SPEED_BASE + SPEED_INTR_MASK), ==,
+                    0x1201);
+    qtest_writeb(qts, EE_SPEED_BASE + SPEED_INTR_STAT + 1, 0xff);
+    g_assert_cmphex(qtest_readw(qts, EE_SPEED_BASE + SPEED_INTR_STAT), ==, 1);
+    qtest_writeb(qts, EE_SPEED_BASE + SPEED_INTR_MASK + 1, 0);
+
+    /* Writes do not clear a cause; reading the ATA status does. */
+    qtest_writew(qts, EE_SPEED_BASE + SPEED_INTR_STAT, 0);
+    g_assert_cmphex(qtest_readw(qts, EE_SPEED_BASE + SPEED_INTR_STAT), ==, 1);
+    qtest_writel(qts, EE_IOP_INTC + IOP_INTC_STAT, 0);
+    qtest_readw(qts, EE_SPEED_BASE + SPEED_ATA_STATUS);
+    g_assert_cmphex(qtest_readw(qts, EE_SPEED_BASE + SPEED_INTR_STAT), ==, 0);
+    g_assert_cmphex(iop_stat(qts) & BIT(IOP_INTC_DEV9), ==, 0);
+    g_assert_cmphex(speed_ata_command(qts), ==, 1);
+    g_assert_cmphex(iop_stat(qts) & BIT(IOP_INTC_DEV9), ==,
+                    BIT(IOP_INTC_DEV9));
+
+    /* Masking the cause drops the line, unmasking raises it again. */
+    qtest_writew(qts, EE_SPEED_BASE + SPEED_INTR_MASK, 0);
+    qtest_writel(qts, EE_IOP_INTC + IOP_INTC_STAT, 0);
+    qtest_writew(qts, EE_SPEED_BASE + SPEED_INTR_MASK, 1);
+    g_assert_cmphex(iop_stat(qts) & BIT(IOP_INTC_DEV9), ==,
+                    BIT(IOP_INTC_DEV9));
+
+    /* Read LBA 0 via 16-bit ATA PIO. */
+    qtest_readw(qts, EE_SPEED_BASE + SPEED_ATA_STATUS);
+    qtest_writew(qts, EE_SPEED_BASE + SPEED_ATA_NSECTOR, 1);
+    qtest_writew(qts, EE_SPEED_BASE + SPEED_ATA_SECTOR, 0);
+    qtest_writew(qts, EE_SPEED_BASE + SPEED_ATA_LCYL, 0);
+    qtest_writew(qts, EE_SPEED_BASE + SPEED_ATA_HCYL, 0);
+    qtest_writew(qts, EE_SPEED_BASE + SPEED_ATA_DEVICE, 0xe0);
+    qtest_writew(qts, EE_SPEED_BASE + SPEED_ATA_STATUS, ATA_READ_SECTORS);
+    g_assert_cmphex(qtest_readw(qts, EE_SPEED_BASE + SPEED_INTR_STAT), ==, 1);
+    g_assert_cmphex(qtest_readw(qts, EE_SPEED_BASE + SPEED_ATA_DATA), ==,
+                    0x1234);
+    g_assert_cmphex(qtest_readw(qts, EE_SPEED_BASE + SPEED_ATA_DATA), ==,
+                    0x5678);
+    for (int i = 2; i < 255; i++) {
+        g_assert_cmphex(qtest_readw(qts, EE_SPEED_BASE + SPEED_ATA_DATA), ==,
+                        0);
+    }
+    g_assert_cmphex(qtest_readw(qts, EE_SPEED_BASE + SPEED_ATA_DATA), ==,
+                    0xaa55);
+
+    qtest_system_reset(qts);
+    g_assert_cmphex(qtest_readw(qts, EE_SPEED_BASE + SPEED_INTR_STAT), ==, 0);
+    g_assert_cmphex(qtest_readw(qts, EE_SPEED_BASE + SPEED_INTR_MASK), ==, 0);
+    /* The line went down with the reset, so the next cause raises it. */
+    qtest_writew(qts, EE_SPEED_BASE + SPEED_INTR_MASK, 1);
+    g_assert_cmphex(speed_ata_command(qts), ==, 1);
+    g_assert_cmphex(iop_stat(qts) & BIT(IOP_INTC_DEV9), ==,
+                    BIT(IOP_INTC_DEV9));
+    qtest_quit(qts);
+}
+
 int main(int argc, char **argv)
 {
     g_test_init(&argc, &argv, NULL);
@@ -4059,6 +4239,7 @@ int main(int argc, char **argv)
     qtest_add_func("ps2/sio2/dma", test_sio2_dma);
     qtest_add_func("ps2/spu2", test_spu2);
     qtest_add_func("ps2/spu2/dma", test_spu2_dma);
+    qtest_add_func("ps2/dev9/intr", test_dev9_intr);
 
     return g_test_run();
 }

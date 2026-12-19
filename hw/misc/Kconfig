@@ -504,3 +504,6 @@ config PS2_CDVD
 config PS2_SIO2
     bool
     select PS2_IOP_DMA
+
+config PS2_DEV9
+    bool
