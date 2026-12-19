@@ -90,3 +90,6 @@ config SF32LB52X_PWM
 
 config PS2_TIMER
     bool
+
+config PS2_IOP_RCNT
+    bool

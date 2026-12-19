@@ -53,6 +53,26 @@
 #define EE_IOP_RAM_BASE 0x1c000000
 #define IOP_RAM_SIZE    0x200000
 #define EE_IOP_INTC     0x1f801070
+#define EE_IOP_RCNT     0x1f801100
+#define EE_IOP_RCNT2    0x1f801480
+#define RCNT_COUNT      0x0
+#define RCNT_COUNT_HI   0x2
+#define RCNT_MODE       0x4
+#define RCNT_TARGET     0x8
+#define RCNT_TARGET_HI  0xa
+#define RCNT_GATE       BIT(0)
+#define RCNT_GATE_MODE1 BIT(1)
+#define RCNT_ZRET       BIT(3)
+#define RCNT_TGT_IRQ    BIT(4)
+#define RCNT_OVF_IRQ    BIT(5)
+#define RCNT_REPEAT     BIT(6)
+#define RCNT_TOGGLE     BIT(7)
+#define RCNT_EXT        BIT(8)
+#define RCNT_DIV8       BIT(9)
+#define RCNT_IRQ_EN     BIT(10)
+#define RCNT_TGT_FLAG   BIT(11)
+#define RCNT_OVF_FLAG   BIT(12)
+#define RCNT_PRESCALE(n) ((n) << 13)
 #define IOP_INTC_STAT   0x0
 #define IOP_INTC_MASK   0x4
 #define IOP_INTC_CTRL   0x8
@@ -589,6 +609,8 @@ static const char *const ps2_mtree[] = {
     "000000001f801040-000000001f80105f (prio -1000, i/o): ps2.iop-sio",
     "000000001f801070-000000001f80107f (prio 0, i/o): ps2-iop-intc",
     "000000001f801080-000000001f8010ff (prio 0, i/o): ps2-iop-dma1",
+    "000000001f801100-000000001f80112f (prio 0, i/o): ps2-iop-rcnt",
+    "000000001f801480-000000001f8014af (prio 0, i/o): ps2-iop-rcnt2",
     "000000001f8014c0-000000001f8014cf (prio -1000, i/o): ps2.iop-rtc",
     "000000001f801500-000000001f80157f (prio 0, i/o): ps2-iop-dma2",
     "000000001f802000-000000001f802fff (prio -1001, i/o): ps2.iop-hw2",
@@ -2021,6 +2043,207 @@ static void test_sbus(void)
     qtest_quit(qts);
 }
 
+static const int iop_rcnt_irq[] = { 4, 5, 6, 14, 15, 16 };
+/* Counts after 100 us with prescaler 1, 8, 16 and 256 */
+static const uint32_t iop_rcnt_prescaled[] = { 3686, 460, 230, 14 };
+
+static uint32_t rcnt_reg(int n, uint32_t reg)
+{
+    return n < 3 ? EE_IOP_RCNT + n * 0x10 + reg
+                 : EE_IOP_RCNT2 + (n - 3) * 0x10 + reg;
+}
+
+static uint32_t iop_stat(QTestState *qts)
+{
+    return qtest_readl(qts, EE_IOP_INTC + IOP_INTC_STAT);
+}
+
+/* The six IOP root counters run at 36.864 MHz: 27.1 ns per tick. */
+static void test_iop_rcnt(void)
+{
+    QTestState *qts = ps2_boot(make_bios(true, BIOS_TEST_SIZE));
+
+    for (int n = 0; n < 6; n++) {
+        g_assert_cmphex(qtest_readl(qts, rcnt_reg(n, RCNT_MODE)), ==,
+                        RCNT_IRQ_EN);
+        g_assert_cmphex(qtest_readl(qts, rcnt_reg(n, RCNT_TARGET)), ==, 0);
+    }
+
+    /* Each counter raises its own IOP INTC line on a target match. */
+    for (int n = 0; n < 6; n++) {
+        qtest_writel(qts, rcnt_reg(n, RCNT_TARGET), 0x100);
+        qtest_writel(qts, rcnt_reg(n, RCNT_MODE), RCNT_TGT_IRQ);
+        g_assert_cmphex(qtest_readl(qts, rcnt_reg(n, RCNT_COUNT)), ==, 0);
+        qtest_clock_step(qts, 6900);
+        g_assert_cmphex(iop_stat(qts), ==, 0);
+        g_assert_cmphex(qtest_readl(qts, rcnt_reg(n, RCNT_COUNT)), ==, 0xfe);
+        qtest_clock_step(qts, 100);
+        g_assert_cmphex(iop_stat(qts), ==, BIT(iop_rcnt_irq[n]));
+        g_assert_cmphex(qtest_readl(qts, rcnt_reg(n, RCNT_COUNT)), ==, 0x102);
+        /* Reading the mode returns the flag, then clears it. */
+        g_assert_cmphex(qtest_readl(qts, rcnt_reg(n, RCNT_MODE)), ==,
+                        RCNT_TGT_FLAG | RCNT_IRQ_EN | RCNT_TGT_IRQ);
+        g_assert_cmphex(qtest_readl(qts, rcnt_reg(n, RCNT_MODE)), ==,
+                        RCNT_IRQ_EN | RCNT_TGT_IRQ);
+        qtest_writel(qts, rcnt_reg(n, RCNT_MODE), 0);
+        qtest_writel(qts, EE_IOP_INTC + IOP_INTC_STAT, 0);
+    }
+
+    /* Without repeat, a raised flag stops the next interrupt. */
+    qtest_writel(qts, rcnt_reg(1, RCNT_MODE), RCNT_TGT_IRQ | RCNT_ZRET);
+    qtest_clock_step(qts, 7000);
+    g_assert_cmphex(iop_stat(qts), ==, BIT(5));
+    g_assert_cmphex(qtest_readl(qts, rcnt_reg(1, RCNT_COUNT)), ==, 2);
+    qtest_writel(qts, EE_IOP_INTC + IOP_INTC_STAT, 0);
+    qtest_clock_step(qts, 6944);
+    g_assert_cmphex(iop_stat(qts), ==, 0);
+    qtest_readl(qts, rcnt_reg(1, RCNT_MODE));
+    qtest_clock_step(qts, 6944);
+    g_assert_cmphex(iop_stat(qts), ==, BIT(5));
+    qtest_writel(qts, EE_IOP_INTC + IOP_INTC_STAT, 0);
+
+    /* Repeat with toggle interrupts on every other target match. */
+    qtest_writel(qts, rcnt_reg(4, RCNT_MODE),
+                 RCNT_TGT_IRQ | RCNT_ZRET | RCNT_REPEAT | RCNT_TOGGLE);
+    qtest_clock_step(qts, 7000);
+    g_assert_cmphex(iop_stat(qts), ==, BIT(15));
+    qtest_writel(qts, EE_IOP_INTC + IOP_INTC_STAT, 0);
+    qtest_clock_step(qts, 6944);
+    g_assert_cmphex(iop_stat(qts), ==, 0);
+    qtest_clock_step(qts, 6944);
+    g_assert_cmphex(iop_stat(qts), ==, BIT(15));
+    qtest_writel(qts, EE_IOP_INTC + IOP_INTC_STAT, 0);
+
+    /* A mode write keeps a raised and enabled flag and bit 10. */
+    qtest_writel(qts, rcnt_reg(4, RCNT_MODE), RCNT_TGT_IRQ | RCNT_OVF_FLAG);
+    g_assert_cmphex(qtest_readl(qts, rcnt_reg(4, RCNT_MODE)), ==,
+                    RCNT_TGT_FLAG | RCNT_TGT_IRQ);
+
+    /* Repeat alone interrupts on every target match. */
+    qtest_writel(qts, rcnt_reg(4, RCNT_MODE), RCNT_TGT_IRQ | RCNT_ZRET |
+                 RCNT_REPEAT);
+    qtest_clock_step(qts, 7000);
+    g_assert_cmphex(iop_stat(qts), ==, BIT(15));
+    qtest_writel(qts, EE_IOP_INTC + IOP_INTC_STAT, 0);
+    qtest_clock_step(qts, 6944);
+    g_assert_cmphex(iop_stat(qts), ==, BIT(15));
+    qtest_writel(qts, rcnt_reg(4, RCNT_MODE), 0);
+    qtest_writel(qts, EE_IOP_INTC + IOP_INTC_STAT, 0);
+
+    /* Without repeat, toggle clears bit 10 permanently. */
+    qtest_writel(qts, rcnt_reg(4, RCNT_MODE),
+                 RCNT_TGT_IRQ | RCNT_ZRET | RCNT_TOGGLE);
+    qtest_clock_step(qts, 7000);
+    g_assert_cmphex(iop_stat(qts), ==, BIT(15));
+    qtest_writel(qts, EE_IOP_INTC + IOP_INTC_STAT, 0);
+    qtest_writel(qts, rcnt_reg(4, RCNT_MODE),
+                 RCNT_TGT_IRQ | RCNT_ZRET | RCNT_TOGGLE | RCNT_IRQ_EN);
+    qtest_clock_step(qts, 707000);
+    g_assert_cmphex(iop_stat(qts), ==, 0);
+    g_assert_cmphex(qtest_readl(qts, rcnt_reg(4, RCNT_MODE)), ==,
+                    RCNT_TGT_FLAG | RCNT_TGT_IRQ | RCNT_ZRET | RCNT_TOGGLE);
+    qtest_writel(qts, rcnt_reg(4, RCNT_MODE), 0);
+
+    /* Zero return: 368 ticks past a target of 0x100 leave 0x70. */
+    qtest_writel(qts, rcnt_reg(1, RCNT_MODE), RCNT_ZRET);
+    qtest_clock_step(qts, 10000);
+    g_assert_cmphex(qtest_readl(qts, rcnt_reg(1, RCNT_COUNT)), ==, 0x70);
+    qtest_writel(qts, rcnt_reg(1, RCNT_MODE), 0);
+    g_assert_cmphex(qtest_readl(qts, rcnt_reg(1, RCNT_COUNT)), ==, 0);
+    qtest_clock_step(qts, 10000);
+    g_assert_cmphex(qtest_readl(qts, rcnt_reg(1, RCNT_COUNT)), ==, 0x170);
+    qtest_writel(qts, rcnt_reg(1, RCNT_MODE), 0xffff);
+    g_assert_cmphex(qtest_readl(qts, rcnt_reg(1, RCNT_MODE)), ==,
+                    0x63ff | RCNT_IRQ_EN);
+    qtest_writel(qts, rcnt_reg(1, RCNT_MODE), 0);
+
+    /* The 16-bit counters overflow at 0x10000. */
+    qtest_writel(qts, rcnt_reg(2, RCNT_TARGET), 0xffff);
+    qtest_writel(qts, rcnt_reg(2, RCNT_MODE), RCNT_OVF_IRQ);
+    qtest_clock_step(qts, 1777000);
+    g_assert_cmphex(iop_stat(qts), ==, 0);
+    qtest_clock_step(qts, 1000);
+    g_assert_cmphex(iop_stat(qts), ==, BIT(6));
+    g_assert_cmphex(qtest_readl(qts, rcnt_reg(2, RCNT_MODE)) &
+                    (RCNT_TGT_FLAG | RCNT_OVF_FLAG), ==,
+                    RCNT_TGT_FLAG | RCNT_OVF_FLAG);
+    qtest_writel(qts, rcnt_reg(2, RCNT_MODE), 0);
+    qtest_writel(qts, EE_IOP_INTC + IOP_INTC_STAT, 0);
+    qtest_writel(qts, rcnt_reg(0, RCNT_COUNT), 0x12345);
+    g_assert_cmphex(qtest_readl(qts, rcnt_reg(0, RCNT_COUNT)), ==, 0x2345);
+    qtest_writel(qts, rcnt_reg(0, RCNT_TARGET), 0x10100);
+    g_assert_cmphex(qtest_readl(qts, rcnt_reg(0, RCNT_TARGET)), ==, 0x100);
+    qtest_writel(qts, rcnt_reg(2, RCNT_TARGET), 0);
+    qtest_writel(qts, rcnt_reg(2, RCNT_MODE), RCNT_TGT_IRQ);
+    qtest_clock_step(qts, 1778000);
+    g_assert_cmphex(iop_stat(qts), ==, BIT(6));
+    g_assert_cmphex(qtest_readl(qts, rcnt_reg(2, RCNT_MODE)), ==,
+                    RCNT_TGT_FLAG | RCNT_OVF_FLAG | RCNT_IRQ_EN |
+                    RCNT_TGT_IRQ);
+    qtest_writel(qts, rcnt_reg(2, RCNT_MODE), 0);
+    qtest_writel(qts, EE_IOP_INTC + IOP_INTC_STAT, 0);
+
+    /* The 32-bit counters overflow at 1 << 32, and have halfword access. */
+    qtest_writel(qts, rcnt_reg(3, RCNT_MODE), RCNT_OVF_IRQ);
+    qtest_writel(qts, rcnt_reg(3, RCNT_COUNT), 0xffffff00);
+    g_assert_cmphex(qtest_readl(qts, rcnt_reg(3, RCNT_COUNT)), ==,
+                    0xffffff00);
+    g_assert_cmphex(qtest_readw(qts, rcnt_reg(3, RCNT_COUNT_HI)), ==, 0xffff);
+    qtest_clock_step(qts, 7000);
+    g_assert_cmphex(iop_stat(qts), ==, BIT(14));
+    g_assert_cmphex(qtest_readl(qts, rcnt_reg(3, RCNT_COUNT)), ==, 2);
+    g_assert_cmphex(qtest_readl(qts, rcnt_reg(3, RCNT_MODE)), ==,
+                    RCNT_OVF_FLAG | RCNT_IRQ_EN | RCNT_OVF_IRQ);
+    qtest_writel(qts, rcnt_reg(3, RCNT_MODE), 0);
+    qtest_writel(qts, EE_IOP_INTC + IOP_INTC_STAT, 0);
+    qtest_writel(qts, rcnt_reg(3, RCNT_COUNT), 0x5678);
+    qtest_writew(qts, rcnt_reg(3, RCNT_COUNT_HI), 0x1234);
+    g_assert_cmphex(qtest_readl(qts, rcnt_reg(3, RCNT_COUNT)), ==,
+                    0x12340000);
+    qtest_writew(qts, rcnt_reg(5, RCNT_TARGET_HI), 0x5678);
+    g_assert_cmphex(qtest_readl(qts, rcnt_reg(5, RCNT_TARGET)), ==,
+                    0x56780000);
+    g_assert_cmphex(qtest_readw(qts, rcnt_reg(5, RCNT_TARGET_HI)), ==, 0x5678);
+    qtest_writew(qts, rcnt_reg(0, RCNT_COUNT_HI), 0x1234);
+    g_assert_cmphex(qtest_readw(qts, rcnt_reg(0, RCNT_COUNT_HI)), ==, 0);
+
+    /* Clock sources: 100 us is 3686 cycles. */
+    qtest_writel(qts, rcnt_reg(0, RCNT_MODE), RCNT_EXT);
+    qtest_writel(qts, rcnt_reg(2, RCNT_MODE), RCNT_DIV8);
+    for (int i = 0; i < 4; i++) {
+        qtest_writel(qts, rcnt_reg(4, RCNT_MODE), RCNT_PRESCALE(i));
+        qtest_clock_step(qts, 100000);
+        g_assert_cmphex(qtest_readl(qts, rcnt_reg(4, RCNT_COUNT)), ==,
+                        iop_rcnt_prescaled[i]);
+    }
+    g_assert_cmphex(qtest_readl(qts, rcnt_reg(0, RCNT_COUNT)), ==, 5400);
+    g_assert_cmphex(qtest_readl(qts, rcnt_reg(2, RCNT_COUNT)), ==, 1843);
+
+    /* Counters 1 and 3 count horizontal blanks. */
+    qtest_writel(qts, rcnt_reg(1, RCNT_MODE), RCNT_EXT);
+    qtest_writel(qts, rcnt_reg(3, RCNT_MODE), RCNT_EXT);
+    qtest_clock_step(qts, 1000000);
+    g_assert_cmphex(qtest_readl(qts, rcnt_reg(1, RCNT_COUNT)), ==, 15);
+    g_assert_cmphex(qtest_readl(qts, rcnt_reg(3, RCNT_COUNT)), ==, 15);
+
+    /* Gate modes 0 and 2 stop counter 5; modes 1 and 3 let it run. */
+    for (int gm = 0; gm < 4; gm++) {
+        qtest_writel(qts, rcnt_reg(5, RCNT_MODE), RCNT_GATE | (gm << 1));
+        qtest_clock_step(qts, 100000);
+        g_assert_cmphex(qtest_readl(qts, rcnt_reg(5, RCNT_COUNT)), ==,
+                        (gm & 1) ? 3686 : 0);
+    }
+
+    qtest_system_reset(qts);
+    for (int n = 0; n < 6; n++) {
+        g_assert_cmphex(qtest_readl(qts, rcnt_reg(n, RCNT_MODE)), ==,
+                        RCNT_IRQ_EN);
+        g_assert_cmphex(qtest_readl(qts, rcnt_reg(n, RCNT_COUNT)), ==, 0);
+        g_assert_cmphex(qtest_readl(qts, rcnt_reg(n, RCNT_TARGET)), ==, 0);
+    }
+    qtest_quit(qts);
+}
+
 static void test_iop_intc(void)
 {
     QTestState *qts = ps2_boot(make_bios(true, BIOS_TEST_SIZE));
@@ -2636,6 +2859,7 @@ int main(int argc, char **argv)
     qtest_add_func("ps2/vif0", test_vif0);
     qtest_add_func("ps2/sbus", test_sbus);
     qtest_add_func("ps2/iop-intc", test_iop_intc);
+    qtest_add_func("ps2/iop-rcnt", test_iop_rcnt);
     qtest_add_func("ps2/sif-ee", test_sif_ee);
     qtest_add_func("ps2/iop-dma", test_iop_dma);
     qtest_add_func("ps2/sif-dma", test_sif_dma);
