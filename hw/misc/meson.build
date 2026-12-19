@@ -253,6 +253,8 @@ system_ss.add(when: 'CONFIG_AX650X_DWMAC_GLUE',
 system_ss.add(when: 'CONFIG_AX650X_HWSPINLOCK',
               if_true: files('ax650x-hwspinlock.c'))
 
+system_ss.add(when: 'CONFIG_PS2_MCH', if_true: files('ps2_mch.c'))
+
 system_ss.add(when: 'CONFIG_RK3588', if_true: files(
   'rockchip_cru.c',
   'rockchip_otp.c'))
