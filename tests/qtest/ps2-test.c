@@ -3289,6 +3289,942 @@ static void test_lite_bios_bad(void)
     unlink(kernel);
 }
 
+/* The EE side of the SIF commands, as Linux uses them */
+#define LB_EE_CHAIN     0x00200000
+#define LB_EE_CMDBUF    0x00210000
+#define LB_EE_RECV      0x00220000
+#define LB_IOP_TAG_INT  0x40000000
+#define SIF_CMD_SYS     0x80000000
+#define SIF_CMD_WRITE_SREG (SIF_CMD_SYS | 0x01)
+#define SIF_CMD_INIT_CMD (SIF_CMD_SYS | 0x02)
+#define SIF_CMD_RESET_CMD (SIF_CMD_SYS | 0x03)
+#define SIF_CMD_RPC_END (SIF_CMD_SYS | 0x08)
+#define SIF_CMD_RPC_BIND (SIF_CMD_SYS | 0x09)
+#define SIF_CMD_RPC_CALL (SIF_CMD_SYS | 0x0a)
+#define SID_HEAP        0x80000003
+#define SID_LOADFILE    0x80000006
+#define RPC_CLIENT      0x00230000
+#define LB_BIG_REPLY    1024
+#define KE_ERROR        0xffffffff
+#define KE_NOFILE       0xffffff35  /* -203 */
+
+/* A transfer of the EE source chain: the IOP tag, then the data. */
+static uint64_t sif1_put(QTestState *qts, uint64_t at, uint32_t ee_tag,
+                         uint32_t iop_tag, const uint32_t *w, size_t n)
+{
+    size_t qwc = DIV_ROUND_UP(n, 4);
+    uint32_t tags[] = {
+        ee_tag | (1 + qwc), 0, 0, 0, iop_tag, qwc * 4, 0, 0,
+    };
+
+    write_words(qts, at, tags, ARRAY_SIZE(tags));
+    for (size_t i = 0; i < qwc * 4; i++) {
+        qtest_writel(qts, at + 32 + i * 4, i < n ? w[i] : 0);
+    }
+    return at + 32 + qwc * 16;
+}
+
+static void wait_str(QTestState *qts, uint64_t chcr)
+{
+    gint64 end = g_get_monotonic_time() + PRID_TIMEOUT_US;
+
+    while (qtest_readl(qts, chcr) & EE_DMA_CHCR_STR) {
+        g_assert_cmpint(g_get_monotonic_time(), <=, end);
+        g_usleep(1000);
+    }
+}
+
+/* The EE takes what the IOP sends until a tag with the IRQ bit. */
+static void sif0_arm(QTestState *qts)
+{
+    qtest_writel(qts, LB_EE_RECV, 0);
+    qtest_writel(qts, LB_EE_RECV + 8, 0);
+    qtest_writel(qts, EE_DMAC_SIF0 + EE_DMAC_QWC, 0);
+    qtest_writel(qts, EE_DMAC_SIF0 + EE_DMAC_MADR, 0);
+    qtest_writel(qts, EE_DMAC_SIF0 + EE_DMAC_CHCR, EE_DMA_CHCR_CHAIN |
+                 EE_DMA_CHCR_TIE | EE_DMA_CHCR_STR);
+}
+
+/*
+ * Send a command packet, whose header is filled here, to the command
+ * buffer of the IOP, after data for an IOP address if there is any.
+ */
+static void sif_cmd(QTestState *qts, uint32_t subaddr, uint32_t cid,
+                    uint32_t *pkt, size_t n, uint32_t dest,
+                    const uint32_t *data, size_t dn)
+{
+    uint64_t at = LB_EE_CHAIN;
+
+    pkt[0] = n * 4 | (dn * 4) << 8;
+    pkt[1] = dn ? dest : 0;
+    pkt[2] = cid;
+    if (dn) {
+        at = sif1_put(qts, at, EE_DMA_TAG_CNT, dest, data, dn);
+    }
+    sif1_put(qts, at, EE_DMA_TAG_END, IOP_TAG_END | LB_IOP_TAG_INT | subaddr,
+             pkt, n);
+    qtest_writel(qts, EE_DMAC_SIF1 + EE_DMAC_TADR, LB_EE_CHAIN);
+    qtest_writel(qts, EE_DMAC_SIF1 + EE_DMAC_CHCR, EE_DMA_CHCR_CHAIN |
+                 EE_DMA_CHCR_TIE | EE_DMA_CHCR_STR);
+    wait_str(qts, EE_DMAC_SIF1 + EE_DMAC_CHCR);
+}
+
+/* Send a command and take the packet that the IOP answers with. */
+static void sif_cmd_reply(QTestState *qts, uint32_t subaddr, uint32_t cid,
+                          uint32_t *pkt, size_t n, uint32_t dest,
+                          const uint32_t *data, size_t dn)
+{
+    sif0_arm(qts);
+    sif_cmd(qts, subaddr, cid, pkt, n, dest, data, dn);
+    wait_str(qts, EE_DMAC_SIF0 + EE_DMAC_CHCR);
+}
+
+struct rpc_client {
+    uint32_t server;
+    uint32_t buf;
+};
+
+static struct rpc_client rpc_bind(QTestState *qts, uint32_t subaddr,
+                                  uint32_t sid)
+{
+    uint32_t pkt[12] = { [5] = LB_EE_CMDBUF, [7] = RPC_CLIENT, [8] = sid };
+    struct rpc_client c;
+
+    sif_cmd_reply(qts, subaddr, SIF_CMD_RPC_BIND, pkt, ARRAY_SIZE(pkt), 0,
+                  NULL, 0);
+    g_assert_cmphex(qtest_readl(qts, LB_EE_RECV + 8), ==, SIF_CMD_RPC_END);
+    g_assert_cmphex(qtest_readl(qts, LB_EE_RECV + 20), ==, LB_EE_CMDBUF);
+    g_assert_cmphex(qtest_readl(qts, LB_EE_RECV + 28), ==, RPC_CLIENT);
+    g_assert_cmphex(qtest_readl(qts, LB_EE_RECV + 32), ==, SIF_CMD_RPC_BIND);
+    c.server = qtest_readl(qts, LB_EE_RECV + 36);
+    c.buf = qtest_readl(qts, LB_EE_RECV + 40);
+    return c;
+}
+
+/* Call a function of a server, which answers with an RPC_END command. */
+static uint32_t rpc_call(QTestState *qts, uint32_t subaddr,
+                         const struct rpc_client *c, uint32_t fno,
+                         const uint32_t *data, size_t dn)
+{
+    uint32_t pkt[16] = {
+        [5] = LB_EE_CMDBUF, [7] = RPC_CLIENT, [8] = fno, [9] = dn * 4,
+        [10] = LB_EE_RECV + 0x100, [11] = 8, [12] = 1, [13] = c->server,
+    };
+
+    qtest_writel(qts, LB_EE_RECV + 0x100, 0xdeadbeef);
+    sif_cmd_reply(qts, subaddr, SIF_CMD_RPC_CALL, pkt, ARRAY_SIZE(pkt),
+                  c->buf, data, dn);
+    g_assert_cmphex(qtest_readl(qts, LB_EE_RECV + 8), ==, SIF_CMD_RPC_END);
+    g_assert_cmphex(qtest_readl(qts, LB_EE_RECV + 28), ==, RPC_CLIENT);
+    g_assert_cmphex(qtest_readl(qts, LB_EE_RECV + 32), ==, SIF_CMD_RPC_CALL);
+    return qtest_readl(qts, LB_EE_RECV + 0x100);
+}
+
+static uint32_t wait_smflag(QTestState *qts, uint32_t flags)
+{
+    gint64 end = g_get_monotonic_time() + PRID_TIMEOUT_US;
+    uint32_t v;
+
+    while (((v = qtest_readl(qts, EE_SIF_SMFLAG)) & flags) != flags) {
+        g_assert_cmpint(g_get_monotonic_time(), <=, end);
+        g_usleep(1000);
+    }
+    return v;
+}
+
+/*
+ * The IOP kernel of the lite BIOS answers the SIF commands and the HEAP
+ * and LOADFILE services that Linux uses.
+ */
+static void test_lite_bios_sif(void)
+{
+    QTestState *qts = ps2_boot_args(make_kernel(kernel_code,
+                                                ARRAY_SIZE(kernel_code)),
+                                    "-accel tcg");
+    uint32_t reset[26] = { [4] = 0, [5] = 0 };
+    uint32_t init[8] = { 0 };
+    uint32_t bad[16] = {
+        [5] = LB_EE_CMDBUF, [7] = RPC_CLIENT, [13] = LITE_BIOS_FREE,
+    };
+    uint32_t big[16] = {
+        [5] = LB_EE_CMDBUF, [7] = RPC_CLIENT, [8] = 3, [9] = 8,
+        [10] = LB_EE_RECV + 0x100, [11] = LB_BIG_REPLY, [12] = 1,
+    };
+    uint32_t sif0 = IOP_DMA_CH(EE_IOP_DMA2, IOP_DMA_SIF0);
+    gint64 end;
+    uint32_t path[8];
+    struct rpc_client heap, loadfile, none;
+    uint32_t subaddr, block, arg[3];
+    int queued = 0;
+
+    wait_kernel(qts);
+    g_assert_cmphex(wait_smflag(qts, SMFLAG_IOP_UP), ==, SMFLAG_IOP_UP);
+    subaddr = qtest_readl(qts, EE_SIF_SMCOM);
+    g_assert_cmphex(subaddr, !=, 0);
+    g_assert_cmphex(subaddr, <, LITE_BIOS_RAM);
+
+    /* The IOP reboots, then boots the SIF again. */
+    qtest_writel(qts, EE_SIF_SMFLAG, SIF_BOOTEND);
+    sif_cmd(qts, subaddr, SIF_CMD_RESET_CMD, reset, ARRAY_SIZE(reset), 0,
+            NULL, 0);
+    /* It waits for the EE to clear the flags of the boot before. */
+    g_usleep(100 * 1000);
+    g_assert_cmphex(qtest_readl(qts, EE_SIF_SMFLAG), ==,
+                    SIF_SIFINIT | SIF_CMDINIT);
+    qtest_writel(qts, EE_SIF_SMFLAG, SIF_SIFINIT | SIF_CMDINIT);
+    g_assert_cmphex(wait_smflag(qts, SIF_BOOTEND), ==, SMFLAG_IOP_UP);
+    g_assert_cmphex(qtest_readl(qts, EE_SIF_SMCOM), ==, subaddr);
+
+    /* Nothing goes to the EE before it gives its command buffer. */
+    sif0_arm(qts);
+    init[3] = 1;
+    sif_cmd(qts, subaddr, SIF_CMD_INIT_CMD, init, 4, 0, NULL, 0);
+    g_usleep(100 * 1000);
+    g_assert_cmphex(qtest_readl(qts, EE_DMAC_SIF0 + EE_DMAC_CHCR) &
+                    EE_DMA_CHCR_STR, ==, EE_DMA_CHCR_STR);
+
+    /* The EE command buffer, then software register 0 once it is set up */
+    init[3] = 0;
+    init[4] = LB_EE_RECV;
+    sif_cmd(qts, subaddr, SIF_CMD_INIT_CMD, init, 5, 0, NULL, 0);
+    init[3] = 1;
+    sif_cmd_reply(qts, subaddr, SIF_CMD_INIT_CMD, init, 4, 0, NULL, 0);
+    g_assert_cmphex(qtest_readl(qts, LB_EE_RECV), ==, 24);
+    g_assert_cmphex(qtest_readl(qts, LB_EE_RECV + 8), ==, SIF_CMD_WRITE_SREG);
+    g_assert_cmphex(qtest_readl(qts, LB_EE_RECV + 16), ==, 0);
+    g_assert_cmphex(qtest_readl(qts, LB_EE_RECV + 20), ==, 1);
+
+    none = rpc_bind(qts, subaddr, 0x80001234);
+    g_assert_cmphex(none.server, ==, 0);
+    g_assert_cmphex(none.buf, ==, 0);
+    heap = rpc_bind(qts, subaddr, SID_HEAP);
+    g_assert_cmphex(heap.server, !=, 0);
+    g_assert_cmphex(heap.buf, !=, 0);
+    loadfile = rpc_bind(qts, subaddr, SID_LOADFILE);
+    g_assert_cmphex(loadfile.server, !=, 0);
+    g_assert_cmphex(loadfile.server, !=, heap.server);
+
+    /* HEAP: alloc, then free once */
+    arg[0] = 64;
+    block = rpc_call(qts, subaddr, &heap, 1, arg, 1);
+    g_assert_cmphex(block, !=, 0);
+    g_assert_cmphex(block, <, LITE_BIOS_RAM);
+    g_assert_cmphex(block & 15, ==, 0);
+
+    /* LOADFILE: set_addr and get_addr of IOP memory, by size */
+    arg[0] = block;
+    arg[1] = 2;
+    arg[2] = 0x12345678;
+    g_assert_cmphex(rpc_call(qts, subaddr, &loadfile, 2, arg, 3), ==, 0);
+    g_assert_cmphex(qtest_readl(qts, EE_IOP_RAM_BASE + block), ==,
+                    0x12345678);
+    arg[0] = block + 1;
+    arg[1] = 0;
+    arg[2] = 0xab;
+    g_assert_cmphex(rpc_call(qts, subaddr, &loadfile, 2, arg, 3), ==, 0);
+    arg[0] = block + 2;
+    arg[1] = 1;
+    arg[2] = 0xcdef;
+    g_assert_cmphex(rpc_call(qts, subaddr, &loadfile, 2, arg, 3), ==, 0);
+    g_assert_cmphex(qtest_readl(qts, EE_IOP_RAM_BASE + block), ==,
+                    0xcdefab78);
+    arg[1] = 3;
+    g_assert_cmphex(rpc_call(qts, subaddr, &loadfile, 2, arg, 3), ==,
+                    KE_ERROR);
+    /* A misaligned access is refused, not taken as an IOP fault. */
+    arg[0] = block + 1;
+    arg[1] = 1;
+    g_assert_cmphex(rpc_call(qts, subaddr, &loadfile, 2, arg, 3), ==,
+                    KE_ERROR);
+    arg[0] = block + 2;
+    arg[1] = 2;
+    g_assert_cmphex(rpc_call(qts, subaddr, &loadfile, 2, arg, 3), ==,
+                    KE_ERROR);
+    g_assert_cmphex(qtest_readl(qts, EE_IOP_RAM_BASE + block), ==,
+                    0xcdefab78);
+    arg[0] = block;
+    arg[1] = 2;
+    g_assert_cmphex(rpc_call(qts, subaddr, &loadfile, 3, arg, 2), ==,
+                    0xcdefab78);
+    arg[1] = 1;
+    g_assert_cmphex(rpc_call(qts, subaddr, &loadfile, 3, arg, 2), ==, 0xab78);
+    arg[1] = 0;
+    g_assert_cmphex(rpc_call(qts, subaddr, &loadfile, 3, arg, 2), ==, 0x78);
+    /* LF_GET_ADDR propagates invalid-type and misalignment errors. */
+    arg[1] = 3;
+    g_assert_cmphex(rpc_call(qts, subaddr, &loadfile, 3, arg, 2), ==,
+                    KE_ERROR);
+    arg[0] = block + 1;
+    arg[1] = 1;
+    g_assert_cmphex(rpc_call(qts, subaddr, &loadfile, 3, arg, 2), ==,
+                    KE_ERROR);
+
+    /* Oversized RPC rsize is clamped to the 16-byte loadfile_result buffer. */
+    big[13] = loadfile.server;
+    arg[0] = block;
+    arg[1] = 2;
+    qtest_writel(qts, LB_EE_RECV + 0x108, 0x5a5a5a5a);
+    qtest_writel(qts, LB_EE_RECV + 0x110, 0x5a5a5a5a);
+    sif_cmd_reply(qts, subaddr, SIF_CMD_RPC_CALL, big, ARRAY_SIZE(big),
+                  loadfile.buf, arg, 2);
+    g_assert_cmphex(qtest_readl(qts, LB_EE_RECV + 8), ==, SIF_CMD_RPC_END);
+    g_assert_cmphex(qtest_readl(qts, LB_EE_RECV + 0x100), ==, 0xcdefab78);
+    g_assert_cmphex(qtest_readl(qts, LB_EE_RECV + 0x108), ==, 0);
+    g_assert_cmphex(qtest_readl(qts, LB_EE_RECV + 0x110), ==, 0x5a5a5a5a);
+
+    arg[0] = block;
+    g_assert_cmphex(rpc_call(qts, subaddr, &heap, 2, arg, 1), ==, 0);
+    g_assert_cmphex(rpc_call(qts, subaddr, &heap, 2, arg, 1), ==, KE_ERROR);
+
+    /*
+     * Replies wait while the EE takes none: fill the 512-byte SIF0 FIFO
+     * with legal WRITE_SREG replies (48 bytes each in the FIFO) until
+     * SIF0 CHCR.START stays set, then queue two more replies that drain
+     * via the SIF0 interrupt handoff.
+     */
+    for (int i = 0; i < 12; i++) {
+        sif_cmd(qts, subaddr, SIF_CMD_INIT_CMD, init, 4, 0, NULL, 0);
+        queued++;
+    }
+    end = g_get_monotonic_time() + PRID_TIMEOUT_US;
+    while (!(qtest_readl(qts, sif0 + IOP_DMA_CHCR) & IOP_DMA_CHCR_START)) {
+        g_assert_cmpint(g_get_monotonic_time(), <=, end);
+        g_usleep(1000);
+    }
+    sif_cmd(qts, subaddr, SIF_CMD_INIT_CMD, init, 4, 0, NULL, 0);
+    sif_cmd(qts, subaddr, SIF_CMD_INIT_CMD, init, 4, 0, NULL, 0);
+    queued += 2;
+    g_usleep(50 * 1000);
+    for (int i = 0; i < queued; i++) {
+        sif0_arm(qts);
+        wait_str(qts, EE_DMAC_SIF0 + EE_DMAC_CHCR);
+        g_assert_cmphex(qtest_readl(qts, LB_EE_RECV + 8), ==,
+                        SIF_CMD_WRITE_SREG);
+    }
+
+    /* A call of a server that is not there gets no answer. */
+    sif_cmd(qts, subaddr, SIF_CMD_RPC_CALL, bad, ARRAY_SIZE(bad), 0, NULL, 0);
+
+    /* LOADFILE: mod_load only knows the files of the ROM. */
+    memset(path, 0, sizeof(path));
+    memcpy(&path[2], "rom0:ADDDRV", 12);
+    g_assert_cmphex(rpc_call(qts, subaddr, &loadfile, 0, path, 8), ==, 2);
+    g_assert_cmphex(rpc_call(qts, subaddr, &loadfile, 0, path, 8), ==, 3);
+    memcpy(&path[2], "rom0:ADDDRVX", 13);
+    g_assert_cmphex(rpc_call(qts, subaddr, &loadfile, 0, path, 8), ==,
+                    KE_NOFILE);
+    memcpy(&path[2], "host:ADDDRV", 12);
+    g_assert_cmphex(rpc_call(qts, subaddr, &loadfile, 0, path, 8), ==,
+                    KE_NOFILE);
+    g_assert_cmphex(rpc_call(qts, subaddr, &loadfile, 7, path, 8), ==,
+                    KE_ERROR);
+    qtest_quit(qts);
+}
+
+/*
+ * MIPS I instructions and ELF/IRX helpers for the lite BIOS IRX linker test.
+ *
+ * Layout of test IRX objects produced by make_irx():
+ *   0x00..0x33 : 52-byte ELF32 header (ET_SCE_IOPRELEXEC, EM_MIPS)
+ *   0x34..0x73 : two 32-byte program headers (PT_SCE_IOPMOD and PT_LOAD)
+ *   0x80..     : loadable image (text + data, 4-byte words)
+ *   +words*4   : .iopmod header (26 bytes) + NUL-terminated module name
+ *   aligned 4  : SHT_REL entries (8 bytes each: offset, r_type)
+ *   +nrel*8    : two 40-byte section headers (null + SHT_REL)
+ */
+#define MI_LUI(rt, imm)         (0x3c000000 | (rt) << 16 | ((imm) & 0xffff))
+#define MI_ADDIU(rt, rs, imm)   (0x24000000 | (rs) << 21 | (rt) << 16 | \
+                                 ((imm) & 0xffff))
+#define MI_ORI(rt, rs, imm)     (0x34000000 | (rs) << 21 | (rt) << 16 | (imm))
+#define MI_LW(rt, off, rs)      (0x8c000000 | (rs) << 21 | (rt) << 16 | (off))
+#define MI_SW(rt, off, rs)      (0xac000000 | (rs) << 21 | (rt) << 16 | (off))
+#define MI_SLLV(rd, rt, rs)     (0x00000004 | (rs) << 21 | (rt) << 16 | \
+                                 (rd) << 11)
+#define MI_SLTIU(rt, rs, imm)   (0x2c000000 | (rs) << 21 | (rt) << 16 | (imm))
+#define MI_SLL(rd, rt, sa)      ((rt) << 16 | (rd) << 11 | (sa) << 6)
+#define MI_JAL(word)            (0x0c000000 | (word))
+#define MI_JR_RA                0x03e00008
+#define MI_NOP                  0
+#define MI_LI0(imm)             MI_ADDIU(0, 0, imm)
+#define R_V0    2
+#define R_A0    4
+#define R_A1    5
+#define R_A2    6
+#define R_A3    7
+#define R_T0    8
+#define R_GP    28
+#define R_SP    29
+#define R_RA    31
+
+#define R_MIPS_NONE     0
+#define R_MIPS_32       2
+#define R_MIPS_REL32    3
+#define R_MIPS_26       4
+#define R_MIPS_HI16     5
+#define R_MIPS_LO16     6
+#define IRX_IMPORT      0x41e00000
+#define IRX_EXPORT      0x41c00000
+#define IRX_IMAGE       0x80
+#define IRX_MAX         0x800
+#define KE_FOUND_HANDLER  0xffffff98 /* -104 */
+#define KE_LINKERR      0xffffff38  /* -200 */
+#define KE_ILLEGAL_OBJECT 0xffffff37 /* -201 */
+#define KE_LIBRARY_FOUND  0xffffff2c /* -212 */
+#define KE_ILLEGAL_LIBRARY 0xffffff2a /* -214 */
+#define IOP_MODULE_LIST 0x800
+
+/* A word of a library name */
+#define NAMEW(a, b, c, d) \
+    ((a) | (b) << 8 | (c) << 16 | (uint32_t)(d) << 24)
+
+struct irx_rel {
+    uint32_t word;
+    uint32_t type;
+};
+
+/*
+ * Module A: registers library "qtestlib", whose function 0 returns its own
+ * address from a word that R_MIPS_32 relocates, and stays resident.  It
+ * sets SMFLAG bit 8, interrupts the EE, arms alarms at 1.5 ms (arg 0) and
+ * 200 ms (arg 1) that record arg in G_ALARM and set SMFLAG bit 9 + arg,
+ * and counts two IOP vblank interrupts; it keeps the results in the words
+ * at its $gp.
+ */
+enum {
+    A_ALARM = 51, A_INTR = 61, A_F0 = 66, A_LOADCORE = 70, A_INTRMAN = 79,
+    A_SIFMAN = 90, A_THBASE = 103, A_TEXT = 114, A_EXP = 114, A_PTR = 121,
+    A_RES = 122, A_CLK = 123, A_CLK2 = 125, A_GP = 127, A_WORDS = 132,
+    A_BSS = 16,
+};
+
+/* The words at $gp */
+enum { G_DUP = 0, G_ALARM = 4, G_INTR = 8, G_DMA = 12, G_SIGN = 16 };
+
+static const uint32_t irx_a[A_WORDS] = {
+    MI_ADDIU(R_SP, R_SP, -32),
+    MI_SW(R_RA, 28, R_SP),
+    /* RegisterLibraryEntries(&export) */
+    MI_LUI(R_A0, 0),
+    MI_JAL(A_LOADCORE + 5),
+    MI_ADDIU(R_A0, R_A0, A_EXP * 4),
+    MI_LUI(R_T0, 0),
+    MI_SW(R_V0, A_RES * 4, R_T0),
+    /* sceSifSetSMFlag(0x100), sceSifIntrMain(), sceSifDmaStat(1 << 30) */
+    MI_JAL(A_SIFMAN + 5),
+    MI_ADDIU(R_A0, 0, 0x100),
+    MI_JAL(A_SIFMAN + 7),
+    MI_LUI(R_A3, 1),
+    MI_JAL(A_SIFMAN + 9),
+    MI_LUI(R_A0, 0x4000),
+    MI_SW(R_V0, G_DMA, R_GP),
+    /*
+     * A low half with bit 15 set takes 1 from the high half; the lui
+     * above shares it.
+     */
+    MI_LUI(R_T0, 1),
+    MI_ADDIU(R_T0, R_T0, -0x8000),
+    MI_SW(R_T0, G_SIGN, R_GP),
+    /* USec2SysClock(1500, &clk) */
+    MI_ADDIU(R_A0, 0, 1500),
+    MI_LUI(R_A1, 0),
+    MI_JAL(A_THBASE + 5),
+    MI_ADDIU(R_A1, R_A1, A_CLK * 4),
+    /* SetAlarm(&clk, alarm, 0) twice, then SetAlarm(&clk2, alarm, 1) */
+    MI_LUI(R_A0, 0),
+    MI_ADDIU(R_A0, R_A0, A_CLK * 4),
+    MI_LUI(R_A1, 0),
+    MI_ADDIU(R_A1, R_A1, A_ALARM * 4),
+    MI_JAL(A_THBASE + 7),
+    MI_ADDIU(R_A2, 0, 0),
+    MI_LUI(R_A0, 0),
+    MI_ADDIU(R_A0, R_A0, A_CLK * 4),
+    MI_LUI(R_A1, 0),
+    MI_ADDIU(R_A1, R_A1, A_ALARM * 4),
+    MI_JAL(A_THBASE + 7),
+    MI_ADDIU(R_A2, 0, 0),
+    MI_SW(R_V0, G_DUP, R_GP),
+    MI_LUI(R_A0, 0),
+    MI_ADDIU(R_A0, R_A0, A_CLK2 * 4),
+    MI_LUI(R_A1, 0),
+    MI_ADDIU(R_A1, R_A1, A_ALARM * 4),
+    MI_JAL(A_THBASE + 7),
+    MI_ADDIU(R_A2, 0, 1),
+    /* RegisterIntrHandler(0, 1, intr, NULL), EnableIntr(0) */
+    MI_ADDIU(R_A0, 0, 0),
+    MI_ADDIU(R_A1, 0, 1),
+    MI_LUI(R_A2, 0),
+    MI_JAL(A_INTRMAN + 5),
+    MI_ADDIU(R_A2, R_A2, A_INTR * 4),
+    MI_JAL(A_INTRMAN + 7),
+    MI_ADDIU(R_A0, 0, 0),
+    MI_LW(R_RA, 28, R_SP),
+    MI_ADDIU(R_V0, 0, 0),
+    MI_JR_RA,
+    MI_ADDIU(R_SP, R_SP, 32),
+    /* The alarm: sceSifSetSMFlag(0x200 << arg); ends */
+    [A_ALARM] = MI_ADDIU(R_SP, R_SP, -24),
+    MI_SW(R_RA, 16, R_SP),
+    MI_SW(R_A0, G_ALARM, R_GP),
+    MI_ADDIU(R_T0, 0, 0x200),
+    MI_JAL(A_SIFMAN + 5),
+    MI_SLLV(R_A0, R_T0, R_A0),
+    MI_LW(R_RA, 16, R_SP),
+    MI_ADDIU(R_V0, 0, 0),
+    MI_JR_RA,
+    MI_ADDIU(R_SP, R_SP, 24),
+    /*
+     * The vblank handler; returning 0 after the second call disables the
+     * interrupt.  The first call may come in the module start.
+     */
+    [A_INTR] = MI_LW(R_T0, G_INTR, R_GP),
+    MI_ADDIU(R_T0, R_T0, 1),
+    MI_SW(R_T0, G_INTR, R_GP),
+    MI_JR_RA,
+    MI_SLTIU(R_V0, R_T0, 2),
+    [A_F0] = MI_LUI(R_V0, 0),
+    MI_LW(R_V0, A_PTR * 4, R_V0),
+    MI_JR_RA,
+    MI_NOP,
+    [A_LOADCORE] = IRX_IMPORT, 0, 0x0101,
+    NAMEW('l', 'o', 'a', 'd'), NAMEW('c', 'o', 'r', 'e'),
+    MI_JR_RA, MI_LI0(6), 0, 0,
+    [A_INTRMAN] = IRX_IMPORT, 0, 0x0102,
+    NAMEW('i', 'n', 't', 'r'), NAMEW('m', 'a', 'n', 0),
+    MI_JR_RA, MI_LI0(4), MI_JR_RA, MI_LI0(6), 0, 0,
+    [A_SIFMAN] = IRX_IMPORT, 0, 0x0101,
+    NAMEW('s', 'i', 'f', 'm'), NAMEW('a', 'n', 0, 0),
+    MI_JR_RA, MI_LI0(24), MI_JR_RA, MI_LI0(28), MI_JR_RA, MI_LI0(8), 0, 0,
+    [A_THBASE] = IRX_IMPORT, 0, 0x0101,
+    NAMEW('t', 'h', 'b', 'a'), NAMEW('s', 'e', 0, 0),
+    MI_JR_RA, MI_LI0(39), MI_JR_RA, MI_LI0(35), 0, 0,
+    [A_EXP] = IRX_EXPORT, 0, 0x0100,
+    NAMEW('q', 't', 'e', 's'), NAMEW('t', 'l', 'i', 'b'),
+    A_F0 * 4, 0,
+    [A_PTR] = A_F0 * 4,
+    [A_RES] = 0xdeadbeef,
+    [A_CLK] = 0xffffffff, 0xffffffff,
+    [A_CLK2] = 200 * 36864, 0,
+    [A_GP] = 0xdeadbeef, 0xdeadbeef, 0, 0xdeadbeef, 0xdeadbeef,
+};
+
+/* Each HI16 comes before its LO16; two share the one at word 15. */
+static const struct irx_rel irx_a_rel[] = {
+    { 3, R_MIPS_26 }, { 2, R_MIPS_HI16 }, { 4, R_MIPS_LO16 },
+    { 5, R_MIPS_HI16 }, { 6, R_MIPS_LO16 }, { 7, R_MIPS_26 },
+    { 9, R_MIPS_26 }, { 11, R_MIPS_26 },
+    { 10, R_MIPS_HI16 }, { 14, R_MIPS_HI16 }, { 15, R_MIPS_LO16 },
+    { 19, R_MIPS_26 }, { 18, R_MIPS_HI16 }, { 20, R_MIPS_LO16 },
+    { 21, R_MIPS_HI16 }, { 22, R_MIPS_LO16 }, { 23, R_MIPS_HI16 },
+    { 24, R_MIPS_LO16 }, { 25, R_MIPS_26 },
+    { 27, R_MIPS_HI16 }, { 28, R_MIPS_LO16 }, { 29, R_MIPS_HI16 },
+    { 30, R_MIPS_LO16 }, { 31, R_MIPS_26 },
+    { 34, R_MIPS_HI16 }, { 35, R_MIPS_LO16 }, { 36, R_MIPS_HI16 },
+    { 37, R_MIPS_LO16 }, { 38, R_MIPS_26 },
+    { 43, R_MIPS_26 }, { 42, R_MIPS_HI16 }, { 44, R_MIPS_LO16 },
+    { 45, R_MIPS_26 }, { 55, R_MIPS_26 },
+    { A_F0, R_MIPS_HI16 }, { A_F0 + 1, R_MIPS_LO16 },
+    { A_EXP + 5, R_MIPS_32 }, { A_PTR, R_MIPS_32 },
+};
+
+/*
+ * Module B: calls function `index` of library `lib` with the address of
+ * its own export table, which has `magic` and the name `exp`, and returns
+ * what it gives shifted left by 2 with NO_RESIDENT_END.
+ */
+enum { B_LIB = 10, B_EXP = 19, B_WORDS = 25 };
+
+static void lib_name(uint32_t *w, const char *name)
+{
+    uint8_t b[8] = { 0 };
+
+    memcpy(b, name, strnlen(name, sizeof(b)));
+    for (int i = 0; i < 2; i++) {
+        w[i] = b[i * 4] | b[i * 4 + 1] << 8 | b[i * 4 + 2] << 16 |
+               (uint32_t)b[i * 4 + 3] << 24;
+    }
+}
+
+static void irx_b(uint32_t *w, const char *lib, uint16_t version,
+                  uint32_t index, uint32_t magic, const char *exp)
+{
+    const uint32_t b[B_WORDS] = {
+        MI_ADDIU(R_SP, R_SP, -24),
+        MI_SW(R_RA, 16, R_SP),
+        MI_LUI(R_A0, 0),
+        MI_JAL(B_LIB + 5),
+        MI_ADDIU(R_A0, R_A0, B_EXP * 4),
+        MI_LW(R_RA, 16, R_SP),
+        MI_SLL(R_V0, R_V0, 2),
+        MI_ORI(R_V0, R_V0, 1),
+        MI_JR_RA,
+        MI_ADDIU(R_SP, R_SP, 24),
+        [B_LIB] = IRX_IMPORT, 0, version, 0, 0,
+        MI_JR_RA, MI_LI0(index), 0, 0,
+        [B_EXP] = magic, 0, 0x0100, 0, 0, 0,
+    };
+
+    memcpy(w, b, sizeof(b));
+    lib_name(&w[B_LIB + 3], lib);
+    lib_name(&w[B_EXP + 3], exp);
+}
+
+static const struct irx_rel irx_b_rel[] = {
+    { 3, R_MIPS_26 }, { 2, R_MIPS_HI16 }, { 4, R_MIPS_LO16 },
+};
+
+static void put16(uint8_t *p, uint16_t v)
+{
+    p[0] = v;
+    p[1] = v >> 8;
+}
+
+static void put32(uint8_t *p, uint32_t v)
+{
+    put16(p, v);
+    put16(p + 2, v >> 16);
+}
+
+/*
+ * An IRX file: ELF header, the .iopmod and load program headers, the
+ * image, .iopmod, the relocations and their section header.
+ */
+static size_t make_irx(uint8_t *f, const char *name, const uint32_t *img,
+                       size_t words, size_t text_words, uint32_t bss,
+                       const struct irx_rel *rel, size_t nrel)
+{
+    size_t iopmod = IRX_IMAGE + words * 4;
+    size_t rels = ROUND_UP(iopmod + 26 + strlen(name) + 1, 4);
+    size_t sh = rels + nrel * 8;
+
+    memset(f, 0, IRX_MAX);
+    g_assert_cmpint(sh + 80, <=, IRX_MAX);
+    memcpy(f, "\x7f" "ELF\x01\x01\x01", 7);
+    put16(f + 16, 0xff80);
+    put16(f + 18, 8);
+    put32(f + 20, 1);
+    put32(f + 28, 0x34);
+    put32(f + 32, sh);
+    put16(f + 40, 52);
+    put16(f + 42, 32);
+    put16(f + 44, 2);
+    put16(f + 46, 40);
+    put16(f + 48, 2);
+    /* .iopmod, then the image at address 0 */
+    put32(f + 0x34, 0x70000080);
+    put32(f + 0x38, iopmod);
+    put32(f + 0x44, 26 + strlen(name) + 1);
+    put32(f + 0x54, 1);
+    put32(f + 0x58, IRX_IMAGE);
+    put32(f + 0x64, words * 4);
+    put32(f + 0x68, words * 4 + bss);
+    for (size_t i = 0; i < words; i++) {
+        put32(f + IRX_IMAGE + i * 4, img[i]);
+    }
+    put32(f + iopmod, 0xffffffff);
+    put32(f + iopmod + 12, text_words * 4);
+    put32(f + iopmod + 16, (words - text_words) * 4);
+    put32(f + iopmod + 20, bss);
+    put16(f + iopmod + 24, 0x0100);
+    strcpy((char *)f + iopmod + 26, name);
+    for (size_t i = 0; i < nrel; i++) {
+        put32(f + rels + i * 8, rel[i].word * 4);
+        put32(f + rels + i * 8 + 4, rel[i].type);
+    }
+    put32(f + sh + 44, 9);
+    put32(f + sh + 56, rels);
+    put32(f + sh + 60, nrel * 8);
+    put32(f + sh + 76, 8);
+    return sh + 80;
+}
+
+/* Link a file at an IOP address with mod_buf_load: the id, and modres. */
+static uint32_t mod_buf_load(QTestState *qts, uint32_t subaddr,
+                             const struct rpc_client *lf, uint32_t addr,
+                             uint32_t *modres)
+{
+    uint32_t ld[128] = { addr, 1 };
+    uint32_t ret = rpc_call(qts, subaddr, lf, 6, ld, ARRAY_SIZE(ld));
+
+    *modres = qtest_readl(qts, LB_EE_RECV + 0x104);
+    return ret;
+}
+
+/* Copy a file to an IOP address and link it: the id, and modres. */
+static uint32_t load_file(QTestState *qts, uint32_t subaddr,
+                          const struct rpc_client *lf, uint32_t addr,
+                          const uint8_t *f, size_t size, uint32_t *modres)
+{
+    qtest_memwrite(qts, EE_IOP_RAM_BASE + addr, f, size);
+    return mod_buf_load(qts, subaddr, lf, addr, modres);
+}
+
+/* The modules from the list at IOP 0x800: their text addresses */
+static size_t module_list(QTestState *qts, uint32_t *text, size_t max)
+{
+    uint32_t m = IOP_MODULE_LIST;
+    size_t n = 0;
+
+    while (m && n < max) {
+        text[n++] = qtest_readl(qts, EE_IOP_RAM_BASE + m + 24);
+        m = qtest_readl(qts, EE_IOP_RAM_BASE + m);
+    }
+    return n;
+}
+
+/*
+ * The lite BIOS links the IRX modules that the EE copies to IOP memory:
+ * relocations, imports of its own libraries and of the ones that modules
+ * register, the module list and the alarms.
+ */
+static void test_lite_bios_irx(void)
+{
+    QTestState *qts = ps2_boot_args(make_kernel(kernel_code,
+                                                ARRAY_SIZE(kernel_code)),
+                                    "-accel tcg");
+    uint32_t init[8] = { [4] = LB_EE_RECV };
+    struct rpc_client heap, loadfile;
+    uint32_t subaddr, arg[1], area, file, id, modres, text[4], base, gp;
+    uint8_t f[IRX_MAX], fill[0x4000], ph_tmp[32];
+    uint32_t b[B_WORDS];
+    struct irx_rel rel[ARRAY_SIZE(irx_b_rel)];
+    struct irx_rel rel4[ARRAY_SIZE(irx_b_rel) + 1];
+    size_t size, sh;
+    char name[16];
+
+    wait_kernel(qts);
+    wait_smflag(qts, SMFLAG_IOP_UP);
+    subaddr = qtest_readl(qts, EE_SIF_SMCOM);
+    sif_cmd(qts, subaddr, SIF_CMD_INIT_CMD, init, 5, 0, NULL, 0);
+    heap = rpc_bind(qts, subaddr, SID_HEAP);
+    loadfile = rpc_bind(qts, subaddr, SID_LOADFILE);
+
+    /* The kernel heads the list. */
+    g_assert_cmpint(module_list(qts, text, ARRAY_SIZE(text)), ==, 1);
+    g_assert_cmphex(text[0], ==, 0x1000);
+    qtest_memread(qts, EE_IOP_RAM_BASE +
+                  qtest_readl(qts, EE_IOP_RAM_BASE + IOP_MODULE_LIST + 4),
+                  name, sizeof(name));
+    g_assert_cmpstr(name, ==, "IOP_lite_kernel");
+    g_assert_cmphex(qtest_readw(qts, EE_IOP_RAM_BASE + IOP_MODULE_LIST + 12),
+                    ==, 1);
+
+    /* The module will come where the heap was filled with ones. */
+    arg[0] = sizeof(fill);
+    area = rpc_call(qts, subaddr, &heap, 1, arg, 1);
+    memset(fill, 0xff, sizeof(fill));
+    qtest_memwrite(qts, EE_IOP_RAM_BASE + area, fill, sizeof(fill));
+    arg[0] = area;
+    g_assert_cmphex(rpc_call(qts, subaddr, &heap, 2, arg, 1), ==, 0);
+    arg[0] = IRX_MAX;
+    file = rpc_call(qts, subaddr, &heap, 1, arg, 1);
+    g_assert_cmphex(file, ==, area);
+
+    /* Not an IRX object, or not aligned */
+    qtest_writel(qts, EE_IOP_RAM_BASE + file, 0);
+    g_assert_cmphex(mod_buf_load(qts, subaddr, &loadfile, file, &modres), ==,
+                    KE_ILLEGAL_OBJECT);
+    g_assert_cmphex(mod_buf_load(qts, subaddr, &loadfile, file + 2, &modres),
+                    ==, KE_ILLEGAL_OBJECT);
+
+    size = make_irx(f, "qtest_a", irx_a, A_WORDS, A_TEXT, A_BSS * 4,
+                    irx_a_rel, ARRAY_SIZE(irx_a_rel));
+    put32(f + IRX_IMAGE + A_WORDS * 4 + 8, A_GP * 4);
+    qtest_writel(qts, EE_SIF_SMFLAG, 0x700);
+    qtest_writel(qts, EE_INTC_STAT, BIT(INTC_SBUS));
+    id = load_file(qts, subaddr, &loadfile, file, f, size, &modres);
+    g_assert_cmphex(id, ==, 2);
+    g_assert_cmphex(modres, ==, 0);
+    g_assert_cmpint(module_list(qts, text, ARRAY_SIZE(text)), ==, 2);
+    base = text[1];
+    gp = base + A_GP * 4;
+    g_assert_cmphex(base, >, file);
+    g_assert_cmphex(base + A_WORDS * 4 + A_BSS * 4, <=,
+                    area + sizeof(fill));
+    /* RegisterLibraryEntries succeeded; the BSS is clear. */
+    g_assert_cmphex(qtest_readl(qts, EE_IOP_RAM_BASE + base + A_RES * 4), ==,
+                    0);
+    for (int i = 0; i < A_BSS; i++) {
+        g_assert_cmphex(qtest_readl(qts, EE_IOP_RAM_BASE + base +
+                                    (A_WORDS + i) * 4), ==, 0);
+    }
+    /* 1500 us of the 36.864 MHz clock; a stub is now a jump. */
+    g_assert_cmphex(qtest_readl(qts, EE_IOP_RAM_BASE + base + A_CLK * 4), ==,
+                    55296);
+    g_assert_cmphex(qtest_readl(qts, EE_IOP_RAM_BASE + base +
+                                A_CLK * 4 + 4), ==, 0);
+    g_assert_cmphex(qtest_readl(qts, EE_IOP_RAM_BASE + base +
+                                (A_SIFMAN + 5) * 4) >> 26, ==, 2);
+    g_assert_cmphex(qtest_readl(qts, EE_IOP_RAM_BASE + gp + G_SIGN), ==,
+                    base + 0x8000);
+    g_assert_cmphex(qtest_readl(qts, EE_IOP_RAM_BASE + base + 10 * 4) &
+                    0xffff, ==, (base + 0x10000) >> 16);
+    /* A DMA id that has not been queued; the same alarm again */
+    g_assert_cmphex(qtest_readl(qts, EE_IOP_RAM_BASE + gp + G_DMA), ==,
+                    0xffffffff);
+    g_assert_cmphex(qtest_readl(qts, EE_IOP_RAM_BASE + gp + G_DUP), ==,
+                    KE_FOUND_HANDLER);
+    g_assert_cmphex(qtest_readl(qts, EE_SIF_SMFLAG) & 0x100, ==, 0x100);
+    g_assert_cmphex(qtest_readl(qts, EE_INTC_STAT) & BIT(INTC_SBUS), ==,
+                    BIT(INTC_SBUS));
+    /*
+     * Both alarms fire in deadline order (1.5 ms writes 0, 200 ms writes 1)
+     * with the module's $gp.  Checking final G_ALARM == 1 after both flags
+     * avoids any host wall-clock preemption race.
+     */
+    wait_smflag(qts, 0x200 | 0x400);
+    g_assert_cmphex(qtest_readl(qts, EE_IOP_RAM_BASE + gp + G_ALARM), ==, 1);
+    /* A handler that returned 0 is not called again. */
+    qtest_writel(qts, EE_SIF_SMFLAG, 0x600);
+    g_usleep(50 * 1000);
+    g_assert_cmphex(qtest_readl(qts, EE_SIF_SMFLAG) & 0x600, ==, 0);
+    for (gint64 end = g_get_monotonic_time() + PRID_TIMEOUT_US;
+         qtest_readl(qts, EE_IOP_RAM_BASE + gp + G_INTR) != 2;
+         g_usleep(1000)) {
+        g_assert_cmpint(g_get_monotonic_time(), <=, end);
+    }
+    g_usleep(100 * 1000);
+    g_assert_cmphex(qtest_readl(qts, EE_IOP_RAM_BASE + gp + G_INTR), ==, 2);
+
+    /* B links to A, returns NO_RESIDENT_END and leaves the list. */
+    irx_b(b, "qtestlib", 0x0100, 0, IRX_EXPORT, "qtest_b");
+    size = make_irx(f, "qtest_b", b, B_WORDS, B_WORDS, 0, irx_b_rel,
+                    ARRAY_SIZE(irx_b_rel));
+    id = load_file(qts, subaddr, &loadfile, file, f, size, &modres);
+    g_assert_cmphex(id, ==, 3);
+    g_assert_cmphex(modres, ==, (base + A_F0 * 4) << 2 | 1);
+    g_assert_cmpint(module_list(qts, text, ARRAY_SIZE(text)), ==, 2);
+
+    /* Reversed program header order (PT_LOAD before PT_SCE_IOPMOD) works. */
+    memcpy(ph_tmp, f + 0x34, sizeof(ph_tmp));
+    memcpy(f + 0x34, f + 0x54, sizeof(ph_tmp));
+    memcpy(f + 0x54, ph_tmp, sizeof(ph_tmp));
+    load_file(qts, subaddr, &loadfile, file, f, size, &modres);
+    g_assert_cmphex(modres, ==, (base + A_F0 * 4) << 2 | 1);
+
+    /* What the next failed loads must give back */
+    arg[0] = 0x100;
+    area = rpc_call(qts, subaddr, &heap, 1, arg, 1);
+    arg[0] = area;
+    g_assert_cmphex(rpc_call(qts, subaddr, &heap, 2, arg, 1), ==, 0);
+
+    /* R_MIPS_NONE does nothing; only the major version has to match. */
+    memcpy(rel4, irx_b_rel, sizeof(irx_b_rel));
+    rel4[3] = (struct irx_rel) { 0, R_MIPS_NONE };
+    size = make_irx(f, "qtest_b", b, B_WORDS, B_WORDS, 0, rel4,
+                    ARRAY_SIZE(rel4));
+    load_file(qts, subaddr, &loadfile, file, f, size, &modres);
+    g_assert_cmphex(modres, ==, (base + A_F0 * 4) << 2 | 1);
+    irx_b(b, "sifman", 0x0105, 8, IRX_EXPORT, "qtest_b");
+    size = make_irx(f, "qtest_b", b, B_WORDS, B_WORDS, 0, irx_b_rel,
+                    ARRAY_SIZE(irx_b_rel));
+    load_file(qts, subaddr, &loadfile, file, f, size, &modres);
+    g_assert_cmphex(modres, ==, 0xfffffffd);
+
+    /* Libraries that may not be registered */
+    irx_b(b, "loadcore", 0x0101, 6, IRX_EXPORT, "sifman");
+    size = make_irx(f, "qtest_b", b, B_WORDS, B_WORDS, 0, irx_b_rel,
+                    ARRAY_SIZE(irx_b_rel));
+    load_file(qts, subaddr, &loadfile, file, f, size, &modres);
+    g_assert_cmphex(modres, ==, KE_LIBRARY_FOUND << 2 | 1);
+    irx_b(b, "loadcore", 0x0101, 6, 0, "qtest_b");
+    size = make_irx(f, "qtest_b", b, B_WORDS, B_WORDS, 0, irx_b_rel,
+                    ARRAY_SIZE(irx_b_rel));
+    load_file(qts, subaddr, &loadfile, file, f, size, &modres);
+    g_assert_cmphex(modres, ==, KE_ILLEGAL_LIBRARY << 2 | 1);
+    /* The library of a module that does not stay goes with it. */
+    irx_b(b, "loadcore", 0x0101, 6, IRX_EXPORT, "qtest_b");
+    size = make_irx(f, "qtest_b", b, B_WORDS, B_WORDS, 0, irx_b_rel,
+                    ARRAY_SIZE(irx_b_rel));
+    for (int i = 0; i < 2; i++) {
+        load_file(qts, subaddr, &loadfile, file, f, size, &modres);
+        g_assert_cmphex(modres, ==, 1);
+    }
+
+    /*
+     * Imports that do not link: a function after the end of the library,
+     * another major version, stubs that are not jr ra and addiu, a table
+     * without its end in the text.
+     */
+    irx_b(b, "qtestlib", 0x0100, 2, IRX_EXPORT, "qtest_b");
+    size = make_irx(f, "qtest_c", b, B_WORDS, B_WORDS, 0, irx_b_rel,
+                    ARRAY_SIZE(irx_b_rel));
+    g_assert_cmphex(load_file(qts, subaddr, &loadfile, file, f, size,
+                              &modres), ==, KE_LINKERR);
+    irx_b(b, "sifman", 0x0201, 24, IRX_EXPORT, "qtest_b");
+    size = make_irx(f, "qtest_c", b, B_WORDS, B_WORDS, 0, irx_b_rel,
+                    ARRAY_SIZE(irx_b_rel));
+    g_assert_cmphex(load_file(qts, subaddr, &loadfile, file, f, size,
+                              &modres), ==, KE_LINKERR);
+    irx_b(b, "sifman", 0x0101, 24, IRX_EXPORT, "qtest_b");
+    b[B_LIB + 5] = MI_NOP;
+    size = make_irx(f, "qtest_c", b, B_WORDS, B_WORDS, 0, irx_b_rel,
+                    ARRAY_SIZE(irx_b_rel));
+    g_assert_cmphex(load_file(qts, subaddr, &loadfile, file, f, size,
+                              &modres), ==, KE_LINKERR);
+    b[B_LIB + 5] = MI_JR_RA;
+    b[B_LIB + 6] = MI_ORI(0, 0, 24);
+    size = make_irx(f, "qtest_c", b, B_WORDS, B_WORDS, 0, irx_b_rel,
+                    ARRAY_SIZE(irx_b_rel));
+    g_assert_cmphex(load_file(qts, subaddr, &loadfile, file, f, size,
+                              &modres), ==, KE_LINKERR);
+    irx_b(b, "qtestlib", 0x0100, 0, IRX_EXPORT, "qtest_b");
+    size = make_irx(f, "qtest_c", b, B_WORDS, B_LIB + 7, 0, irx_b_rel,
+                    ARRAY_SIZE(irx_b_rel));
+    g_assert_cmphex(load_file(qts, subaddr, &loadfile, file, f, size,
+                              &modres), ==, KE_LINKERR);
+
+    /*
+     * Objects that are not loaded: another ELF type, misaligned entry,
+     * image larger than IOP RAM, relocations of 12 bytes, trailing bytes
+     * in SHT_REL, unsupported type, past image end, and orphan HI16.
+     */
+    irx_b(b, "qtestlib", 0x0100, 0, IRX_EXPORT, "qtest_b");
+    size = make_irx(f, "qtest_c", b, B_WORDS, B_WORDS, 0, irx_b_rel,
+                    ARRAY_SIZE(irx_b_rel));
+    sh = size - 80;
+    put16(f + 16, 0xff81);
+    g_assert_cmphex(load_file(qts, subaddr, &loadfile, file, f, size,
+                              &modres), ==, KE_ILLEGAL_OBJECT);
+    put16(f + 16, 0xff80);
+    put32(f + IRX_IMAGE + B_WORDS * 4 + 4, 2);
+    g_assert_cmphex(load_file(qts, subaddr, &loadfile, file, f, size,
+                              &modres), ==, KE_ILLEGAL_OBJECT);
+    put32(f + IRX_IMAGE + B_WORDS * 4 + 4, 0);
+    put32(f + 0x68, 0xfffffff8);
+    g_assert_cmphex(load_file(qts, subaddr, &loadfile, file, f, size,
+                              &modres), ==, KE_ILLEGAL_OBJECT);
+    put32(f + 0x68, B_WORDS * 4);
+    put32(f + sh + 76, 12);
+    g_assert_cmphex(load_file(qts, subaddr, &loadfile, file, f, size,
+                              &modres), ==, KE_ILLEGAL_OBJECT);
+    put32(f + sh + 76, 8);
+    put32(f + sh + 60, ARRAY_SIZE(irx_b_rel) * 8 + 4);
+    g_assert_cmphex(load_file(qts, subaddr, &loadfile, file, f, size,
+                              &modres), ==, KE_ILLEGAL_OBJECT);
+    memcpy(rel, irx_b_rel, sizeof(rel));
+    rel[0].type = R_MIPS_REL32;
+    size = make_irx(f, "qtest_c", b, B_WORDS, B_WORDS, 0, rel,
+                    ARRAY_SIZE(rel));
+    g_assert_cmphex(load_file(qts, subaddr, &loadfile, file, f, size,
+                              &modres), ==, KE_ILLEGAL_OBJECT);
+    rel[0].type = R_MIPS_26;
+    rel[0].word = B_WORDS;
+    size = make_irx(f, "qtest_c", b, B_WORDS, B_WORDS, 0, rel,
+                    ARRAY_SIZE(rel));
+    g_assert_cmphex(load_file(qts, subaddr, &loadfile, file, f, size,
+                              &modres), ==, KE_ILLEGAL_OBJECT);
+    rel[0].word = 3;
+    rel[2].type = R_MIPS_26;
+    size = make_irx(f, "qtest_c", b, B_WORDS, B_WORDS, 0, rel,
+                    ARRAY_SIZE(rel));
+    g_assert_cmphex(load_file(qts, subaddr, &loadfile, file, f, size,
+                              &modres), ==, KE_ILLEGAL_OBJECT);
+    g_assert_cmpint(module_list(qts, text, ARRAY_SIZE(text)), ==, 2);
+    arg[0] = 0x100;
+    g_assert_cmphex(rpc_call(qts, subaddr, &heap, 1, arg, 1), ==, area);
+    qtest_quit(qts);
+}
+
 /* QEMU refuses a -kernel file that is neither a BIOS image nor an ELF. */
 static void assert_rejected(char *image, const char *msg)
 {
@@ -4482,6 +5418,2241 @@ static void test_dev9_intr(void)
     qtest_quit(qts);
 }
 
+
+#define SPR_RESULT      0x00200000
+#define SPR_DONE        (SPR_RESULT + 0x24)
+#define SPR_VADDR       0x70000000
+#define SPR_PADDR       0x100000000ULL
+#define SPR_ENTRYLO0    0x80000007
+#define SPR_RAM_MARKER  0xa0100000
+#define SPR_TIMEOUT_US  (10 * 1000 * 1000)
+
+static const uint32_t spr_offsets[] = { 0, 0x1ffc, 0x2000, 0x3ffc };
+
+/*
+ * Map the scratchpad at 0x70000000 as the Sony BIOS does: one TLB entry
+ * with the S bit and PageMask 0, which still maps all 16 KiB.  Then check
+ * TLBP, TLBR, and that rewriting the entry drops all the old mappings.
+ */
+static const uint32_t spr_code[] = {
+    /* Index 0: the BIOS scratchpad entry */
+    0x3c10a020, /* lui s0, 0xa020 */
+    0x3c087000, /* lui t0, 0x7000 */
+    0x40800000, /* mtc0 zero, Index */
+    0x40802800, /* mtc0 zero, PageMask */
+    0x40885000, /* mtc0 t0, EntryHi */
+    0x3c098000, /* lui t1, 0x8000 */
+    0x35290007, /* ori t1, t1, 0x7 */
+    0x40891000, /* mtc0 t1, EntryLo0 */
+    0x34090007, /* ori t1, zero, 0x7 */
+    0x40891800, /* mtc0 t1, EntryLo1 */
+    0x0000040f, /* sync.p */
+    0x42000002, /* tlbwi */
+    0x0000040f, /* sync.p */
+    /* Store each address to itself, then read them back */
+    0xad080000, /* sw t0, 0x0(t0) */
+    0x25091ffc, /* addiu t1, t0, 0x1ffc */
+    0xad290000, /* sw t1, 0x0(t1) */
+    0x25092000, /* addiu t1, t0, 0x2000 */
+    0xad290000, /* sw t1, 0x0(t1) */
+    0x25093ffc, /* addiu t1, t0, 0x3ffc */
+    0xad290000, /* sw t1, 0x0(t1) */
+    0x8d0a0000, /* lw t2, 0x0(t0) */
+    0xae0a0000, /* sw t2, 0x0(s0) */
+    0x8d0a1ffc, /* lw t2, 0x1ffc(t0) */
+    0xae0a0004, /* sw t2, 0x4(s0) */
+    0x8d0a2000, /* lw t2, 0x2000(t0) */
+    0xae0a0008, /* sw t2, 0x8(s0) */
+    0x8d0a3ffc, /* lw t2, 0x3ffc(t0) */
+    0xae0a000c, /* sw t2, 0xc(s0) */
+    /* TLBP finds the entry 8 KiB up; TLBR gives EntryLo0 back */
+    0x25092000, /* addiu t1, t0, 0x2000 */
+    0x40895000, /* mtc0 t1, EntryHi */
+    0x0000040f, /* sync.p */
+    0x42000008, /* tlbp */
+    0x0000040f, /* sync.p */
+    0x400a0000, /* mfc0 t2, Index */
+    0xae0a0010, /* sw t2, 0x10(s0) */
+    0x40801000, /* mtc0 zero, EntryLo0 */
+    0x0000040f, /* sync.p */
+    0x42000001, /* tlbr */
+    0x0000040f, /* sync.p */
+    0x400a1000, /* mfc0 t2, EntryLo0 */
+    0xae0a0014, /* sw t2, 0x14(s0) */
+    /* Replace it with 16 KiB pages of RAM at 0x100000 */
+    0x3c09a010, /* lui t1, 0xa010 */
+    0x35291ffc, /* ori t1, t1, 0x1ffc */
+    0xad290000, /* sw t1, 0x0(t1) */
+    0x3c09a010, /* lui t1, 0xa010 */
+    0x35293ffc, /* ori t1, t1, 0x3ffc */
+    0xad290000, /* sw t1, 0x0(t1) */
+    0x34096000, /* ori t1, zero, 0x6000 */
+    0x40892800, /* mtc0 t1, PageMask */
+    0x40885000, /* mtc0 t0, EntryHi */
+    0x34094007, /* ori t1, zero, 0x4007 */
+    0x40891000, /* mtc0 t1, EntryLo0 */
+    0x34094107, /* ori t1, zero, 0x4107 */
+    0x40891800, /* mtc0 t1, EntryLo1 */
+    0x0000040f, /* sync.p */
+    0x42000002, /* tlbwi */
+    0x0000040f, /* sync.p */
+    0x8d0a1ffc, /* lw t2, 0x1ffc(t0) */
+    0xae0a0018, /* sw t2, 0x18(s0) */
+    0x8d0a3ffc, /* lw t2, 0x3ffc(t0) */
+    0xae0a001c, /* sw t2, 0x1c(s0) */
+    /* Index 0: 4 KiB pages; entry 47 maps 0x70002000 to RAM at 0x102000 */
+    0x40802800, /* mtc0 zero, PageMask */
+    0x34094007, /* ori t1, zero, 0x4007 */
+    0x40891000, /* mtc0 t1, EntryLo0 */
+    0x34094047, /* ori t1, zero, 0x4047 */
+    0x40891800, /* mtc0 t1, EntryLo1 */
+    0x0000040f, /* sync.p */
+    0x42000002, /* tlbwi */
+    0x0000040f, /* sync.p */
+    0x3c09a010, /* lui t1, 0xa010 */
+    0x35292000, /* ori t1, t1, 0x2000 */
+    0xad290000, /* sw t1, 0x0(t1) */
+    0x3409002f, /* ori t1, zero, 0x2f */
+    0x40893000, /* mtc0 t1, Wired */
+    0x25092000, /* addiu t1, t0, 0x2000 */
+    0x40895000, /* mtc0 t1, EntryHi */
+    0x34094087, /* ori t1, zero, 0x4087 */
+    0x40891000, /* mtc0 t1, EntryLo0 */
+    0x340940c7, /* ori t1, zero, 0x40c7 */
+    0x40891800, /* mtc0 t1, EntryLo1 */
+    0x0000040f, /* sync.p */
+    0x42000006, /* tlbwr */
+    0x0000040f, /* sync.p */
+    0x8d0a2000, /* lw t2, 0x2000(t0) */
+    /* Replace entry 47, then make index 0 the scratchpad entry again */
+    0x3c096000, /* lui t1, 0x6000 */
+    0x40895000, /* mtc0 t1, EntryHi */
+    0x0000040f, /* sync.p */
+    0x42000006, /* tlbwr */
+    0x0000040f, /* sync.p */
+    0x40885000, /* mtc0 t0, EntryHi */
+    0x3c098000, /* lui t1, 0x8000 */
+    0x35290007, /* ori t1, t1, 0x7 */
+    0x40891000, /* mtc0 t1, EntryLo0 */
+    0x34090007, /* ori t1, zero, 0x7 */
+    0x40891800, /* mtc0 t1, EntryLo1 */
+    0x0000040f, /* sync.p */
+    0x42000002, /* tlbwi */
+    0x0000040f, /* sync.p */
+    0x8d0a2000, /* lw t2, 0x2000(t0) */
+    0xae0a0020, /* sw t2, 0x20(s0) */
+    0x34090001, /* ori t1, zero, 0x1 */
+    0xae090024, /* sw t1, 0x24(s0) */
+    0x1000ffff, /* b . */
+    0x00000000, /* nop */
+};
+
+#define R5900_RESULT    0x00200000
+#define FPU_DONE        (R5900_RESULT + 0x1fc)
+#define FPU_FAULTS      (R5900_RESULT + 0x200)
+#define COP0_DONE       (R5900_RESULT + 0x7c)
+#define COP0_FAULTS     (R5900_RESULT + 0x100)
+#define ADDR_DONE       (R5900_RESULT + 0x7c)
+#define ADDR_FAULTS     (R5900_RESULT + 0x100)
+#define MMI_DONE        (R5900_RESULT + 0x7c)
+#define MMI_FAULTS      (R5900_RESULT + 0x100)
+/* The interrupt count, just below the results */
+#define R5900_IRQS      (R5900_RESULT - 0x10)
+#define USEG_KERNEL     0x00100000
+#define CAUSE_BD_CE_EXC 0xb000007c
+#define CAUSE_INT       0
+#define CAUSE_RI        (10 << 2)
+#define CAUSE_ADEL      (4 << 2)
+#define CAUSE_BD        0x80000000
+#define CAUSE_CPU_CE0   (11 << 2)
+#define CAUSE_CPU_CE1   (1 << 28 | 11 << 2)
+#define CAUSE_SYSCALL   (8 << 2)
+
+#define FPU_FMAX        0x7f7fffff
+/* FCR31: C, I, D, O, U, SI, SD, SO, SU, and the bits that read as 1 */
+#define FCR31_C         (1 << 23)
+#define FCR31_I         (1 << 17)
+#define FCR31_D         (1 << 16)
+#define FCR31_O         (1 << 15)
+#define FCR31_U         (1 << 14)
+#define FCR31_SI        (1 << 6)
+#define FCR31_SD        (1 << 5)
+#define FCR31_SO        (1 << 4)
+#define FCR31_SU        (1 << 3)
+#define FCR31_ONES      0x01000001
+
+/* R5900 FPU arithmetic, flags, the accumulator, compares and conversions */
+static const uint32_t fpu_code[] = {
+    0x3c10a020, /* lui s0, 0xa020 */
+    0x0000a025, /* move s4, zero */
+    0x26150200, /* addiu s5, s0, 0x200 */
+    0x0000c825, /* move t9, zero */
+    /* CU1 and CU0 */
+    0x3c083000, /* lui t0, 0x3000 */
+    0x40886000, /* mtc0 t0, Status */
+    0x0000040f, /* sync.p */
+    /* The operands */
+    0x3c093f80, /* lui t1, 0x3f80 */
+    0x44890800, /* mtc1 t1, $f1 */
+    0x3c094000, /* lui t1, 0x4000 */
+    0x44891000, /* mtc1 t1, $f2 */
+    0x3c094040, /* lui t1, 0x4040 */
+    0x44891800, /* mtc1 t1, $f3 */
+    0x3c094080, /* lui t1, 0x4080 */
+    0x44892000, /* mtc1 t1, $f4 */
+    0x3c093f00, /* lui t1, 0x3f00 */
+    0x44892800, /* mtc1 t1, $f5 */
+    0x3c09bf80, /* lui t1, 0xbf80 */
+    0x44893000, /* mtc1 t1, $f6 */
+    0x3c09c000, /* lui t1, 0xc000 */
+    0x44893800, /* mtc1 t1, $f7 */
+    0x3c09c080, /* lui t1, 0xc080 */
+    0x44894000, /* mtc1 t1, $f8 */
+    0x3c097f7f, /* lui t1, 0x7f7f */
+    0x3529ffff, /* ori t1, t1, 0xffff */
+    0x44894800, /* mtc1 t1, $f9 */
+    0x3c097f80, /* lui t1, 0x7f80 */
+    0x44895000, /* mtc1 t1, $f10 */
+    0x3c090040, /* lui t1, 0x0040 */
+    0x44895800, /* mtc1 t1, $f11 */
+    0x3c097f00, /* lui t1, 0x7f00 */
+    0x44896000, /* mtc1 t1, $f12 */
+    0x3c092000, /* lui t1, 0x2000 */
+    0x44896800, /* mtc1 t1, $f13 */
+    0x3c091f80, /* lui t1, 0x1f80 */
+    0x44897000, /* mtc1 t1, $f14 */
+    0x3c094020, /* lui t1, 0x4020 */
+    0x44897800, /* mtc1 t1, $f15 */
+    0x3c09c020, /* lui t1, 0xc020 */
+    0x44898000, /* mtc1 t1, $f16 */
+    0x3c094f00, /* lui t1, 0x4f00 */
+    0x44898800, /* mtc1 t1, $f17 */
+    0x3c09cf80, /* lui t1, 0xcf80 */
+    0x44899000, /* mtc1 t1, $f18 */
+    0x34090003, /* ori t1, zero, 3 */
+    0x44899800, /* mtc1 t1, $f19 */
+    0x3c097fff, /* lui t1, 0x7fff */
+    0x3529ffff, /* ori t1, t1, 0xffff */
+    0x4489a000, /* mtc1 t1, $f20 */
+    0x3c094ec0, /* lui t1, 0x4ec0 */
+    0x4489b800, /* mtc1 t1, $f23 */
+    0x3c090080, /* lui t1, 0x0080 */
+    0x4489c000, /* mtc1 t1, $f24 */
+    0x3c091a00, /* lui t1, 0x1a00 */
+    0x4489c800, /* mtc1 t1, $f25 */
+    /* FCR0 reads 0x2e00; CTC1 writes only the FCR31 fields, and only FCR31 */
+    0x444a0000, /* cfc1 t2, $0 */
+    0xae0a0000, /* sw t2, 0x00(s0) */
+    0x2409ffff, /* addiu t1, zero, -1 */
+    0x44c9f800, /* ctc1 t1, $31 */
+    0x444af800, /* cfc1 t2, $31 */
+    0xae0a0004, /* sw t2, 0x04(s0) */
+    0x44c0f800, /* ctc1 zero, $31 */
+    0x44c90800, /* ctc1 t1, $1 */
+    0x444a0800, /* cfc1 t2, $1 */
+    0xae0a0008, /* sw t2, 0x08(s0) */
+    0x444af800, /* cfc1 t2, $31 */
+    0xae0a000c, /* sw t2, 0x0c(s0) */
+    /* ADD, SUB, MUL and DIV round toward zero */
+    0x46020d40, /* add.s $f21, $f1, $f2 */
+    0xe6150010, /* swc1 $f21, 0x10(s0) */
+    0x46030d41, /* sub.s $f21, $f1, $f3 */
+    0xe6150014, /* swc1 $f21, 0x14(s0) */
+    0x460f1542, /* mul.s $f21, $f2, $f15 */
+    0xe6150018, /* swc1 $f21, 0x18(s0) */
+    0x46021d43, /* div.s $f21, $f3, $f2 */
+    0xe615001c, /* swc1 $f21, 0x1c(s0) */
+    0x46030d43, /* div.s $f21, $f1, $f3 */
+    0xe6150020, /* swc1 $f21, 0x20(s0) */
+    /* Overflow: the largest normal, O and SO; the next op clears O */
+    0x46094d40, /* add.s $f21, $f9, $f9 */
+    0xe6150024, /* swc1 $f21, 0x24(s0) */
+    0x444af800, /* cfc1 t2, $31 */
+    0xae0a0028, /* sw t2, 0x28(s0) */
+    0x46020d40, /* add.s $f21, $f1, $f2 */
+    0x444af800, /* cfc1 t2, $31 */
+    0xae0a002c, /* sw t2, 0x2c(s0) */
+    /* A denormal result gives zero and sets U and SU; the next op clears U */
+    0x460e6d42, /* mul.s $f21, $f13, $f14 */
+    0xe6150030, /* swc1 $f21, 0x30(s0) */
+    0x444af800, /* cfc1 t2, $31 */
+    0xae0a0034, /* sw t2, 0x34(s0) */
+    0x46020d40, /* add.s $f21, $f1, $f2 */
+    0x444af800, /* cfc1 t2, $31 */
+    0xae0a0038, /* sw t2, 0x38(s0) */
+    0x44c0f800, /* ctc1 zero, $31 */
+    /* An infinity reads as the largest normal, and a denormal as zero */
+    0x46055542, /* mul.s $f21, $f10, $f5 */
+    0xe615003c, /* swc1 $f21, 0x3c(s0) */
+    0x460c5d42, /* mul.s $f21, $f11, $f12 */
+    0xe6150040, /* swc1 $f21, 0x40(s0) */
+    0x444af800, /* cfc1 t2, $31 */
+    0xae0a0044, /* sw t2, 0x44(s0) */
+    /* Division by zero sets D, or I for 0 / 0 */
+    0x46000d43, /* div.s $f21, $f1, $f0 */
+    0xe6150048, /* swc1 $f21, 0x48(s0) */
+    0x444af800, /* cfc1 t2, $31 */
+    0xae0a004c, /* sw t2, 0x4c(s0) */
+    0x44c0f800, /* ctc1 zero, $31 */
+    0x46003543, /* div.s $f21, $f6, $f0 */
+    0xe6150050, /* swc1 $f21, 0x50(s0) */
+    0x46000543, /* div.s $f21, $f0, $f0 */
+    0xe6150054, /* swc1 $f21, 0x54(s0) */
+    0x444af800, /* cfc1 t2, $31 */
+    0xae0a0058, /* sw t2, 0x58(s0) */
+    0x44c0f800, /* ctc1 zero, $31 */
+    /* SQRT takes ft; a negative ft sets I, and the next SQRT clears it */
+    0x46040544, /* sqrt.s $f21, $f4 */
+    0xe615005c, /* swc1 $f21, 0x5c(s0) */
+    0x46080544, /* sqrt.s $f21, $f8 */
+    0xe6150060, /* swc1 $f21, 0x60(s0) */
+    0x444af800, /* cfc1 t2, $31 */
+    0xae0a0064, /* sw t2, 0x64(s0) */
+    0x46040544, /* sqrt.s $f21, $f4 */
+    0x444af800, /* cfc1 t2, $31 */
+    0xae0a0068, /* sw t2, 0x68(s0) */
+    0x44c0f800, /* ctc1 zero, $31 */
+    /* RSQRT: D for a zero ft, I for a negative one */
+    0x46040d56, /* rsqrt.s $f21, $f1, $f4 */
+    0xe615006c, /* swc1 $f21, 0x6c(s0) */
+    0x46000d56, /* rsqrt.s $f21, $f1, $f0 */
+    0xe6150070, /* swc1 $f21, 0x70(s0) */
+    0x444af800, /* cfc1 t2, $31 */
+    0xae0a0074, /* sw t2, 0x74(s0) */
+    0x46080d56, /* rsqrt.s $f21, $f1, $f8 */
+    0xe6150078, /* swc1 $f21, 0x78(s0) */
+    0x444af800, /* cfc1 t2, $31 */
+    0xae0a007c, /* sw t2, 0x7c(s0) */
+    0x44c0f800, /* ctc1 zero, $31 */
+    /* ABS and NEG clear O and U, MOV copies the bits and leaves the flags */
+    0x46003d45, /* abs.s $f21, $f7 */
+    0xe6150080, /* swc1 $f21, 0x80(s0) */
+    0x46001547, /* neg.s $f21, $f2 */
+    0xe6150084, /* swc1 $f21, 0x84(s0) */
+    0x46005546, /* mov.s $f21, $f10 */
+    0xe6150088, /* swc1 $f21, 0x88(s0) */
+    0x46094d40, /* add.s $f21, $f9, $f9 */
+    0x46003d45, /* abs.s $f21, $f7 */
+    0x444af800, /* cfc1 t2, $31 */
+    0xae0a008c, /* sw t2, 0x8c(s0) */
+    0x46094d40, /* add.s $f21, $f9, $f9 */
+    0x46003d46, /* mov.s $f21, $f7 */
+    0x444af800, /* cfc1 t2, $31 */
+    0xae0a0090, /* sw t2, 0x90(s0) */
+    0x44c0f800, /* ctc1 zero, $31 */
+    /* The accumulator */
+    0x46020818, /* adda.s $f1, $f2 */
+    0x4602155c, /* madd.s $f21, $f2, $f2 */
+    0xe6150094, /* swc1 $f21, 0x94(s0) */
+    0x4605155d, /* msub.s $f21, $f2, $f5 */
+    0xe6150098, /* swc1 $f21, 0x98(s0) */
+    0x4602101e, /* madda.s $f2, $f2 */
+    0x4600055c, /* madd.s $f21, $f0, $f0 */
+    0xe615009c, /* swc1 $f21, 0x9c(s0) */
+    0x4601081f, /* msuba.s $f1, $f1 */
+    0x4600055c, /* madd.s $f21, $f0, $f0 */
+    0xe61500a0, /* swc1 $f21, 0xa0(s0) */
+    0x46020819, /* suba.s $f1, $f2 */
+    0x4600055c, /* madd.s $f21, $f0, $f0 */
+    0xe61500a4, /* swc1 $f21, 0xa4(s0) */
+    0x4603101a, /* mula.s $f2, $f3 */
+    0x4600055c, /* madd.s $f21, $f0, $f0 */
+    0xe61500a8, /* swc1 $f21, 0xa8(s0) */
+    0x4601481a, /* mula.s $f9, $f1 */
+    0x46014d5c, /* madd.s $f21, $f9, $f1 */
+    0xe61500ac, /* swc1 $f21, 0xac(s0) */
+    0x444af800, /* cfc1 t2, $31 */
+    0xae0a00b0, /* sw t2, 0xb0(s0) */
+    0x44c0f800, /* ctc1 zero, $31 */
+    /* MAX and MIN compare as signed integers, and clear O and U */
+    0x46070d68, /* max.s $f21, $f1, $f7 */
+    0xe61500b4, /* swc1 $f21, 0xb4(s0) */
+    0x46070d69, /* min.s $f21, $f1, $f7 */
+    0xe61500b8, /* swc1 $f21, 0xb8(s0) */
+    0x46073568, /* max.s $f21, $f6, $f7 */
+    0xe61500bc, /* swc1 $f21, 0xbc(s0) */
+    0x46073569, /* min.s $f21, $f6, $f7 */
+    0xe61500c0, /* swc1 $f21, 0xc0(s0) */
+    0x46094d40, /* add.s $f21, $f9, $f9 */
+    0x46020d68, /* max.s $f21, $f1, $f2 */
+    0x444af800, /* cfc1 t2, $31 */
+    0xae0a00c4, /* sw t2, 0xc4(s0) */
+    0x44c0f800, /* ctc1 zero, $31 */
+    /* C.cond sets or clears C, which BC1T tests */
+    0x46020834, /* c.lt.s $f1, $f2 */
+    0x444af800, /* cfc1 t2, $31 */
+    0xae0a00c8, /* sw t2, 0xc8(s0) */
+    0x46011034, /* c.lt.s $f2, $f1 */
+    0x444af800, /* cfc1 t2, $31 */
+    0xae0a00cc, /* sw t2, 0xcc(s0) */
+    0x46021032, /* c.eq.s $f2, $f2 */
+    0x444af800, /* cfc1 t2, $31 */
+    0xae0a00d0, /* sw t2, 0xd0(s0) */
+    0x46011036, /* c.le.s $f2, $f1 */
+    0x444af800, /* cfc1 t2, $31 */
+    0xae0a00d4, /* sw t2, 0xd4(s0) */
+    0x46010836, /* c.le.s $f1, $f1 */
+    0x444af800, /* cfc1 t2, $31 */
+    0xae0a00d8, /* sw t2, 0xd8(s0) */
+    0x46010830, /* c.f.s $f1, $f1 */
+    0x444af800, /* cfc1 t2, $31 */
+    0xae0a00dc, /* sw t2, 0xdc(s0) */
+    0x46095032, /* c.eq.s $f10, $f9 */
+    0x444af800, /* cfc1 t2, $31 */
+    0xae0a00e0, /* sw t2, 0xe0(s0) */
+    0x46010830, /* c.f.s $f1, $f1 */
+    0x46005832, /* c.eq.s $f11, $f0 */
+    0x444af800, /* cfc1 t2, $31 */
+    0xae0a00e4, /* sw t2, 0xe4(s0) */
+    0x340a0001, /* ori t2, zero, 1 */
+    0x45010002, /* bc1t 1f */
+    0x00000000, /* nop */
+    0x340a0002, /* ori t2, zero, 2 */
+    0xae0a00e8, /* 1: sw t2, 0xe8(s0) */
+    /* CVT.W.S truncates and saturates; CVT.S.W rounds toward zero */
+    0x46007d64, /* cvt.w.s $f21, $f15 */
+    0xe61500ec, /* swc1 $f21, 0xec(s0) */
+    0x46008564, /* cvt.w.s $f21, $f16 */
+    0xe61500f0, /* swc1 $f21, 0xf0(s0) */
+    0x46008d64, /* cvt.w.s $f21, $f17 */
+    0xe61500f4, /* swc1 $f21, 0xf4(s0) */
+    0x46009564, /* cvt.w.s $f21, $f18 */
+    0xe61500f8, /* swc1 $f21, 0xf8(s0) */
+    0x4600bd64, /* cvt.w.s $f21, $f23 */
+    0xe61500fc, /* swc1 $f21, 0xfc(s0) */
+    0x46809d60, /* cvt.s.w $f21, $f19 */
+    0xe6150100, /* swc1 $f21, 0x100(s0) */
+    0x4680a560, /* cvt.s.w $f21, $f20 */
+    0xe6150104, /* swc1 $f21, 0x104(s0) */
+    /* A negative overflow gives the negative largest normal */
+    0x46084d42, /* mul.s $f21, $f9, $f8 */
+    0xe6150118, /* swc1 $f21, 0x118(s0) */
+    0x44c0f800, /* ctc1 zero, $31 */
+    /* A result below the smallest denormal gives zero and sets U */
+    0x4619cd42, /* mul.s $f21, $f25, $f25 */
+    0xe615011c, /* swc1 $f21, 0x11c(s0) */
+    0x444af800, /* cfc1 t2, $31 */
+    0xae0a0120, /* sw t2, 0x120(s0) */
+    0x44c0f800, /* ctc1 zero, $31 */
+    /* MADD clamps the product first: a denormal one reads as zero */
+    0x4601c01a, /* mula.s $f24, $f1 */
+    0x460e6d5c, /* madd.s $f21, $f13, $f14 */
+    0xe6150124, /* swc1 $f21, 0x124(s0) */
+    /* and the flags come from the sum: -FMAX + FMAX * 2 is zero, without O */
+    0x4606481a, /* mula.s $f9, $f6 */
+    0x46024d5c, /* madd.s $f21, $f9, $f2 */
+    0xe6150128, /* swc1 $f21, 0x128(s0) */
+    0x444af800, /* cfc1 t2, $31 */
+    0xae0a012c, /* sw t2, 0x12c(s0) */
+    0x44c0f800, /* ctc1 zero, $31 */
+    /* Other COP1 instructions are reserved */
+    0x46000861, /* cvt.d.s $f1, $f1 */
+    0x46220840, /* add.d $f1, $f1, $f2 */
+    /* Without CU1, COP1 raises a coprocessor unusable exception */
+    0x46010830, /* c.f.s $f1, $f1 */
+    0x3c081000, /* lui t0, 0x1000 */
+    0x40886000, /* mtc0 t0, Status */
+    0x0000040f, /* sync.p */
+    0x46020d80, /* add.s $f22, $f1, $f2 */
+    0x46031818, /* adda.s $f3, $f3 */
+    0x4459f800, /* cfc1 t9, $31 */
+    0x46010832, /* c.eq.s $f1, $f1 */
+    0x46020da8, /* max.s $f22, $f1, $f2 */
+    0x46007da4, /* cvt.w.s $f22, $f15 */
+    0x460008a1, /* cvt.d.s $f2, $f1 */
+    /* None of them wrote a register */
+    0x3c083000, /* lui t0, 0x3000 */
+    0x40886000, /* mtc0 t0, Status */
+    0x0000040f, /* sync.p */
+    0xe6160108, /* swc1 $f22, 0x108(s0) */
+    0xae19010c, /* sw t9, 0x10c(s0) */
+    0x4600055c, /* madd.s $f21, $f0, $f0 */
+    0xe6150110, /* swc1 $f21, 0x110(s0) */
+    0x444af800, /* cfc1 t2, $31 */
+    0xae0a0114, /* sw t2, 0x114(s0) */
+    0x341a0001, /* ori k0, zero, 1 */
+    0xae1a01fc, /* sw k0, 0x1fc(s0) */
+    0x1000ffff, /* b . */
+    0x00000000, /* nop */
+};
+
+/*
+ * EI and DI, in kernel mode and in user mode, and BC0F, BC0T, BC0FL and
+ * BC0TL with CPCOND0 from the DMAC D_PCR and D_STAT
+ */
+static const uint32_t cop0_code[] = {
+    0x3c10a020, /* start: lui s0, 0xa020 */
+    0x0000a025, /* move s4, zero */
+    0x26150100, /* addiu s5, s0, 0x100 */
+    0x3c0bb000, /* lui t3, 0xb000 */
+    0x356be000, /* ori t3, t3, 0xe000 */
+    /* D_PCR is 0 after reset, so CPCOND0 is 1 */
+    0x00005025, /* move t2, zero */
+    0x41010002, /* bc0t 1f */
+    0x254a0001, /* addiu t2, t2, 1 */
+    0x254a0002, /* addiu t2, t2, 2 */
+    0xae0a0008, /* 1: sw t2, 0x08(s0) */
+    /* EI and DI set and clear Status.EIE in kernel mode */
+    0x3c081000, /* lui t0, 0x1000 */
+    0x40886000, /* mtc0 t0, Status */
+    0x0000040f, /* sync.p */
+    0x42000038, /* ei */
+    0x400a6000, /* mfc0 t2, Status */
+    0xae0a0000, /* sw t2, 0x00(s0) */
+    0x42000039, /* di */
+    0x400a6000, /* mfc0 t2, Status */
+    0xae0a0004, /* sw t2, 0x04(s0) */
+    /* A pending interrupt is taken right after EI: unmask CIM0 and IM3, */
+    /* and let an empty channel 0 transfer set CIS0 */
+    0x3c081000, /* lui t0, 0x1000 */
+    0x35080801, /* ori t0, t0, 0x801 */
+    0x40886000, /* mtc0 t0, Status */
+    0x0000040f, /* sync.p */
+    0x3c090001, /* lui t1, 0x0001 */
+    0xad690010, /* sw t1, 0x10(t3) */
+    0x3c0cb000, /* lui t4, 0xb000 */
+    0x358c8000, /* ori t4, t4, 0x8000 */
+    0x34090101, /* ori t1, zero, 0x101 */
+    0xad890000, /* sw t1, 0(t4) */
+    0x42000038, /* ei */
+    0x340d0044, /* ori t5, zero, 0x44 */
+    /* Also when EI is in a delay slot and the branch is chained: CIM0 is */
+    /* masked for two passes, which chain the TBs, and unmasked for the third */
+    0x3c090001, /* lui t1, 0x0001 */
+    0xad690010, /* sw t1, 0x10(t3) */
+    0x340e0003, /* ori t6, zero, 3 */
+    0x340f0001, /* ori t7, zero, 1 */
+    0x10000003, /* 2: beq zero, zero, 1f */
+    0x42000038, /* ei */
+    0x00000000, /* nop */
+    0x00000000, /* nop */
+    0x340d0055, /* 1: ori t5, zero, 0x55 */
+    0x42000039, /* di */
+    0x25ceffff, /* addiu t6, t6, -1 */
+    0x15cf0003, /* bne t6, t7, 3f */
+    0x00000000, /* nop */
+    0x3c090001, /* lui t1, 0x0001 */
+    0xad690010, /* sw t1, 0x10(t3) */
+    0x15c0fff4, /* 3: bne t6, zero, 2b */
+    0x00000000, /* nop */
+    /* Clear CIS0 and CIM0 */
+    0x3c090001, /* lui t1, 0x0001 */
+    0x35290001, /* ori t1, t1, 1 */
+    0xad690010, /* sw t1, 0x10(t3) */
+    0x3c081000, /* lui t0, 0x1000 */
+    0x40886000, /* mtc0 t0, Status */
+    0x0000040f, /* sync.p */
+    /* D_PCR clear: CPCOND0 is 1; taken gives 1, not taken 3, nullified 2 */
+    0x00005025, /* move t2, zero */
+    0x41010002, /* bc0t 1f */
+    0x254a0001, /* addiu t2, t2, 1 */
+    0x254a0002, /* addiu t2, t2, 2 */
+    0xae0a0010, /* 1: sw t2, 0x10(s0) */
+    0x00005025, /* move t2, zero */
+    0x41000002, /* bc0f 1f */
+    0x254a0001, /* addiu t2, t2, 1 */
+    0x254a0002, /* addiu t2, t2, 2 */
+    0xae0a0014, /* 1: sw t2, 0x14(s0) */
+    0x00005025, /* move t2, zero */
+    0x41030002, /* bc0tl 1f */
+    0x254a0001, /* addiu t2, t2, 1 */
+    0x254a0002, /* addiu t2, t2, 2 */
+    0xae0a0018, /* 1: sw t2, 0x18(s0) */
+    0x00005025, /* move t2, zero */
+    0x41020002, /* bc0fl 1f */
+    0x254a0001, /* addiu t2, t2, 1 */
+    0x254a0002, /* addiu t2, t2, 2 */
+    0xae0a001c, /* 1: sw t2, 0x1c(s0) */
+    /* CPC0 in D_PCR without CIS0 in D_STAT: CPCOND0 is 0 */
+    0x34090001, /* ori t1, zero, 1 */
+    0xad690020, /* sw t1, 0x20(t3) */
+    0x00005025, /* move t2, zero */
+    0x41010002, /* bc0t 1f */
+    0x254a0001, /* addiu t2, t2, 1 */
+    0x254a0002, /* addiu t2, t2, 2 */
+    0xae0a0020, /* 1: sw t2, 0x20(s0) */
+    0x00005025, /* move t2, zero */
+    0x41000002, /* bc0f 1f */
+    0x254a0001, /* addiu t2, t2, 1 */
+    0x254a0002, /* addiu t2, t2, 2 */
+    0xae0a0024, /* 1: sw t2, 0x24(s0) */
+    0x00005025, /* move t2, zero */
+    0x41030002, /* bc0tl 1f */
+    0x254a0001, /* addiu t2, t2, 1 */
+    0x254a0002, /* addiu t2, t2, 2 */
+    0xae0a0028, /* 1: sw t2, 0x28(s0) */
+    0x00005025, /* move t2, zero */
+    0x41020002, /* bc0fl 1f */
+    0x254a0001, /* addiu t2, t2, 1 */
+    0x254a0002, /* addiu t2, t2, 2 */
+    0xae0a002c, /* 1: sw t2, 0x2c(s0) */
+    /* An empty channel 0 transfer finishes at once and sets CIS0 */
+    0x3c0cb000, /* lui t4, 0xb000 */
+    0x358c8000, /* ori t4, t4, 0x8000 */
+    0x34090101, /* ori t1, zero, 0x101 */
+    0xad890000, /* sw t1, 0(t4) */
+    0x00005025, /* move t2, zero */
+    0x41010002, /* bc0t 1f */
+    0x254a0001, /* addiu t2, t2, 1 */
+    0x254a0002, /* addiu t2, t2, 2 */
+    0xae0a0030, /* 1: sw t2, 0x30(s0) */
+    /* CPC1 as well, without CIS1 */
+    0x34090003, /* ori t1, zero, 3 */
+    0xad690020, /* sw t1, 0x20(t3) */
+    0x00005025, /* move t2, zero */
+    0x41010002, /* bc0t 1f */
+    0x254a0001, /* addiu t2, t2, 1 */
+    0x254a0002, /* addiu t2, t2, 2 */
+    0xae0a0034, /* 1: sw t2, 0x34(s0) */
+    /* Clearing CIS0 in D_STAT clears CPCOND0 */
+    0x34090001, /* ori t1, zero, 1 */
+    0xad690020, /* sw t1, 0x20(t3) */
+    0xad690010, /* sw t1, 0x10(t3) */
+    0x00005025, /* move t2, zero */
+    0x41010002, /* bc0t 1f */
+    0x254a0001, /* addiu t2, t2, 1 */
+    0x254a0002, /* addiu t2, t2, 2 */
+    0xae0a0038, /* 1: sw t2, 0x38(s0) */
+    /* A BC0 in a branch delay slot is reserved */
+    0x10000002, /* beq zero, zero, 1f */
+    0x41000001, /* bc0f 1f */
+    0x00000000, /* nop */
+    /* BC0 with rt 4 or more is reserved */
+    0x41040001, /* 1: bc0 with rt 4 */
+    0x00000000, /* nop */
+    0x00000000, /* nop */
+    /* Map 0x00100000 and 0x00200000 to themselves for user mode */
+    0x40800000, /* mtc0 zero, Index */
+    0x40802800, /* mtc0 zero, PageMask */
+    0x3c090010, /* lui t1, 0x0010 */
+    0x40895000, /* mtc0 t1, EntryHi */
+    0x34094007, /* ori t1, zero, 0x4007 */
+    0x40891000, /* mtc0 t1, EntryLo0 */
+    0x34094047, /* ori t1, zero, 0x4047 */
+    0x40891800, /* mtc0 t1, EntryLo1 */
+    0x0000040f, /* sync.p */
+    0x42000002, /* tlbwi */
+    0x0000040f, /* sync.p */
+    0x34090001, /* ori t1, zero, 1 */
+    0x40890000, /* mtc0 t1, Index */
+    0x3c090020, /* lui t1, 0x0020 */
+    0x40895000, /* mtc0 t1, EntryHi */
+    0x34098007, /* ori t1, zero, 0x8007 */
+    0x40891000, /* mtc0 t1, EntryLo0 */
+    0x34098047, /* ori t1, zero, 0x8047 */
+    0x40891800, /* mtc0 t1, EntryLo1 */
+    0x0000040f, /* sync.p */
+    0x42000002, /* tlbwi */
+    0x0000040f, /* sync.p */
+    /* Enter user mode with CU0 */
+    0x3c110020, /* lui s1, 0x0020 */
+    0x3c080010, /* lui t0, 0x0010 */
+    0x35080274, /* ori t0, t0, %lo(user) */
+    0x40887000, /* mtc0 t0, EPC */
+    0x3c081000, /* lui t0, 0x1000 */
+    0x35080012, /* ori t0, t0, 0x12 */
+    0x40886000, /* mtc0 t0, Status */
+    0x0000040f, /* sync.p */
+    0x42000018, /* eret */
+    /* Without Status.EDI, EI and DI do nothing in user mode */
+    0x42000038, /* user: ei */
+    0x400a6000, /* mfc0 t2, Status */
+    0xae2a0040, /* sw t2, 0x40(s1) */
+    0x3c081001, /* lui t0, 0x1001 */
+    0x35080010, /* ori t0, t0, 0x10 */
+    0x40886000, /* mtc0 t0, Status */
+    0x0000040f, /* sync.p */
+    0x42000039, /* di */
+    0x400a6000, /* mfc0 t2, Status */
+    0xae2a0044, /* sw t2, 0x44(s1) */
+    /* With Status.EDI they work */
+    0x3c081002, /* lui t0, 0x1002 */
+    0x35080010, /* ori t0, t0, 0x10 */
+    0x40886000, /* mtc0 t0, Status */
+    0x0000040f, /* sync.p */
+    0x42000038, /* ei */
+    0x400a6000, /* mfc0 t2, Status */
+    0xae2a0048, /* sw t2, 0x48(s1) */
+    0x42000039, /* di */
+    0x400a6000, /* mfc0 t2, Status */
+    0xae2a004c, /* sw t2, 0x4c(s1) */
+    /* Without CU0 (EDI=1), EI and DI work while BC0T is unusable */
+    0x3c080002, /* lui t0, 0x0002 */
+    0x35080010, /* ori t0, t0, 0x10 */
+    0x40886000, /* mtc0 t0, Status */
+    0x0000040f, /* sync.p */
+    0x42000038, /* ei */
+    0x42000039, /* di */
+    0x41010001, /* bc0t 1f */
+    0x00000000, /* nop */
+    0x340a0001, /* 1: ori t2, zero, 1 */
+    0xae2a007c, /* sw t2, 0x7c(s1) */
+    0x1000ffff, /* b . */
+    0x00000000, /* nop */
+};
+
+/*
+ * The general exception vector: record Cause and EPC at s5, then skip the
+ * instruction, or for an interrupt disable interrupts.
+ */
+static const uint32_t r5900_handler[] = {
+    0x401a6800, /* mfc0 k0, Cause */
+    0x401b7000, /* mfc0 k1, EPC */
+    0x001408c0, /* sll at, s4, 3 */
+    0x00350821, /* addu at, at, s5 */
+    0xac3a0000, /* sw k0, 0(at) */
+    0xac3b0004, /* sw k1, 4(at) */
+    0x26940001, /* addiu s4, s4, 1 */
+    0x335a007c, /* andi k0, k0, 0x7c */
+    0x13400005, /* beq k0, zero, 1f */
+    0x00000000, /* nop */
+    0x277b0004, /* addiu k1, k1, 4 */
+    0x409b7000, /* mtc0 k1, EPC */
+    0x10000002, /* b 2f */
+    0x00000000, /* nop */
+    0x42000039, /* 1: di */
+    0x0000040f, /* 2: sync.p */
+    0x42000018, /* eret */
+};
+
+/*
+ * The R5900 takes interrupts at their own vector, at 0x200: count them,
+ * then go on to the general exception vector.
+ */
+static const uint32_t r5900_irq_vector[] = {
+    0x3c1aa020, /* lui k0, 0xa020 */
+    0x8f5bfff0, /* lw k1, -0x10(k0) */
+    0x277b0001, /* addiu k1, k1, 1 */
+    0xaf5bfff0, /* sw k1, -0x10(k0) */
+    0x08000060, /* j 0x80000180 */
+    0x00000000, /* nop */
+};
+
+/*
+ * 32-bit addresses: base registers with garbage or zeros in the upper
+ * half, JR and JALR targets, an EPC from MTC0, and a handler that stores
+ * through a zero-extended pointer in s6.  DMFC0 and DMTC0 are reserved.
+ */
+static const uint32_t addr_code[] = {
+    0x3c10a020, /* start: lui s0, 0xa020 */
+    /* addr_handler stores through s6 = 0x00000000a0200100 */
+    0x3c16a020, /* lui s6, 0xa020 */
+    0x36d60100, /* ori s6, s6, 0x100 */
+    0x0016b03c, /* dsll32 s6, s6, 0 */
+    0x0016b03e, /* dsrl32 s6, s6, 0 */
+    /* t2 = 0x00000000a0200000, t1 = 0x12345678a0200000 */
+    0x3c0aa020, /* lui t2, 0xa020 */
+    0x000a503c, /* dsll32 t2, t2, 0 */
+    0x000a503e, /* dsrl32 t2, t2, 0 */
+    0x3c091234, /* lui t1, 0x1234 */
+    0x35295678, /* ori t1, t1, 0x5678 */
+    0x0009483c, /* dsll32 t1, t1, 0 */
+    0x012a4825, /* or t1, t1, t2 */
+    /* Loads and stores use the low 32 bits of base + offset */
+    0x340b0011, /* ori t3, zero, 0x11 */
+    0xad2b0040, /* sw t3, 0x40(t1) */
+    0x8e0c0040, /* lw t4, 0x40(s0) */
+    0xae0c0000, /* sw t4, 0x00(s0) */
+    /* also with a zero offset */
+    0x654d0044, /* daddiu t5, t2, 0x44 */
+    0x340b0022, /* ori t3, zero, 0x22 */
+    0xadab0000, /* sw t3, 0(t5) */
+    0x8e0c0044, /* lw t4, 0x44(s0) */
+    0xae0c0004, /* sw t4, 0x04(s0) */
+    0x8dac0000, /* lw t4, 0(t5) */
+    0xae0c0008, /* sw t4, 0x08(s0) */
+    /* and LQ and SQ */
+    0x340b0033, /* ori t3, zero, 0x33 */
+    0xae0b0048, /* sw t3, 0x48(s0) */
+    0x340b0044, /* ori t3, zero, 0x44 */
+    0xae0b004c, /* sw t3, 0x4c(s0) */
+    0x792b0040, /* lq t3, 0x40(t1) */
+    0x7d4b0050, /* sq t3, 0x50(t2) */
+    /* JR jumps to the low 32 bits of rs; t5 = 0x1234000000000000 */
+    0x3c0d1234, /* lui t5, 0x1234 */
+    0x000d683c, /* dsll32 t5, t5, 0 */
+    0x3c088010, /* lui t0, 0x8010 */
+    0x350800a0, /* ori t0, t0, %lo(jr_target) */
+    0x0008403c, /* dsll32 t0, t0, 0 */
+    0x0008403e, /* dsrl32 t0, t0, 0 */
+    0x010d4025, /* or t0, t0, t5 */
+    0x340b0000, /* ori t3, zero, 0 */
+    0x01000008, /* jr t0 */
+    0x00000000, /* nop */
+    0x340b0002, /* ori t3, zero, 2 */
+    0x656b0001, /* jr_target: daddiu t3, t3, 1 */
+    0xae0b000c, /* sw t3, 0x0c(s0) */
+    /* and so does JALR */
+    0x3c088010, /* lui t0, 0x8010 */
+    0x350800c8, /* ori t0, t0, %lo(jalr_target) */
+    0x0008403c, /* dsll32 t0, t0, 0 */
+    0x0008403e, /* dsrl32 t0, t0, 0 */
+    0x0100f809, /* jalr t0 */
+    0x00000000, /* nop */
+    0x10000004, /* b eret_test */
+    0x00000000, /* nop */
+    0xfe1f0010, /* jalr_target: sd ra, 0x10(s0) */
+    0x03e00008, /* jr ra */
+    0x00000000, /* nop */
+    /* MTC0 writes the low 32 bits of rt, so ERET goes to a kseg0 EPC */
+    0x3c088010, /* eret_test: lui t0, 0x8010 */
+    0x35080108, /* ori t0, t0, %lo(eret_target) */
+    0x0008403c, /* dsll32 t0, t0, 0 */
+    0x0008403e, /* dsrl32 t0, t0, 0 */
+    0x010d4025, /* or t0, t0, t5 */
+    0x40887000, /* mtc0 t0, EPC */
+    0x3c0b1000, /* lui t3, 0x1000 */
+    0x356b0002, /* ori t3, t3, 0x2 */
+    0x408b6000, /* mtc0 t3, Status */
+    0x0000040f, /* sync.p */
+    0x42000018, /* eret */
+    0x340b0002, /* ori t3, zero, 2 */
+    0xae0b0018, /* sw t3, 0x18(s0) */
+    0x340b0001, /* eret_target: ori t3, zero, 1 */
+    0xae0b001c, /* sw t3, 0x1c(s0) */
+    /* The exception handler also uses 32-bit addresses */
+    0x0000000c, /* syscall */
+    /* DMFC0 and DMTC0 are reserved */
+    0x402b7000, /* dmfc0 t3, EPC */
+    0x40a87000, /* dmtc0 t0, EPC */
+    /* ERET to an odd EPC: an address error there, not MIPS16 mode */
+    0x3c088010, /* lui t0, 0x8010 */
+    0x35080131, /* ori t0, t0, %lo(odd_target) | 1 */
+    0x40887000, /* mtc0 t0, EPC */
+    0x0000040f, /* sync.p */
+    0x42000018, /* eret */
+    0x00000000, /* odd_target: nop */
+    0x340b0001, /* ori t3, zero, 1 */
+    0xae0b007c, /* sw t3, 0x7c(s0) */
+    0x1000ffff, /* b . */
+    0x00000000, /* nop */
+};
+
+static const uint32_t addr_handler[] = {
+    0x401a6800, /* mfc0 k0, Cause */
+    0x401b7000, /* mfc0 k1, EPC */
+    0xaeda0000, /* sw k0, 0(s6) */
+    0xaedb0004, /* sw k1, 4(s6) */
+    0x66d60008, /* daddiu s6, s6, 8 */
+    0x277b0004, /* addiu k1, k1, 4 */
+    0x377b0003, /* ori k1, k1, 3 */
+    0x3b7b0003, /* xori k1, k1, 3 */
+    0x409b7000, /* mtc0 k1, EPC */
+    0x0000040f, /* sync.p */
+    0x42000018, /* eret */
+};
+
+/* PLZCW, PADDUW, PMFHI, PMFLO, PMTHI and PMTLO */
+static const uint32_t mmi_code[] = {
+    0x3c10a020, /* lui s0, 0xa020 */
+    0x34140000, /* ori s4, zero, 0 */
+    0x26150100, /* addiu s5, s0, 0x100 */
+    /* CU0, with BEV clear */
+    0x3c081000, /* lui t0, 0x1000 */
+    0x40886000, /* mtc0 t0, Status */
+    0x0000040f, /* sync.p */
+    /* PLZCW of t1, t2 and t3 */
+    0x3c09fff0, /* lui t1, 0xfff0 */
+    0x0009483c, /* dsll32 t1, t1, 0 */
+    0x3529ffff, /* ori t1, t1, 0xffff */
+    0x3c0ac000, /* lui t2, 0xc000 */
+    0x000a503c, /* dsll32 t2, t2, 0 */
+    0x3c0d8000, /* lui t5, 0x8000 */
+    0x000d683c, /* dsll32 t5, t5, 0 */
+    0x000d683e, /* dsrl32 t5, t5, 0 */
+    0x014d5025, /* or t2, t2, t5 */
+    0x240bffff, /* addiu t3, zero, -1 */
+    0x000b583e, /* dsrl32 t3, t3, 0 */
+    /* The upper 64 bits of rd are left alone */
+    0x71296389, /* pcpyld t4, t1, t1 */
+    0x71206004, /* plzcw t4, t1 */
+    0x7e0c0000, /* sq t4, 0x00(s0) */
+    0x71406804, /* plzcw t5, t2 */
+    0xfe0d0010, /* sd t5, 0x10(s0) */
+    0x71607004, /* plzcw t6, t3 */
+    0xfe0e0018, /* sd t6, 0x18(s0) */
+    /* PADDUW: s1 words 0xffffffff, 0x80000000, 1, 0x12345678 */
+    0x2409ffff, /* addiu t1, zero, -1 */
+    0x0009483e, /* dsrl32 t1, t1, 0 */
+    0x3c0a8000, /* lui t2, 0x8000 */
+    0x000a503c, /* dsll32 t2, t2, 0 */
+    0x012a4825, /* or t1, t1, t2 */
+    0x3c0a1234, /* lui t2, 0x1234 */
+    0x354a5678, /* ori t2, t2, 0x5678 */
+    0x000a503c, /* dsll32 t2, t2, 0 */
+    0x354a0001, /* ori t2, t2, 1 */
+    0x71498b89, /* pcpyld s1, t2, t1 */
+    /* s2 words 1, 0x80000000, 0x7fffffff, 0x11111111 */
+    0x3c098000, /* lui t1, 0x8000 */
+    0x0009483c, /* dsll32 t1, t1, 0 */
+    0x35290001, /* ori t1, t1, 1 */
+    0x3c0a1111, /* lui t2, 0x1111 */
+    0x354a1111, /* ori t2, t2, 0x1111 */
+    0x000a503c, /* dsll32 t2, t2, 0 */
+    0x3c0b7fff, /* lui t3, 0x7fff */
+    0x356bffff, /* ori t3, t3, 0xffff */
+    0x014b5025, /* or t2, t2, t3 */
+    0x71499389, /* pcpyld s2, t2, t1 */
+    0x72326428, /* padduw t4, s1, s2 */
+    0x7e0c0020, /* sq t4, 0x20(s0) */
+    /* PMTHI and PMTLO set HI0, HI1, LO0 and LO1 */
+    0x72200229, /* pmthi s1 */
+    0x72400269, /* pmtlo s2 */
+    0x00004810, /* mfhi t1 */
+    0xfe090030, /* sd t1, 0x30(s0) */
+    0x70004810, /* mfhi1 t1 */
+    0xfe090038, /* sd t1, 0x38(s0) */
+    0x00004812, /* mflo t1 */
+    0xfe090040, /* sd t1, 0x40(s0) */
+    0x70004812, /* mflo1 t1 */
+    0xfe090048, /* sd t1, 0x48(s0) */
+    /* PMFHI and PMFLO read them */
+    0x24090005, /* addiu t1, zero, 5 */
+    0x01200011, /* mthi t1 */
+    0x24090006, /* addiu t1, zero, 6 */
+    0x71200011, /* mthi1 t1 */
+    0x24090007, /* addiu t1, zero, 7 */
+    0x01200013, /* mtlo t1 */
+    0x24090008, /* addiu t1, zero, 8 */
+    0x71200013, /* mtlo1 t1 */
+    0x70006a09, /* pmfhi t5 */
+    0x7e0d0050, /* sq t5, 0x50(s0) */
+    0x70007249, /* pmflo t6 */
+    0x7e0e0060, /* sq t6, 0x60(s0) */
+    /* rd 0 is a nop */
+    0x71200004, /* plzcw zero, t1 */
+    0x72320428, /* padduw zero, s1, s2 */
+    0x70000209, /* pmfhi zero */
+    0x70000249, /* pmflo zero */
+    /* Nonzero fixed fields are reserved */
+    0x70201209, /* pmfhi v0 with rs 1 */
+    0x70201229, /* pmthi at with rd 2 */
+    0x70211804, /* plzcw v1, at with rt 1 */
+    0x34090001, /* ori t1, zero, 1 */
+    0xae09007c, /* sw t1, 0x7c(s0) */
+    0x1000ffff, /* b . */
+    0x00000000, /* nop */
+};
+
+
+
+#define EE_DMA_SPR      (1u << 31)
+#define EE_DMA_TAG_REFE (0u << 28)
+#define EE_D_STAT_VIF1  BIT(1)
+
+/* The guest code runs, so this test needs TCG rather than the qtest accel. */
+static void test_scratchpad(void)
+{
+    QTestState *qts = ps2_boot_args(make_kernel(spr_code, ARRAY_SIZE(spr_code)),
+                                    "-accel tcg");
+    gint64 end = g_get_monotonic_time() + SPR_TIMEOUT_US;
+
+    while (qtest_readl(qts, SPR_DONE) != 1) {
+        if (g_get_monotonic_time() > end) {
+            g_autofree char *regs = qtest_hmp(qts, "info registers");
+
+            g_test_message("guest did not finish: %s", regs);
+            g_assert_not_reached();
+        }
+        g_usleep(10 * 1000);
+    }
+    for (int i = 0; i < ARRAY_SIZE(spr_offsets); i++) {
+        uint32_t off = spr_offsets[i];
+
+        /* The guest reads back what it wrote, and it is in the scratchpad. */
+        g_assert_cmphex(qtest_readl(qts, SPR_RESULT + 4 * i), ==,
+                        SPR_VADDR + off);
+        g_assert_cmphex(qtest_readl(qts, SPR_PADDR + off), ==,
+                        SPR_VADDR + off);
+        /* It is not RAM at PFN 0 of the entry. */
+        g_assert_cmphex(qtest_readl(qts, off), ==, 0);
+    }
+    /* TLBP and TLBR */
+    g_assert_cmphex(qtest_readl(qts, SPR_RESULT + 0x10), ==, 0);
+    g_assert_cmphex(qtest_readl(qts, SPR_RESULT + 0x14), ==, SPR_ENTRYLO0);
+    /* The RAM entry that replaced the scratchpad entry */
+    g_assert_cmphex(qtest_readl(qts, SPR_RESULT + 0x18), ==,
+                    SPR_RAM_MARKER + 0x1ffc);
+    g_assert_cmphex(qtest_readl(qts, SPR_RESULT + 0x1c), ==,
+                    SPR_RAM_MARKER + 0x3ffc);
+    /* The scratchpad entry that replaced a RAM entry */
+    g_assert_cmphex(qtest_readl(qts, SPR_RESULT + 0x20), ==,
+                    SPR_VADDR + 0x2000);
+    qtest_quit(qts);
+}
+
+/* SIF DMA from and to the scratchpad, whose offset wraps at 16 KiB. */
+static void test_dmac_spr(void)
+{
+    QTestState *qts = ps2_boot(make_bios(true, BIOS_TEST_SIZE));
+    uint32_t sif0 = IOP_DMA_CH(EE_IOP_DMA2, IOP_DMA_SIF0);
+    uint32_t sif1 = IOP_DMA_CH(EE_IOP_DMA2, IOP_DMA_SIF1);
+    /* An IOP tag that a CNT tag at the end of the scratchpad wraps to */
+    static const uint32_t cnt[] = {
+        EE_DMA_TAG_CNT | 1, 0, 0, 0,
+        IOP_TAG_END | SIF_IOP_DST, 8, 0, 0,
+    };
+    /* A REFE tag with a scratchpad address for the data */
+    static const uint32_t refe[] = {
+        EE_DMA_TAG_REFE | 2, EE_DMA_SPR | 0x100, 0, 0,
+    };
+    static const uint32_t data[] = {
+        0x60, 0x61, 0x62, 0x63, 0x64, 0x65, 0x66, 0x67,
+    };
+    static const uint32_t iop[] = {
+        0x70, 0x71, 0x72, 0x73, 0x74, 0x75, 0x76, 0x77,
+    };
+    /* The data address and word count, then the EE destination chain tag */
+    static const uint32_t tag[] = {
+        IOP_TAG_END | SIF_IOP_SRC, ARRAY_SIZE(iop),
+        EE_DMA_TAG_END | 2, EE_DMA_SPR | 0x7ff0, 0, 0,
+    };
+
+    write_words(qts, SPR_PADDR + 0x3ff0, cnt, 4);
+    write_words(qts, SPR_PADDR, cnt + 4, 4);
+    write_words(qts, SPR_PADDR + 0x10, refe, ARRAY_SIZE(refe));
+    write_words(qts, SPR_PADDR + 0x100, data, ARRAY_SIZE(data));
+    qtest_writel(qts, EE_IOP_DMA2 + IOP_DMA_DPCR,
+                 IOP_DMA_DPCR_RESET | IOP_DPCR_EN(IOP_DMA_SIF0) |
+                 IOP_DPCR_EN(IOP_DMA_SIF1));
+    qtest_writel(qts, EE_IOP_DMA1 + IOP_DMA_DICR, IOP_DICR_MASTER);
+
+    /* SIF1: tags and data in the scratchpad go to IOP RAM. */
+    qtest_writel(qts, sif1 + IOP_DMA_CHCR,
+                 IOP_DMA_CHCR_START | IOP_DMA_CHCR_TAG);
+    qtest_writel(qts, EE_DMAC_SIF1 + EE_DMAC_TADR, EE_DMA_SPR | 0x3ff0);
+    qtest_writel(qts, EE_DMAC_SIF1 + EE_DMAC_CHCR,
+                 EE_DMA_CHCR_CHAIN | EE_DMA_CHCR_STR);
+    g_assert_cmphex(qtest_readl(qts, EE_DMAC_SIF1 + EE_DMAC_CHCR) &
+                    EE_DMA_CHCR_STR, ==, 0);
+    g_assert_cmphex(qtest_readl(qts, EE_DMAC_STAT), ==, EE_D_STAT_SIF1);
+    for (int i = 0; i < ARRAY_SIZE(data); i++) {
+        g_assert_cmphex(qtest_readl(qts, EE_IOP_RAM_BASE + SIF_IOP_DST + i * 4),
+                        ==, data[i]);
+    }
+
+    /* SIF0: a destination tag with a scratchpad address that wraps */
+    write_words(qts, EE_IOP_RAM_BASE + SIF_IOP_SRC, iop, ARRAY_SIZE(iop));
+    write_words(qts, EE_IOP_RAM_BASE + SIF_IOP_TAGS, tag, ARRAY_SIZE(tag));
+    qtest_writel(qts, sif0 + IOP_DMA_TADR, SIF_IOP_TAGS);
+    qtest_writel(qts, sif0 + IOP_DMA_CHCR, IOP_DMA_CHCR_START |
+                 IOP_DMA_CHCR_TAG | IOP_DMA_CHCR_FROM_RAM);
+    qtest_writel(qts, EE_DMAC_SIF0 + EE_DMAC_CHCR,
+                 EE_DMA_CHCR_CHAIN | EE_DMA_CHCR_STR);
+    g_assert_cmphex(qtest_readl(qts, EE_DMAC_SIF0 + EE_DMAC_CHCR) &
+                    EE_DMA_CHCR_STR, ==, 0);
+    g_assert_cmphex(qtest_readl(qts, EE_DMAC_STAT), ==,
+                    EE_D_STAT_SIF0 | EE_D_STAT_SIF1);
+    assert_qword(qts, SPR_PADDR + 0x3ff0, 0x70, 0x71, 0x72, 0x73);
+    assert_qword(qts, SPR_PADDR, 0x74, 0x75, 0x76, 0x77);
+    /* Nothing went to RAM. */
+    g_assert_cmphex(qtest_readl(qts, 0x7ff0), ==, 0);
+    g_assert_cmphex(qtest_readl(qts, 0x8000), ==, 0);
+    assert_qword(qts, SPR_PADDR + 0x10, refe[0], refe[1], 0, 0);
+
+    /* VIF1 download with no GS transfer: zeroes that wrap in the scratchpad */
+    qtest_writel(qts, 0x3ff0, 0x5a5a5a5a);
+    qtest_writel(qts, EE_DMAC_VIF1 + EE_DMAC_MADR, EE_DMA_SPR | 0x3ff0);
+    qtest_writel(qts, EE_DMAC_VIF1 + EE_DMAC_QWC, 2);
+    qtest_writel(qts, EE_DMAC_VIF1 + EE_DMAC_CHCR, EE_DMA_CHCR_STR);
+    g_assert_cmphex(qtest_readl(qts, EE_DMAC_VIF1 + EE_DMAC_CHCR) &
+                    EE_DMA_CHCR_STR, ==, 0);
+    g_assert_cmphex(qtest_readl(qts, EE_DMAC_STAT), ==, EE_D_STAT_VIF1 |
+                    EE_D_STAT_SIF0 | EE_D_STAT_SIF1);
+    g_assert_cmphex(qtest_readl(qts, EE_DMAC_VIF1 + EE_DMAC_MADR), ==,
+                    EE_DMA_SPR | 0x4010);
+    assert_qword(qts, SPR_PADDR + 0x3ff0, 0, 0, 0, 0);
+    assert_qword(qts, SPR_PADDR, 0, 0, 0, 0);
+    assert_qword(qts, SPR_PADDR + 0x10, refe[0], refe[1], 0, 0);
+    g_assert_cmphex(qtest_readl(qts, 0x3ff0), ==, 0x5a5a5a5a);
+    qtest_quit(qts);
+}
+
+/* Run guest code with this exception handler until done reads 1. */
+static QTestState *r5900_run_handler(const uint32_t *code, size_t n,
+                                     const uint32_t *handler, size_t nh,
+                                     uint64_t done)
+{
+    QTestState *qts = ps2_boot_args(make_kernel(code, n), "-accel tcg -S");
+    gint64 end = g_get_monotonic_time() + SPR_TIMEOUT_US;
+
+    write_words(qts, EE_VECTOR, handler, nh);
+    write_words(qts, EE_VECTOR + 0x80, r5900_irq_vector,
+                ARRAY_SIZE(r5900_irq_vector));
+    qtest_qmp_assert_success(qts, "{ 'execute': 'cont' }");
+    while (qtest_readl(qts, done) != 1) {
+        if (g_get_monotonic_time() > end) {
+            g_autofree char *regs = qtest_hmp(qts, "info registers");
+
+            g_test_message("guest did not finish: %s", regs);
+            g_assert_not_reached();
+        }
+        g_usleep(10 * 1000);
+    }
+    return qts;
+}
+
+static QTestState *r5900_run(const uint32_t *code, size_t n, uint64_t done)
+{
+    return r5900_run_handler(code, n, r5900_handler,
+                             ARRAY_SIZE(r5900_handler), done);
+}
+
+static size_t code_index(const uint32_t *code, size_t n, uint32_t insn)
+{
+    for (size_t i = 0; i < n; i++) {
+        if (code[i] == insn) {
+            return i;
+        }
+    }
+    g_assert_not_reached();
+}
+
+/* Fault i was at the instruction with index insn, and had this cause. */
+static void assert_fault(QTestState *qts, uint64_t faults, int i,
+                         uint32_t base, size_t insn, uint32_t cause)
+{
+    g_assert_cmphex(qtest_readl(qts, faults + i * 8) & CAUSE_BD_CE_EXC, ==,
+                    cause);
+    g_assert_cmphex(qtest_readl(qts, faults + i * 8 + 4), ==, base + insn * 4);
+}
+
+static void test_fpu(void)
+{
+    static const uint32_t results[] = {
+        /* CFC1 and CTC1 */
+        0x2e00, 0x0183c079, 0, FCR31_ONES,
+        /* ADD, SUB, MUL, DIV, and 1 / 3 rounded toward zero */
+        0x40400000, 0xc0000000, 0x40a00000, 0x3fc00000, 0x3eaaaaaa,
+        /* Overflow */
+        FPU_FMAX, FCR31_ONES | FCR31_O | FCR31_SO, FCR31_ONES | FCR31_SO,
+        /* Underflow */
+        0, FCR31_ONES | FCR31_U | FCR31_SU | FCR31_SO,
+        FCR31_ONES | FCR31_SU | FCR31_SO,
+        /* Infinite and denormal operands */
+        0x7effffff, 0, FCR31_ONES,
+        /* DIV by zero */
+        FPU_FMAX, FCR31_ONES | FCR31_D | FCR31_SD, 0xff7fffff, FPU_FMAX,
+        FCR31_ONES | FCR31_I | FCR31_SI | FCR31_SD,
+        /* SQRT */
+        0x40000000, 0x40000000, FCR31_ONES | FCR31_I | FCR31_SI,
+        FCR31_ONES | FCR31_SI,
+        /* RSQRT */
+        0x3f000000, FPU_FMAX, FCR31_ONES | FCR31_D | FCR31_SD, 0x3f000000,
+        FCR31_ONES | FCR31_I | FCR31_SI | FCR31_SD,
+        /* ABS, NEG and MOV */
+        0x40000000, 0xc0000000, 0x7f800000, FCR31_ONES | FCR31_SO,
+        FCR31_ONES | FCR31_O | FCR31_SO,
+        /* ADDA, MADD, MSUB, MADDA, MSUBA, SUBA, MULA, and a MADD overflow */
+        0x40e00000, 0x40000000, 0x40e00000, 0x40c00000, 0xbf800000,
+        0x40c00000, FPU_FMAX, FCR31_ONES | FCR31_O | FCR31_SO,
+        /* MAX and MIN */
+        0x3f800000, 0xc0000000, 0xbf800000, 0xc0000000,
+        FCR31_ONES | FCR31_SO,
+        /* C.LT, C.EQ, C.LE, C.F, and BC1T */
+        FCR31_ONES | FCR31_C, FCR31_ONES, FCR31_ONES | FCR31_C, FCR31_ONES,
+        FCR31_ONES | FCR31_C, FCR31_ONES, FCR31_ONES | FCR31_C,
+        FCR31_ONES | FCR31_C, 1,
+        /* CVT.W.S and CVT.S.W */
+        2, 0xfffffffe, 0x7fffffff, 0x80000000, 0x60000000, 0x40400000,
+        0x4effffff,
+        /* Nothing changed without CU1; ACC is from the last MULA below */
+        0, 0, 0xff7fffff, FCR31_ONES,
+        /* Negative overflow, underflow to zero */
+        0xff7fffff, 0, FCR31_ONES | FCR31_U | FCR31_SU,
+        /* MADD with a denormal product, and with an overflowing one */
+        0x00800000, 0, FCR31_ONES,
+    };
+    QTestState *qts = r5900_run(fpu_code, ARRAY_SIZE(fpu_code), FPU_DONE);
+    size_t ri = code_index(fpu_code, ARRAY_SIZE(fpu_code), 0x46000861);
+    size_t cpu = code_index(fpu_code, ARRAY_SIZE(fpu_code), 0x46020d80);
+
+    for (int i = 0; i < ARRAY_SIZE(results); i++) {
+        g_test_message("result 0x%x", i * 4);
+        g_assert_cmphex(qtest_readl(qts, R5900_RESULT + i * 4), ==,
+                        results[i]);
+    }
+    /* CVT.D.S and ADD.D are reserved; without CU1, COP1 is unusable */
+    for (int i = 0; i < 2; i++) {
+        assert_fault(qts, FPU_FAULTS, i, KSEG0_KERNEL, ri + i, CAUSE_RI);
+    }
+    for (int i = 0; i < 7; i++) {
+        assert_fault(qts, FPU_FAULTS, 2 + i, KSEG0_KERNEL, cpu + i,
+                     CAUSE_CPU_CE1);
+    }
+    g_assert_cmphex(qtest_readl(qts, FPU_FAULTS + 9 * 8), ==, 0);
+    qtest_quit(qts);
+}
+
+static void test_cop0(void)
+{
+    static const uint32_t results[] = {
+        /* EI and DI in kernel mode, then BC0T with CPCOND0 1 after reset */
+        0x10010000, 0x10000000, 1, 0,
+        /* CPCOND0 1: BC0T, BC0F, BC0TL and BC0FL */
+        1, 3, 1, 2,
+        /* CPCOND0 0 */
+        3, 1, 2, 1,
+        /* CIS0 set, then CPC1 without CIS1, then CIS0 cleared */
+        1, 3, 3,
+    };
+    QTestState *qts = r5900_run(cop0_code, ARRAY_SIZE(cop0_code), COP0_DONE);
+    size_t irq = code_index(cop0_code, ARRAY_SIZE(cop0_code), 0x340d0044);
+    size_t irq_ds = code_index(cop0_code, ARRAY_SIZE(cop0_code), 0x340d0055);
+    size_t beq = code_index(cop0_code, ARRAY_SIZE(cop0_code), 0x10000002);
+    size_t rt4 = code_index(cop0_code, ARRAY_SIZE(cop0_code), 0x41040001);
+    size_t bc0t = code_index(cop0_code, ARRAY_SIZE(cop0_code), 0x41010001);
+
+    for (int i = 0; i < ARRAY_SIZE(results); i++) {
+        g_test_message("result 0x%x", i * 4);
+        g_assert_cmphex(qtest_readl(qts, R5900_RESULT + i * 4), ==,
+                        results[i]);
+    }
+    /* In user mode, EI and DI need Status.EDI */
+    g_assert_cmphex(qtest_readl(qts, R5900_RESULT + 0x40), ==, 0x10000010);
+    g_assert_cmphex(qtest_readl(qts, R5900_RESULT + 0x44), ==, 0x10010010);
+    g_assert_cmphex(qtest_readl(qts, R5900_RESULT + 0x48), ==, 0x10030010);
+    g_assert_cmphex(qtest_readl(qts, R5900_RESULT + 0x4c), ==, 0x10020010);
+
+    /*
+     * The DMAC interrupt right after EI, and at the target of a chained
+     * branch with EI in its delay slot
+     */
+    assert_fault(qts, COP0_FAULTS, 0, KSEG0_KERNEL, irq, CAUSE_INT);
+    assert_fault(qts, COP0_FAULTS, 1, KSEG0_KERNEL, irq_ds, CAUSE_INT);
+    g_assert_cmphex(qtest_readl(qts, R5900_IRQS), ==, 2);
+    /* BC0 in a delay slot is reserved, with EPC at the branch */
+    assert_fault(qts, COP0_FAULTS, 2, KSEG0_KERNEL, beq,
+                 CAUSE_BD | CAUSE_RI);
+    assert_fault(qts, COP0_FAULTS, 3, KSEG0_KERNEL, rt4, CAUSE_RI);
+    /* Without CU0 (EDI=1), EI and DI still work while BC0T is unusable */
+    assert_fault(qts, COP0_FAULTS, 4, USEG_KERNEL, bc0t, CAUSE_CPU_CE0);
+    g_assert_cmphex(qtest_readl(qts, COP0_FAULTS + 5 * 8), ==, 0);
+    qtest_quit(qts);
+}
+
+static void test_r5900_addr(void)
+{
+    QTestState *qts = r5900_run_handler(addr_code, ARRAY_SIZE(addr_code),
+                                        addr_handler,
+                                        ARRAY_SIZE(addr_handler), ADDR_DONE);
+    size_t jalr = code_index(addr_code, ARRAY_SIZE(addr_code), 0x0100f809);
+    size_t sc = code_index(addr_code, ARRAY_SIZE(addr_code), 0x0000000c);
+    size_t dmfc0 = code_index(addr_code, ARRAY_SIZE(addr_code), 0x402b7000);
+    size_t odd = code_index(addr_code, ARRAY_SIZE(addr_code), 0x35080131);
+
+    /* SW, LW, LQ and SQ wrap base + offset, also with a zero offset */
+    g_assert_cmphex(qtest_readl(qts, R5900_RESULT + 0x00), ==, 0x11);
+    g_assert_cmphex(qtest_readl(qts, R5900_RESULT + 0x04), ==, 0x22);
+    g_assert_cmphex(qtest_readl(qts, R5900_RESULT + 0x08), ==, 0x22);
+    assert_qword(qts, R5900_RESULT + 0x50, 0x11, 0x22, 0x33, 0x44);
+    /* JR and JALR to kseg0 with junk or zeros above; RA is sign-extended */
+    g_assert_cmphex(qtest_readl(qts, R5900_RESULT + 0x0c), ==, 1);
+    g_assert_cmphex(qtest_readq(qts, R5900_RESULT + 0x10), ==,
+                    (int32_t)(KSEG0_KERNEL + (jalr + 2) * 4));
+    /* ERET to an EPC that MTC0 wrote with junk in the upper half */
+    g_assert_cmphex(qtest_readl(qts, R5900_RESULT + 0x18), ==, 0);
+    g_assert_cmphex(qtest_readl(qts, R5900_RESULT + 0x1c), ==, 1);
+    /* The handler of SYSCALL stored through s6 */
+    assert_fault(qts, ADDR_FAULTS, 0, KSEG0_KERNEL, sc, CAUSE_SYSCALL);
+    for (int i = 0; i < 2; i++) {
+        assert_fault(qts, ADDR_FAULTS, 1 + i, KSEG0_KERNEL, dmfc0 + i,
+                     CAUSE_RI);
+    }
+    /* ERET to an odd EPC faults at that EPC */
+    g_assert_cmpuint(odd + 4, ==, (0x131 - 1) / 4);
+    g_assert_cmphex(qtest_readl(qts, ADDR_FAULTS + 3 * 8) & CAUSE_BD_CE_EXC,
+                    ==, CAUSE_ADEL);
+    g_assert_cmphex(qtest_readl(qts, ADDR_FAULTS + 3 * 8 + 4), ==,
+                    KSEG0_KERNEL + 0x131);
+    g_assert_cmphex(qtest_readl(qts, ADDR_FAULTS + 4 * 8), ==, 0);
+    qtest_quit(qts);
+}
+
+static void test_mmi(void)
+{
+    QTestState *qts = r5900_run(mmi_code, ARRAY_SIZE(mmi_code), MMI_DONE);
+    size_t ri = code_index(mmi_code, ARRAY_SIZE(mmi_code), 0x70201209);
+
+    /* PLZCW counts sign bits per word and keeps the upper 64 bits */
+    assert_qword(qts, R5900_RESULT + 0x00, 0xf, 0xb, 0x0000ffff, 0xfff00000);
+    g_assert_cmphex(qtest_readq(qts, R5900_RESULT + 0x10), ==,
+                    0x0000000100000000ULL);
+    g_assert_cmphex(qtest_readq(qts, R5900_RESULT + 0x18), ==,
+                    0x0000001f0000001fULL);
+    /* PADDUW saturates each word */
+    assert_qword(qts, R5900_RESULT + 0x20, 0xffffffff, 0xffffffff,
+                 0x80000000, 0x23456789);
+    /* PMTHI and PMTLO, read with MFHI, MFHI1, MFLO and MFLO1 */
+    assert_qword(qts, R5900_RESULT + 0x30, 0xffffffff, 0x80000000,
+                 1, 0x12345678);
+    assert_qword(qts, R5900_RESULT + 0x40, 1, 0x80000000,
+                 0x7fffffff, 0x11111111);
+    /* PMFHI and PMFLO after MTHI, MTHI1, MTLO and MTLO1 */
+    assert_qword(qts, R5900_RESULT + 0x50, 5, 0, 6, 0);
+    assert_qword(qts, R5900_RESULT + 0x60, 7, 0, 8, 0);
+    /* Nonzero fixed fields are reserved */
+    for (int i = 0; i < 3; i++) {
+        assert_fault(qts, MMI_FAULTS, i, KSEG0_KERNEL, ri + i, CAUSE_RI);
+    }
+    g_assert_cmphex(qtest_readl(qts, MMI_FAULTS + 3 * 8), ==, 0);
+    qtest_quit(qts);
+}
+
+/* rs, rt, HI and LO (low doubleword first), and SA */
+static const uint64_t mmi_sets[][9] = {
+    { 0x7fffffff80000000, 0x7f80ff017fff8000,
+      0x80000000ffffffff, 0x807f01ff80008000,
+      0x000000007fffffff, 0xffffffff80000000,
+      0x00000000ffffffff, 0x7fffffff00000001, 5 },
+    { 0x123456789abcdef0, 0x0fedcba987654321,
+      0x1111222233334444, 0xdeadbeefcafef00d,
+      0x0102030405060708, 0x1122334455667788,
+      0x8877665544332211, 0x0f0e0d0c0b0a0908, 12 },
+    { 0x8000000000000005, 0xfffffff980000000,
+      0x0000000000000000, 0x00000000ffffffff,
+      0xffffffffffffffff, 0x0000000100000000,
+      0x7fffffff7fffffff, 0x8000000080000000, 0 },
+    { 0x0123456789abcdef, 0xfedcba9876543210,
+      0x00ff00ff7f7f8080, 0xa5a55a5a0f0f00f0,
+      0x0000000080000001, 0x00000000fffffffe,
+      0x7fffffffffff0000, 0x123400005678ffff, 8 },
+};
+
+/* rd, HI and LO after each instruction, from the PCSX2 MMI code */
+static const struct {
+    const char *name;
+    uint32_t insn;
+    uint64_t want[ARRAY_SIZE(mmi_sets)][6];
+} mmi_ops[] = {
+    { "PMFHL.LW", 0x70001830, {
+        { 0x7fffffffffffffff, 0x8000000000000001, 0x000000007fffffff,
+          0xffffffff80000000, 0x00000000ffffffff, 0x7fffffff00000001 },
+        { 0x0506070844332211, 0x556677880b0a0908, 0x0102030405060708,
+          0x1122334455667788, 0x8877665544332211, 0x0f0e0d0c0b0a0908 },
+        { 0xffffffff7fffffff, 0x0000000080000000, 0xffffffffffffffff,
+          0x0000000100000000, 0x7fffffff7fffffff, 0x8000000080000000 },
+        { 0x80000001ffff0000, 0xfffffffe5678ffff, 0x0000000080000001,
+          0x00000000fffffffe, 0x7fffffffffff0000, 0x123400005678ffff },
+    } },
+    { "PMFHL.UW", 0x70001870, {
+        { 0x0000000000000000, 0xffffffff7fffffff, 0x000000007fffffff,
+          0xffffffff80000000, 0x00000000ffffffff, 0x7fffffff00000001 },
+        { 0x0102030488776655, 0x112233440f0e0d0c, 0x0102030405060708,
+          0x1122334455667788, 0x8877665544332211, 0x0f0e0d0c0b0a0908 },
+        { 0xffffffff7fffffff, 0x0000000180000000, 0xffffffffffffffff,
+          0x0000000100000000, 0x7fffffff7fffffff, 0x8000000080000000 },
+        { 0x000000007fffffff, 0x0000000012340000, 0x0000000080000001,
+          0x00000000fffffffe, 0x7fffffffffff0000, 0x123400005678ffff },
+    } },
+    { "PMFHL.SLW", 0x700018b0, {
+        { 0x000000007fffffff, 0xffffffff80000000, 0x000000007fffffff,
+          0xffffffff80000000, 0x00000000ffffffff, 0x7fffffff00000001 },
+        { 0x000000007fffffff, 0x000000007fffffff, 0x0102030405060708,
+          0x1122334455667788, 0x8877665544332211, 0x0f0e0d0c0b0a0908 },
+        { 0xffffffff80000000, 0x000000007fffffff, 0xffffffffffffffff,
+          0x0000000100000000, 0x7fffffff7fffffff, 0x8000000080000000 },
+        { 0xffffffff80000000, 0xffffffff80000000, 0x0000000080000001,
+          0x00000000fffffffe, 0x7fffffffffff0000, 0x123400005678ffff },
+    } },
+    { "PMFHL.LH", 0x700018f0, {
+        { 0x0000ffff0000ffff, 0xffff0000ffff0001, 0x000000007fffffff,
+          0xffffffff80000000, 0x00000000ffffffff, 0x7fffffff00000001 },
+        { 0x0304070866552211, 0x334477880d0c0908, 0x0102030405060708,
+          0x1122334455667788, 0x8877665544332211, 0x0f0e0d0c0b0a0908 },
+        { 0xffffffffffffffff, 0x0001000000000000, 0xffffffffffffffff,
+          0x0000000100000000, 0x7fffffff7fffffff, 0x8000000080000000 },
+        { 0x00000001ffff0000, 0x0000fffe0000ffff, 0x0000000080000001,
+          0x00000000fffffffe, 0x7fffffffffff0000, 0x123400005678ffff },
+    } },
+    { "PMFHL.SH", 0x70001930, {
+        { 0x00007fff0000ffff, 0xffff80007fff0001, 0x000000007fffffff,
+          0xffffffff80000000, 0x00000000ffffffff, 0x7fffffff00000001 },
+        { 0x7fff7fff80007fff, 0x7fff7fff7fff7fff, 0x0102030405060708,
+          0x1122334455667788, 0x8877665544332211, 0x0f0e0d0c0b0a0908 },
+        { 0xffffffff7fff7fff, 0x0001000080008000, 0xffffffffffffffff,
+          0x0000000100000000, 0x7fffffff7fffffff, 0x8000000080000000 },
+        { 0x000080007fff8000, 0x0000fffe7fff7fff, 0x0000000080000001,
+          0x00000000fffffffe, 0x7fffffffffff0000, 0x123400005678ffff },
+    } },
+    { "PMTHL", 0x70200031, {
+        { 0x0000000000000000, 0x0000000000000000, 0x000000007fffffff,
+          0xffffffff7f80ff01, 0x0000000080000000, 0x7fffffff7fff8000 },
+        { 0x0000000000000000, 0x0000000000000000, 0x0102030412345678,
+          0x112233440fedcba9, 0x887766559abcdef0, 0x0f0e0d0c87654321 },
+        { 0x0000000000000000, 0x0000000000000000, 0xffffffff80000000,
+          0x00000001fffffff9, 0x7fffffff00000005, 0x8000000080000000 },
+        { 0x0000000000000000, 0x0000000000000000, 0x0000000001234567,
+          0x00000000fedcba98, 0x7fffffff89abcdef, 0x1234000076543210 },
+    } },
+    { "PMTHL.1", 0x70200071, {
+        { 0x0000000000000000, 0x0000000000000000, 0x000000007fffffff,
+          0xffffffff80000000, 0x00000000ffffffff, 0x7fffffff00000001 },
+        { 0x0000000000000000, 0x0000000000000000, 0x0102030405060708,
+          0x1122334455667788, 0x8877665544332211, 0x0f0e0d0c0b0a0908 },
+        { 0x0000000000000000, 0x0000000000000000, 0xffffffffffffffff,
+          0x0000000100000000, 0x7fffffff7fffffff, 0x8000000080000000 },
+        { 0x0000000000000000, 0x0000000000000000, 0x0000000080000001,
+          0x00000000fffffffe, 0x7fffffffffff0000, 0x123400005678ffff },
+    } },
+    { "PSLLH", 0x70021974, {
+        { 0x00000000ffe0ffe0, 0x0fe03fe000000000, 0x000000007fffffff,
+          0xffffffff80000000, 0x00000000ffffffff, 0x7fffffff00000001 },
+        { 0x2220444066608880, 0xd5a0dde05fc001a0, 0x0102030405060708,
+          0x1122334455667788, 0x8877665544332211, 0x0f0e0d0c0b0a0908 },
+        { 0x0000000000000000, 0x00000000ffe0ffe0, 0xffffffffffffffff,
+          0x0000000100000000, 0x7fffffff7fffffff, 0x8000000080000000 },
+        { 0x1fe01fe0efe01000, 0xb4a04b40e1e01e00, 0x0000000080000001,
+          0x00000000fffffffe, 0x7fffffffffff0000, 0x123400005678ffff },
+    } },
+    { "PSRLH", 0x70021a76, {
+        { 0x00400000007f007f, 0x0040000000400040, 0x000000007fffffff,
+          0xffffffff80000000, 0x00000000ffffffff, 0x7fffffff00000001 },
+        { 0x0008001100190022, 0x006f005f00650078, 0x0102030405060708,
+          0x1122334455667788, 0x8877665544332211, 0x0f0e0d0c0b0a0908 },
+        { 0x0000000000000000, 0x00000000007f007f, 0xffffffffffffffff,
+          0x0000000100000000, 0x7fffffff7fffffff, 0x8000000080000000 },
+        { 0x00000000003f0040, 0x0052002d00070000, 0x0000000080000001,
+          0x00000000fffffffe, 0x7fffffffffff0000, 0x123400005678ffff },
+    } },
+    { "PSRAH", 0x70021cf7, {
+        { 0xf0000000ffffffff, 0xf00f003ff000f000, 0x000000007fffffff,
+          0xffffffff80000000, 0x00000000ffffffff, 0x7fffffff00000001 },
+        { 0x0222044406660888, 0xfbd5f7ddf95ffe01, 0x0102030405060708,
+          0x1122334455667788, 0x8877665544332211, 0x0f0e0d0c0b0a0908 },
+        { 0x0000000000000000, 0x00000000ffffffff, 0xffffffffffffffff,
+          0x0000000100000000, 0x7fffffff7fffffff, 0x8000000080000000 },
+        { 0x001f001f0feff010, 0xf4b40b4b01e1001e, 0x0000000080000001,
+          0x00000000fffffffe, 0x7fffffffffff0000, 0x123400005678ffff },
+    } },
+    { "PSLLW", 0x70021b7c, {
+        { 0x00000000ffffe000, 0xe03fe00010000000, 0x000000007fffffff,
+          0xffffffff80000000, 0x00000000ffffffff, 0x7fffffff00000001 },
+        { 0x2444400068888000, 0xb7dde000de01a000, 0x0102030405060708,
+          0x1122334455667788, 0x8877665544332211, 0x0f0e0d0c0b0a0908 },
+        { 0x0000000000000000, 0x00000000ffffe000, 0xffffffffffffffff,
+          0x0000000100000000, 0x7fffffff7fffffff, 0x8000000080000000 },
+        { 0xe01fe000f0100000, 0xab4b4000e01e0000, 0x0000000080000001,
+          0x00000000fffffffe, 0x7fffffffffff0000, 0x123400005678ffff },
+    } },
+    { "PSRLW", 0x70021ffe, {
+        { 0x0000000100000001, 0x0000000100000001, 0x000000007fffffff,
+          0xffffffff80000000, 0x00000000ffffffff, 0x7fffffff00000001 },
+        { 0x0000000000000000, 0x0000000100000001, 0x0102030405060708,
+          0x1122334455667788, 0x8877665544332211, 0x0f0e0d0c0b0a0908 },
+        { 0x0000000000000000, 0x0000000000000001, 0xffffffffffffffff,
+          0x0000000100000000, 0x7fffffff7fffffff, 0x8000000080000000 },
+        { 0x0000000000000000, 0x0000000100000000, 0x0000000080000001,
+          0x00000000fffffffe, 0x7fffffffffff0000, 0x123400005678ffff },
+    } },
+    { "PSRAW", 0x700219ff, {
+        { 0xff000000ffffffff, 0xff00fe03ff000100, 0x000000007fffffff,
+          0xffffffff80000000, 0x00000000ffffffff, 0x7fffffff00000001 },
+        { 0x0022224400666688, 0xffbd5b7dff95fde0, 0x0102030405060708,
+          0x1122334455667788, 0x8877665544332211, 0x0f0e0d0c0b0a0908 },
+        { 0x0000000000000000, 0x00000000ffffffff, 0xffffffffffffffff,
+          0x0000000100000000, 0x7fffffff7fffffff, 0x8000000080000000 },
+        { 0x0001fe0100feff01, 0xff4b4ab4001e1e01, 0x0000000080000001,
+          0x00000000fffffffe, 0x7fffffffffff0000, 0x123400005678ffff },
+    } },
+    { "PADDW", 0x70221808, {
+        { 0xffffffff7fffffff, 0x0000010000000000, 0x000000007fffffff,
+          0xffffffff80000000, 0x00000000ffffffff, 0x7fffffff00000001 },
+        { 0x2345789acdf02334, 0xee9b8a985264332e, 0x0102030405060708,
+          0x1122334455667788, 0x8877665544332211, 0x0f0e0d0c0b0a0908 },
+        { 0x8000000000000005, 0xfffffff97fffffff, 0xffffffffffffffff,
+          0x0000000100000000, 0x7fffffff7fffffff, 0x8000000080000000 },
+        { 0x02224666092b4e6f, 0xa48214f285633300, 0x0000000080000001,
+          0x00000000fffffffe, 0x7fffffffffff0000, 0x123400005678ffff },
+    } },
+    { "PMAXW", 0x702218c8, {
+        { 0x7fffffffffffffff, 0x7f80ff017fff8000, 0x000000007fffffff,
+          0xffffffff80000000, 0x00000000ffffffff, 0x7fffffff00000001 },
+        { 0x1234567833334444, 0x0fedcba9cafef00d, 0x0102030405060708,
+          0x1122334455667788, 0x8877665544332211, 0x0f0e0d0c0b0a0908 },
+        { 0x0000000000000005, 0x00000000ffffffff, 0xffffffffffffffff,
+          0x0000000100000000, 0x7fffffff7fffffff, 0x8000000080000000 },
+        { 0x012345677f7f8080, 0xfedcba9876543210, 0x0000000080000001,
+          0x00000000fffffffe, 0x7fffffffffff0000, 0x123400005678ffff },
+    } },
+    { "PADDH", 0x70221908, {
+        { 0xffffffff7fffffff, 0xffff0100ffff0000, 0x000000007fffffff,
+          0xffffffff80000000, 0x00000000ffffffff, 0x7fffffff00000001 },
+        { 0x2345789acdef2334, 0xee9a8a985263332e, 0x0102030405060708,
+          0x1122334455667788, 0x8877665544332211, 0x0f0e0d0c0b0a0908 },
+        { 0x8000000000000005, 0xfffffff97fffffff, 0xffffffffffffffff,
+          0x0000000100000000, 0x7fffffff7fffffff, 0x8000000080000000 },
+        { 0x02224666092a4e6f, 0xa48114f285633300, 0x0000000080000001,
+          0x00000000fffffffe, 0x7fffffffffff0000, 0x123400005678ffff },
+    } },
+    { "PMAXH", 0x702219c8, {
+        { 0x7fff0000ffff0000, 0x7f8001ff7fff8000, 0x000000007fffffff,
+          0xffffffff80000000, 0x00000000ffffffff, 0x7fffffff00000001 },
+        { 0x1234567833334444, 0x0fedcba9cafe4321, 0x0102030405060708,
+          0x1122334455667788, 0x8877665544332211, 0x0f0e0d0c0b0a0908 },
+        { 0x0000000000000005, 0x00000000ffff0000, 0xffffffffffffffff,
+          0x0000000100000000, 0x7fffffff7fffffff, 0x8000000080000000 },
+        { 0x012345677f7fcdef, 0xfedc5a5a76543210, 0x0000000080000001,
+          0x00000000fffffffe, 0x7fffffffffff0000, 0x123400005678ffff },
+    } },
+    { "PADDB", 0x70221a08, {
+        { 0xffffffff7fffffff, 0xffff0000ffff0000, 0x000000007fffffff,
+          0xffffffff80000000, 0x00000000ffffffff, 0x7fffffff00000001 },
+        { 0x2345789acdef2234, 0xed9a89985163332e, 0x0102030405060708,
+          0x1122334455667788, 0x8877665544332211, 0x0f0e0d0c0b0a0908 },
+        { 0x8000000000000005, 0xfffffff97fffffff, 0xffffffffffffffff,
+          0x0000000100000000, 0x7fffffff7fffffff, 0x8000000080000000 },
+        { 0x01224566082a4d6f, 0xa38114f285633200, 0x0000000080000001,
+          0x00000000fffffffe, 0x7fffffffffff0000, 0x123400005678ffff },
+    } },
+    { "PADDSW", 0x70221c08, {
+        { 0xffffffff80000000, 0x0000010000000000, 0x000000007fffffff,
+          0xffffffff80000000, 0x00000000ffffffff, 0x7fffffff00000001 },
+        { 0x2345789acdf02334, 0xee9b8a9880000000, 0x0102030405060708,
+          0x1122334455667788, 0x8877665544332211, 0x0f0e0d0c0b0a0908 },
+        { 0x8000000000000005, 0xfffffff980000000, 0xffffffffffffffff,
+          0x0000000100000000, 0x7fffffff7fffffff, 0x8000000080000000 },
+        { 0x02224666092b4e6f, 0xa48214f27fffffff, 0x0000000080000001,
+          0x00000000fffffffe, 0x7fffffffffff0000, 0x123400005678ffff },
+    } },
+    { "PSUBSW", 0x70221c48, {
+        { 0x7fffffff80000001, 0x7fffffff7fffffff, 0x000000007fffffff,
+          0xffffffff80000000, 0x00000000ffffffff, 0x7fffffff00000001 },
+        { 0x0123345680000000, 0x31400cbabc665314, 0x0102030405060708,
+          0x1122334455667788, 0x8877665544332211, 0x0f0e0d0c0b0a0908 },
+        { 0x8000000000000005, 0xfffffff980000001, 0xffffffffffffffff,
+          0x0000000100000000, 0x7fffffff7fffffff, 0x8000000080000000 },
+        { 0x0024446880000000, 0x5937603e67453120, 0x0000000080000001,
+          0x00000000fffffffe, 0x7fffffffffff0000, 0x123400005678ffff },
+    } },
+    { "PADDSH", 0x70221d08, {
+        { 0xffffffff8000ffff, 0xffff0100ffff8000, 0x000000007fffffff,
+          0xffffffff80000000, 0x00000000ffffffff, 0x7fffffff00000001 },
+        { 0x2345789acdef2334, 0xee9a8a988000332e, 0x0102030405060708,
+          0x1122334455667788, 0x8877665544332211, 0x0f0e0d0c0b0a0908 },
+        { 0x8000000000000005, 0xfffffff98000ffff, 0xffffffffffffffff,
+          0x0000000100000000, 0x7fffffff7fffffff, 0x8000000080000000 },
+        { 0x02224666092a8000, 0xa48114f27fff3300, 0x0000000080000001,
+          0x00000000fffffffe, 0x7fffffffffff0000, 0x123400005678ffff },
+    } },
+    { "PSUBSH", 0x70221d48, {
+        { 0x7fffffff80010001, 0x7ffffd027fff0000, 0x000000007fffffff,
+          0xffffffff80000000, 0x00000000ffffffff, 0x7fffffff00000001 },
+        { 0x0123345680009aac, 0x31400cbabc675314, 0x0102030405060708,
+          0x1122334455667788, 0x8877665544332211, 0x0f0e0d0c0b0a0908 },
+        { 0x8000000000000005, 0xfffffff980010001, 0xffffffffffffffff,
+          0x0000000100000000, 0x7fffffff7fffffff, 0x8000000080000000 },
+        { 0x0024446880004d6f, 0x5937800067453120, 0x0000000080000001,
+          0x00000000fffffffe, 0x7fffffffffff0000, 0x123400005678ffff },
+    } },
+    { "PPACH", 0x70221dc8, {
+        { 0x01ff80000000ffff, 0xff018000ffff0000, 0x000000007fffffff,
+          0xffffffff80000000, 0x00000000ffffffff, 0x7fffffff00000001 },
+        { 0xbeeff00d22224444, 0xcba943215678def0, 0x0102030405060708,
+          0x1122334455667788, 0x8877665544332211, 0x0f0e0d0c0b0a0908 },
+        { 0x0000ffff00000000, 0xfff9000000000005, 0xffffffffffffffff,
+          0x0000000100000000, 0x7fffffff7fffffff, 0x8000000080000000 },
+        { 0x5a5a00f000ff8080, 0xba9832104567cdef, 0x0000000080000001,
+          0x00000000fffffffe, 0x7fffffffffff0000, 0x123400005678ffff },
+    } },
+    { "PADDSB", 0x70221e08, {
+        { 0xffffffff80ffffff, 0xffff0000ffff8000, 0x000000007fffffff,
+          0xffffffff80000000, 0x00000000ffffffff, 0x7fffffff00000001 },
+        { 0x2345787fcdef2234, 0xed9a89988063332e, 0x0102030405060708,
+          0x1122334455667788, 0x8877665544332211, 0x0f0e0d0c0b0a0908 },
+        { 0x8000000000000005, 0xfffffff980ffffff, 0xffffffffffffffff,
+          0x0000000100000000, 0x7fffffff7fffffff, 0x8000000080000000 },
+        { 0x01224566082a8080, 0xa38114f27f633200, 0x0000000080000001,
+          0x00000000fffffffe, 0x7fffffffffff0000, 0x123400005678ffff },
+    } },
+    { "PSUBSB", 0x70221e48, {
+        { 0x7fffffff81010101, 0x7f80fe027fff0000, 0x000000007fffffff,
+          0xffffffff80000000, 0x00000000ffffffff, 0x7fffffff00000001 },
+        { 0x0123345680899aac, 0x31400dbabd675314, 0x0102030405060708,
+          0x1122334455667788, 0x8877665544332211, 0x0f0e0d0c0b0a0908 },
+        { 0x8000000000000005, 0xfffffff981010101, 0xffffffffffffffff,
+          0x0000000100000000, 0x7fffffff7fffffff, 0x8000000080000000 },
+        { 0x0124456880804d6f, 0x5937808067453220, 0x0000000080000001,
+          0x00000000fffffffe, 0x7fffffffffff0000, 0x123400005678ffff },
+    } },
+    { "PPACB", 0x70221ec8, {
+        { 0x7fff00000000ffff, 0x8001ff00ffff0000, 0x000000007fffffff,
+          0xffffffff80000000, 0x00000000ffffffff, 0x7fffffff00000001 },
+        { 0xadeffe0d11223344, 0xeda965213478bcf0, 0x0102030405060708,
+          0x1122334455667788, 0x8877665544332211, 0x0f0e0d0c0b0a0908 },
+        { 0x0000ffff00000000, 0xfff9000000000005, 0xffffffffffffffff,
+          0x0000000100000000, 0x7fffffff7fffffff, 0x8000000080000000 },
+        { 0xa55a0ff0ffff7f80, 0xdc9854102367abef, 0x0000000080000001,
+          0x00000000fffffffe, 0x7fffffffffff0000, 0x123400005678ffff },
+    } },
+    { "PEXT5", 0x70021f88, {
+        { 0x0000000080f8f8f8, 0x000078f880000000, 0x000000007fffffff,
+          0xffffffff80000000, 0x00000000ffffffff, 0x7fffffff00000001 },
+        { 0x0040881000881020, 0x8078b87880e00068, 0x0102030405060708,
+          0x1122334455667788, 0x8877665544332211, 0x0f0e0d0c0b0a0908 },
+        { 0x0000000000000000, 0x0000000080f8f8f8, 0xffffffffffffffff,
+          0x0000000100000000, 0x7fffffff7fffffff, 0x8000000080000000 },
+        { 0x000038f880002000, 0x00b090d000003880, 0x0000000080000001,
+          0x00000000fffffffe, 0x7fffffffffff0000, 0x123400005678ffff },
+    } },
+    { "PPAC5", 0x70021fc8, {
+        { 0x000080000000ffff, 0x0000bc1f00008200, 0x000000007fffffff,
+          0xffffffff80000000, 0x00000000ffffffff, 0x7fffffff00000001 },
+        { 0x0000088400001908, 0x0000d6fd0000ffc1, 0x0102030405060708,
+          0x1122334455667788, 0x8877665544332211, 0x0f0e0d0c0b0a0908 },
+        { 0x0000000000000000, 0x000000000000ffff, 0xffffffffffffffff,
+          0x0000000100000000, 0x7fffffff7fffffff, 0x8000000080000000 },
+        { 0x00007c1f00003e10, 0x0000d16b0000041e, 0x0000000080000001,
+          0x00000000fffffffe, 0x7fffffffffff0000, 0x123400005678ffff },
+    } },
+    { "PABSW", 0x70021868, {
+        { 0x7fffffff00000001, 0x7f80fe017fff8000, 0x000000007fffffff,
+          0xffffffff80000000, 0x00000000ffffffff, 0x7fffffff00000001 },
+        { 0x1111222233334444, 0x2152411135010ff3, 0x0102030405060708,
+          0x1122334455667788, 0x8877665544332211, 0x0f0e0d0c0b0a0908 },
+        { 0x0000000000000000, 0x0000000000000001, 0xffffffffffffffff,
+          0x0000000100000000, 0x7fffffff7fffffff, 0x8000000080000000 },
+        { 0x00ff00ff7f7f8080, 0x5a5aa5a60f0f00f0, 0x0000000080000001,
+          0x00000000fffffffe, 0x7fffffffffff0000, 0x123400005678ffff },
+    } },
+    { "PMINW", 0x702218e8, {
+        { 0x8000000080000000, 0x807f01ff80008000, 0x000000007fffffff,
+          0xffffffff80000000, 0x00000000ffffffff, 0x7fffffff00000001 },
+        { 0x111122229abcdef0, 0xdeadbeef87654321, 0x0102030405060708,
+          0x1122334455667788, 0x8877665544332211, 0x0f0e0d0c0b0a0908 },
+        { 0x8000000000000000, 0xfffffff980000000, 0xffffffffffffffff,
+          0x0000000100000000, 0x7fffffff7fffffff, 0x8000000080000000 },
+        { 0x00ff00ff89abcdef, 0xa5a55a5a0f0f00f0, 0x0000000080000001,
+          0x00000000fffffffe, 0x7fffffffffff0000, 0x123400005678ffff },
+    } },
+    { "PADSBH", 0x70221928, {
+        { 0xffffffff80010001, 0xffff0100ffff0000, 0x000000007fffffff,
+          0xffffffff80000000, 0x00000000ffffffff, 0x7fffffff00000001 },
+        { 0x0123345667899aac, 0xee9a8a985263332e, 0x0102030405060708,
+          0x1122334455667788, 0x8877665544332211, 0x0f0e0d0c0b0a0908 },
+        { 0x8000000000000005, 0xfffffff97fffffff, 0xffffffffffffffff,
+          0x0000000100000000, 0x7fffffff7fffffff, 0x8000000080000000 },
+        { 0x002444680a2c4d6f, 0xa48114f285633300, 0x0000000080000001,
+          0x00000000fffffffe, 0x7fffffffffff0000, 0x123400005678ffff },
+    } },
+    { "PABSH", 0x70021968, {
+        { 0x7fff000000010001, 0x7f8101ff7fff7fff, 0x000000007fffffff,
+          0xffffffff80000000, 0x00000000ffffffff, 0x7fffffff00000001 },
+        { 0x1111222233334444, 0x2153411135020ff3, 0x0102030405060708,
+          0x1122334455667788, 0x8877665544332211, 0x0f0e0d0c0b0a0908 },
+        { 0x0000000000000000, 0x0000000000010001, 0xffffffffffffffff,
+          0x0000000100000000, 0x7fffffff7fffffff, 0x8000000080000000 },
+        { 0x00ff00ff7f7f7f80, 0x5a5b5a5a0f0f00f0, 0x0000000080000001,
+          0x00000000fffffffe, 0x7fffffffffff0000, 0x123400005678ffff },
+    } },
+    { "PMINH", 0x702219e8, {
+        { 0x8000ffff8000ffff, 0x807fff0180008000, 0x000000007fffffff,
+          0xffffffff80000000, 0x00000000ffffffff, 0x7fffffff00000001 },
+        { 0x111122229abcdef0, 0xdeadbeef8765f00d, 0x0102030405060708,
+          0x1122334455667788, 0x8877665544332211, 0x0f0e0d0c0b0a0908 },
+        { 0x8000000000000000, 0xfffffff98000ffff, 0xffffffffffffffff,
+          0x0000000100000000, 0x7fffffff7fffffff, 0x8000000080000000 },
+        { 0x00ff00ff89ab8080, 0xa5a5ba980f0f00f0, 0x0000000080000001,
+          0x00000000fffffffe, 0x7fffffffffff0000, 0x123400005678ffff },
+    } },
+    { "PSUBUW", 0x70221c68, {
+        { 0x0000000000000000, 0x0000000000000000, 0x000000007fffffff,
+          0xffffffff80000000, 0x00000000ffffffff, 0x7fffffff00000001 },
+        { 0x0123345667899aac, 0x0000000000000000, 0x0102030405060708,
+          0x1122334455667788, 0x8877665544332211, 0x0f0e0d0c0b0a0908 },
+        { 0x8000000000000005, 0xfffffff900000000, 0xffffffffffffffff,
+          0x0000000100000000, 0x7fffffff7fffffff, 0x8000000080000000 },
+        { 0x002444680a2c4d6f, 0x5937603e67453120, 0x0000000080000001,
+          0x00000000fffffffe, 0x7fffffffffff0000, 0x123400005678ffff },
+    } },
+    { "PADDUH", 0x70221d28, {
+        { 0xffffffffffffffff, 0xffffffffffffffff, 0x000000007fffffff,
+          0xffffffff80000000, 0x00000000ffffffff, 0x7fffffff00000001 },
+        { 0x2345789acdefffff, 0xee9affffffffffff, 0x0102030405060708,
+          0x1122334455667788, 0x8877665544332211, 0x0f0e0d0c0b0a0908 },
+        { 0x8000000000000005, 0xfffffff9ffffffff, 0xffffffffffffffff,
+          0x0000000100000000, 0x7fffffff7fffffff, 0x8000000080000000 },
+        { 0x02224666ffffffff, 0xffffffff85633300, 0x0000000080000001,
+          0x00000000fffffffe, 0x7fffffffffff0000, 0x123400005678ffff },
+    } },
+    { "PSUBUH", 0x70221d68, {
+        { 0x0000ffff00000000, 0x0000fd0200000000, 0x000000007fffffff,
+          0xffffffff80000000, 0x00000000ffffffff, 0x7fffffff00000001 },
+        { 0x0123345667899aac, 0x00000cba00000000, 0x0102030405060708,
+          0x1122334455667788, 0x8877665544332211, 0x0f0e0d0c0b0a0908 },
+        { 0x8000000000000005, 0xfffffff900000000, 0xffffffffffffffff,
+          0x0000000100000000, 0x7fffffff7fffffff, 0x8000000080000000 },
+        { 0x002444680a2c4d6f, 0x5937603e67453120, 0x0000000080000001,
+          0x00000000fffffffe, 0x7fffffffffff0000, 0x123400005678ffff },
+    } },
+    { "PEXTUH", 0x70221da8, {
+        { 0x7fff800080008000, 0x7f80807fff0101ff, 0x000000007fffffff,
+          0xffffffff80000000, 0x00000000ffffffff, 0x7fffffff00000001 },
+        { 0x8765cafe4321f00d, 0x0feddeadcba9beef, 0x0102030405060708,
+          0x1122334455667788, 0x8877665544332211, 0x0f0e0d0c0b0a0908 },
+        { 0x8000ffff0000ffff, 0xffff0000fff90000, 0xffffffffffffffff,
+          0x0000000100000000, 0x7fffffff7fffffff, 0x8000000080000000 },
+        { 0x76540f0f321000f0, 0xfedca5a5ba985a5a, 0x0000000080000001,
+          0x00000000fffffffe, 0x7fffffffffff0000, 0x123400005678ffff },
+    } },
+    { "PADDUB", 0x70221e28, {
+        { 0xffffffffffffffff, 0xffffffffffffff00, 0x000000007fffffff,
+          0xffffffff80000000, 0x00000000ffffffff, 0x7fffffff00000001 },
+        { 0x2345789acdefffff, 0xedffffffffffff2e, 0x0102030405060708,
+          0x1122334455667788, 0x8877665544332211, 0x0f0e0d0c0b0a0908 },
+        { 0x8000000000000005, 0xfffffff9ffffffff, 0xffffffffffffffff,
+          0x0000000100000000, 0x7fffffff7fffffff, 0x8000000080000000 },
+        { 0x01ff45ffffffffff, 0xfffffff2856332ff, 0x0000000080000001,
+          0x00000000fffffffe, 0x7fffffffffff0000, 0x123400005678ffff },
+    } },
+    { "PSUBUB", 0x70221e68, {
+        { 0x00ffffff00000000, 0x0001fe0000ff0000, 0x000000007fffffff,
+          0xffffffff80000000, 0x00000000ffffffff, 0x7fffffff00000001 },
+        { 0x0123345667899aac, 0x00400d0000000014, 0x0102030405060708,
+          0x1122334455667788, 0x8877665544332211, 0x0f0e0d0c0b0a0908 },
+        { 0x8000000000000005, 0xfffffff900000000, 0xffffffffffffffff,
+          0x0000000100000000, 0x7fffffff7fffffff, 0x8000000080000000 },
+        { 0x010045000a2c4d6f, 0x5937603e67453200, 0x0000000080000001,
+          0x00000000fffffffe, 0x7fffffffffff0000, 0x123400005678ffff },
+    } },
+    { "PEXTUB", 0x70221ea8, {
+        { 0x7f80ff0080800000, 0x7f80807fff0101ff, 0x000000007fffffff,
+          0xffffffff80000000, 0x00000000ffffffff, 0x7fffffff00000001 },
+        { 0x87ca65fe43f0210d, 0x0fdeedadcbbea9ef, 0x0102030405060708,
+          0x1122334455667788, 0x8877665544332211, 0x0f0e0d0c0b0a0908 },
+        { 0x80ff00ff00ff00ff, 0xff00ff00ff00f900, 0xffffffffffffffff,
+          0x0000000100000000, 0x7fffffff7fffffff, 0x8000000080000000 },
+        { 0x760f540f320010f0, 0xfea5dca5ba5a985a, 0x0000000080000001,
+          0x00000000fffffffe, 0x7fffffffffff0000, 0x123400005678ffff },
+    } },
+    { "QFSRV", 0x70221ee8, {
+        { 0xff80008000800000, 0xff80000000807f01, 0x000000007fffffff,
+          0xffffffff80000000, 0x00000000ffffffff, 0x7fffffff00000001 },
+        { 0x9abcdef0deadbeef, 0x8765432112345678, 0x0102030405060708,
+          0x1122334455667788, 0x8877665544332211, 0x0f0e0d0c0b0a0908 },
+        { 0x0000000000000000, 0x00000000ffffffff, 0xffffffffffffffff,
+          0x0000000100000000, 0x7fffffff7fffffff, 0x8000000080000000 },
+        { 0xa5a55a5a0f0f00f0, 0x0123456789abcdef, 0x0000000080000001,
+          0x00000000fffffffe, 0x7fffffffffff0000, 0x123400005678ffff },
+    } },
+    { "PMADDW", 0x70221809, {
+        { 0x800000007fffffff, 0x40008000c0000001, 0xffffffff80000000,
+          0x0000000040008000, 0x000000007fffffff, 0xffffffffc0000001 },
+        { 0xf0c56012c36619d1, 0x6e5f00c07edb61b5, 0xfffffffff0c56012,
+          0x000000006e5f00c0, 0xffffffffc36619d1, 0x000000007edb61b5 },
+        { 0x000000007fffffff, 0x0000000000000000, 0x0000000000000000,
+          0x0000000000000000, 0x000000007fffffff, 0x0000000000000000 },
+        { 0x45114c00776e7780, 0x06f5de4a2457eeff, 0x0000000045114c00,
+          0x0000000006f5de4a, 0x00000000776e7780, 0x000000002457eeff },
+    } },
+    { "PSLLVW", 0x70221889, {
+        { 0xffffffffffffffff, 0xffffffff80008000, 0x000000007fffffff,
+          0xffffffff80000000, 0x00000000ffffffff, 0x7fffffff00000001 },
+        { 0x0000000044440000, 0xffffffff95fde01a, 0x0102030405060708,
+          0x1122334455667788, 0x8877665544332211, 0x0f0e0d0c0b0a0908 },
+        { 0x0000000000000000, 0xffffffffffffffff, 0xffffffffffffffff,
+          0x0000000100000000, 0x7fffffff7fffffff, 0x8000000080000000 },
+        { 0xffffffffc0400000, 0x0000000000f00000, 0x0000000080000001,
+          0x00000000fffffffe, 0x7fffffffffff0000, 0x123400005678ffff },
+    } },
+    { "PSRLVW", 0x702218c9, {
+        { 0xffffffffffffffff, 0xffffffff80008000, 0x000000007fffffff,
+          0xffffffff80000000, 0x00000000ffffffff, 0x7fffffff00000001 },
+        { 0x0000000000003333, 0x00000000657f7806, 0x0102030405060708,
+          0x1122334455667788, 0x8877665544332211, 0x0f0e0d0c0b0a0908 },
+        { 0x0000000000000000, 0xffffffffffffffff, 0xffffffffffffffff,
+          0x0000000100000000, 0x7fffffff7fffffff, 0x8000000080000000 },
+        { 0x000000000000feff, 0x0000000000000f0f, 0x0000000080000001,
+          0x00000000fffffffe, 0x7fffffffffff0000, 0x123400005678ffff },
+    } },
+    { "PMSUBW", 0x70221909, {
+        { 0x7ffffffe7fffffff, 0xbfff800040000001, 0x000000007ffffffe,
+          0xffffffffbfff8000, 0x000000007fffffff, 0x0000000040000001 },
+        { 0x1946adfec5002a51, 0x3c6dee4f9738b05b, 0x000000001946adfe,
+          0x000000003c6dee4f, 0xffffffffc5002a51, 0xffffffff9738b05b },
+        { 0xffffffff7fffffff, 0x0000000000000000, 0xffffffffffffffff,
+          0x0000000000000000, 0x000000007fffffff, 0x0000000000000000 },
+        { 0xbaeeb402888f8880, 0xf90a21b2889a10ff, 0xffffffffbaeeb402,
+          0xfffffffff90a21b2, 0xffffffff888f8880, 0xffffffff889a10ff },
+    } },
+    { "PINTH", 0x70221a89, {
+        { 0x7fffffff8000ffff, 0x7f808000ff010000, 0x000000007fffffff,
+          0xffffffff80000000, 0x00000000ffffffff, 0x7fffffff00000001 },
+        { 0x8765333343214444, 0x0fed1111cba92222, 0x0102030405060708,
+          0x1122334455667788, 0x8877665544332211, 0x0f0e0d0c0b0a0908 },
+        { 0x8000000000000000, 0xffff0000fff90000, 0xffffffffffffffff,
+          0x0000000100000000, 0x7fffffff7fffffff, 0x8000000080000000 },
+        { 0x76547f7f32108080, 0xfedc00ffba9800ff, 0x0000000080000001,
+          0x00000000fffffffe, 0x7fffffffffff0000, 0x123400005678ffff },
+    } },
+    { "PMULTW", 0x70221b09, {
+        { 0x0000000080000000, 0xc0007fffc0000000, 0x0000000000000000,
+          0xffffffffc0007fff, 0xffffffff80000000, 0xffffffffc0000000 },
+        { 0xebbf59097f32f7c0, 0x18f8893873d158ad, 0xffffffffebbf5909,
+          0x0000000018f88938, 0x000000007f32f7c0, 0x0000000073d158ad },
+        { 0x0000000000000000, 0x0000000080000000, 0x0000000000000000,
+          0x0000000000000000, 0x0000000000000000, 0xffffffff80000000 },
+        { 0xc5114bff776f7780, 0x06f5de4ccddeef00, 0xffffffffc5114bff,
+          0x0000000006f5de4c, 0x00000000776f7780, 0xffffffffcddeef00 },
+    } },
+    { "PDIVW", 0x70220349, {
+        { 0x0000000000000000, 0x0000000000000000, 0x0000000000000000,
+          0x0000000000000000, 0xffffffff80000000, 0xffffffffffffffff },
+        { 0x0000000000000000, 0x0000000000000000, 0xffffffffcdf02334,
+          0xfffffffff1676307, 0xffffffffffffffff, 0x0000000000000002 },
+        { 0x0000000000000000, 0x0000000000000000, 0x0000000000000005,
+          0x0000000000000000, 0xffffffffffffffff, 0xffffffff80000000 },
+        { 0x0000000000000000, 0x0000000000000000, 0xffffffff89abcdef,
+          0x000000000ceb2b80, 0x0000000000000000, 0x0000000000000007 },
+    } },
+    { "PMADDH", 0x70221c09, {
+        { 0x7fffffffffffffff, 0x7ffe02ff40000001, 0xc00080007fffffff,
+          0xc07f407f7ffe02ff, 0x00008000ffffffff, 0x40007fff40000001 },
+        { 0x108d72f83b6219d1, 0x62b4084f06db61b5, 0x0238ac78108d72f8,
+          0x0f0f7c6d62b4084f, 0x7436adc93b6219d1, 0x2807154206db61b5 },
+        { 0xffffffff7fffffff, 0x0000000080000000, 0xffffffffffffffff,
+          0x0000000100000000, 0x7fffffff7fffffff, 0x8000800080000000 },
+        { 0x8045219a18ee7780, 0xe781096e56a7eeff, 0x000121dd8045219a,
+          0x00670fcce781096e, 0x451120d418ee7780, 0x1929daec56a7eeff },
+    } },
+    { "PHMADH", 0x70221c49, {
+        { 0xc000800000008000, 0xc07d437f00008000, 0xc0008000c0008000,
+          0xc07f4080c07d437f, 0x0000800000008000, 0xc000800000008000 },
+        { 0x0cbe1564e2ee3f34, 0x0b3ad9f014ca60e3, 0x0136a9740cbe1564,
+          0xfded49290b3ad9f0, 0xebbf4774e2ee3f34, 0x18f9083614ca60e3 },
+        { 0x0000000000000000, 0x0000000000008000, 0x0000000000000000,
+          0x0000000000000000, 0x0000000000000000, 0x0000800000008000 },
+        { 0x00464376de009855, 0xe7e8193c0724c9ec, 0x000121dd00464376,
+          0x00670fcce7e8193c, 0xc51120d5de009855, 0x06f5daec0724c9ec },
+    } },
+    { "PMSUBH", 0x70221d09, {
+        { 0x7fffffffffffffff, 0x8001fd01c0000001, 0x3fff80007fffffff,
+          0x3f80bf7f8001fd01, 0xffff8000ffffffff, 0xbfff7fffc0000001 },
+        { 0xf97e9b184d042a51, 0x4818e6c10f38b05b, 0xffcb5990f97e9b18,
+          0x1334ea1b4818e6c1, 0x9cb81ee14d042a51, 0xf61504d60f38b05b },
+        { 0xffffffff7fffffff, 0x0000000080000000, 0xffffffffffffffff,
+          0x0000000100000000, 0x7fffffff7fffffff, 0x7fff800080000000 },
+        { 0x7fbade68e70f8880, 0x187ef68e564a10ff, 0xfffede237fbade68,
+          0xff98f034187ef68e, 0xbaeedf2ae70f8880, 0x0b3e2514564a10ff },
+    } },
+    { "PHMSBH", 0x70221d49, {
+        { 0xc000800000008000, 0xc0813d8180008000, 0x3fff7fffc0008000,
+          0x3f80bf7fc0813d81, 0xffff7fff00008000, 0x3fff7fff80008000 },
+        { 0xf5af3d84f4904fb4, 0xf09fb8621d27af89, 0xfec9568bf5af3d84,
+          0x0212b6d6f09fb862, 0x1440b88bf4904fb4, 0xe706f7c91d27af89 },
+        { 0x0000000000000000, 0x0000000000008000, 0xffffffff00000000,
+          0xffffffff00000000, 0xffffffff00000000, 0xffff7fff00008000 },
+        { 0xffbc0044ac21a955, 0x18e6065c06c6ebec, 0xfffede22ffbc0044,
+          0xff98f03318e6065c, 0x3aeedf2aac21a955, 0xf90a251306c6ebec },
+    } },
+    { "PEXEH", 0x70021e89, {
+        { 0x8000ffffffff0000, 0x807f8000800001ff, 0x000000007fffffff,
+          0xffffffff80000000, 0x00000000ffffffff, 0x7fffffff00000001 },
+        { 0x1111444433332222, 0xdeadf00dcafebeef, 0x0102030405060708,
+          0x1122334455667788, 0x8877665544332211, 0x0f0e0d0c0b0a0908 },
+        { 0x0000000000000000, 0x0000ffffffff0000, 0xffffffffffffffff,
+          0x0000000100000000, 0x7fffffff7fffffff, 0x8000000080000000 },
+        { 0x00ff80807f7f00ff, 0xa5a500f00f0f5a5a, 0x0000000080000001,
+          0x00000000fffffffe, 0x7fffffffffff0000, 0x123400005678ffff },
+    } },
+    { "PREVH", 0x70021ec9, {
+        { 0xffffffff00008000, 0x8000800001ff807f, 0x000000007fffffff,
+          0xffffffff80000000, 0x00000000ffffffff, 0x7fffffff00000001 },
+        { 0x4444333322221111, 0xf00dcafebeefdead, 0x0102030405060708,
+          0x1122334455667788, 0x8877665544332211, 0x0f0e0d0c0b0a0908 },
+        { 0x0000000000000000, 0xffffffff00000000, 0xffffffffffffffff,
+          0x0000000100000000, 0x7fffffff7fffffff, 0x8000000080000000 },
+        { 0x80807f7f00ff00ff, 0x00f00f0f5a5aa5a5, 0x0000000080000001,
+          0x00000000fffffffe, 0x7fffffffffff0000, 0x123400005678ffff },
+    } },
+    { "PMULTH", 0x70221f09, {
+        { 0x0000000000000000, 0xfffe02ff40000000, 0xc000800000000000,
+          0xc07f4080fffe02ff, 0x0000800000000000, 0xc000800040000000 },
+        { 0x0b876bf0f72ef7c0, 0x0d4d90c7fbd158ad, 0x0136a9740b876bf0,
+          0xfded49290d4d90c7, 0xebbf4774f72ef7c0, 0x18f90836fbd158ad },
+        { 0x0000000000000000, 0x0000000000000000, 0x0000000000000000,
+          0x0000000000000000, 0x0000000000000000, 0x0000800000000000 },
+        { 0x0045219918ef7780, 0xe7810970002eef00, 0x000121dd00452199,
+          0x00670fcce7810970, 0xc51120d518ef7780, 0x06f5daec002eef00 },
+    } },
+    { "PDIVBW", 0x70220749, {
+        { 0x0000000000000000, 0x0000000000000000, 0x0000000000000000,
+          0x0000000000000000, 0x8000000180000000, 0x807f00ff80008000 },
+        { 0x0000000000000000, 0x0000000000000000, 0x00002468fffff124,
+          0x000041fdfffffdb9, 0x00004444fffe8443, 0x00003bbbfffe3bba },
+        { 0x0000000000000000, 0x0000000000000000, 0x8000000000000005,
+          0xfffffff980000000, 0x00000001ffffffff, 0x0000000100000001 },
+        { 0x0000000000000000, 0x0000000000000000, 0x00006967ffff836f,
+          0xffff969800007c90, 0xfffffdb80000ed95, 0x00000248ffff126b },
+    } },
+    { "PEXEW", 0x70021f89, {
+        { 0x8000000080008000, 0x807f01ffffffffff, 0x000000007fffffff,
+          0xffffffff80000000, 0x00000000ffffffff, 0x7fffffff00000001 },
+        { 0x11112222cafef00d, 0xdeadbeef33334444, 0x0102030405060708,
+          0x1122334455667788, 0x8877665544332211, 0x0f0e0d0c0b0a0908 },
+        { 0x00000000ffffffff, 0x0000000000000000, 0xffffffffffffffff,
+          0x0000000100000000, 0x7fffffff7fffffff, 0x8000000080000000 },
+        { 0x00ff00ff0f0f00f0, 0xa5a55a5a7f7f8080, 0x0000000080000001,
+          0x00000000fffffffe, 0x7fffffffffff0000, 0x123400005678ffff },
+    } },
+    { "PMADDUW", 0x70221829, {
+        { 0xffffffff7fffffff, 0xbfffffffc0000001, 0xffffffffffffffff,
+          0xffffffffbfffffff, 0x000000007fffffff, 0xffffffffc0000001 },
+        { 0x23f8a455c36619d1, 0xc0c333ee7edb61b5, 0x0000000023f8a455,
+          0xffffffffc0c333ee, 0xffffffffc36619d1, 0x000000007edb61b5 },
+        { 0xffffffff7fffffff, 0x8000000000000000, 0xffffffffffffffff,
+          0xffffffff80000000, 0x000000007fffffff, 0x0000000000000000 },
+        { 0xc490cc81776e7780, 0x06f5de4b2457eeff, 0xffffffffc490cc81,
+          0x0000000006f5de4b, 0x00000000776e7780, 0x000000002457eeff },
+    } },
+    { "PSRAVW", 0x702218e9, {
+        { 0xffffffffffffffff, 0xffffffff80008000, 0x000000007fffffff,
+          0xffffffff80000000, 0x00000000ffffffff, 0x7fffffff00000001 },
+        { 0x0000000000003333, 0xffffffffe57f7806, 0x0102030405060708,
+          0x1122334455667788, 0x8877665544332211, 0x0f0e0d0c0b0a0908 },
+        { 0x0000000000000000, 0xffffffffffffffff, 0xffffffffffffffff,
+          0x0000000100000000, 0x7fffffff7fffffff, 0x8000000080000000 },
+        { 0x000000000000feff, 0x0000000000000f0f, 0x0000000080000001,
+          0x00000000fffffffe, 0x7fffffffffff0000, 0x123400005678ffff },
+    } },
+    { "PINTEH", 0x70221aa9, {
+        { 0xffff00000000ffff, 0xff0101ff80008000, 0x000000007fffffff,
+          0xffffffff80000000, 0x00000000ffffffff, 0x7fffffff00000001 },
+        { 0x56782222def04444, 0xcba9beef4321f00d, 0x0102030405060708,
+          0x1122334455667788, 0x8877665544332211, 0x0f0e0d0c0b0a0908 },
+        { 0x0000000000050000, 0xfff900000000ffff, 0xffffffffffffffff,
+          0x0000000100000000, 0x7fffffff7fffffff, 0x8000000080000000 },
+        { 0x456700ffcdef8080, 0xba985a5a321000f0, 0x0000000080000001,
+          0x00000000fffffffe, 0x7fffffffffff0000, 0x123400005678ffff },
+    } },
+    { "PMULTUW", 0x70221b29, {
+        { 0x7fffffff80000000, 0x3fffffffc0000000, 0x000000007fffffff,
+          0x000000003fffffff, 0xffffffff80000000, 0xffffffffc0000000 },
+        { 0x1ef29d4d7f32f7c0, 0x6b5cbc6673d158ad, 0x000000001ef29d4d,
+          0x000000006b5cbc66, 0x000000007f32f7c0, 0x0000000073d158ad },
+        { 0x0000000000000000, 0x7fffffff80000000, 0x0000000000000000,
+          0x000000007fffffff, 0x0000000000000000, 0xffffffff80000000 },
+        { 0x4490cc7f776f7780, 0x06f5de4ccddeef00, 0x000000004490cc7f,
+          0x0000000006f5de4c, 0x00000000776f7780, 0xffffffffcddeef00 },
+    } },
+    { "PDIVUW", 0x70220369, {
+        { 0x0000000000000000, 0x0000000000000000, 0xffffffff80000000,
+          0x000000007fff8000, 0x0000000000000000, 0x0000000000000000 },
+        { 0x0000000000000000, 0x0000000000000000, 0x0000000001231224,
+          0xffffffff87654321, 0x0000000000000003, 0x0000000000000000 },
+        { 0x0000000000000000, 0x0000000000000000, 0x0000000000000005,
+          0xffffffff80000000, 0xffffffffffffffff, 0x0000000000000000 },
+        { 0x0000000000000000, 0x0000000000000000, 0x000000000a2c4d6f,
+          0x000000000ceb2b80, 0x0000000000000001, 0x0000000000000007 },
+    } },
+    { "PEXCH", 0x70021ea9, {
+        { 0x8000ffff0000ffff, 0x807f800001ff8000, 0x000000007fffffff,
+          0xffffffff80000000, 0x00000000ffffffff, 0x7fffffff00000001 },
+        { 0x1111333322224444, 0xdeadcafebeeff00d, 0x0102030405060708,
+          0x1122334455667788, 0x8877665544332211, 0x0f0e0d0c0b0a0908 },
+        { 0x0000000000000000, 0x0000ffff0000ffff, 0xffffffffffffffff,
+          0x0000000100000000, 0x7fffffff7fffffff, 0x8000000080000000 },
+        { 0x00ff7f7f00ff8080, 0xa5a50f0f5a5a00f0, 0x0000000080000001,
+          0x00000000fffffffe, 0x7fffffffffff0000, 0x123400005678ffff },
+    } },
+    { "PEXCW", 0x70021fa9, {
+        { 0x80008000ffffffff, 0x807f01ff80000000, 0x000000007fffffff,
+          0xffffffff80000000, 0x00000000ffffffff, 0x7fffffff00000001 },
+        { 0xcafef00d33334444, 0xdeadbeef11112222, 0x0102030405060708,
+          0x1122334455667788, 0x8877665544332211, 0x0f0e0d0c0b0a0908 },
+        { 0xffffffff00000000, 0x0000000000000000, 0xffffffffffffffff,
+          0x0000000100000000, 0x7fffffff7fffffff, 0x8000000080000000 },
+        { 0x0f0f00f07f7f8080, 0xa5a55a5a00ff00ff, 0x0000000080000001,
+          0x00000000fffffffe, 0x7fffffffffff0000, 0x123400005678ffff },
+    } },
+    { "PMADDW.rd0", 0x70220009, {
+        { 0x0000000000000000, 0x0000000000000000, 0xffffffff80000000,
+          0x0000000040008000, 0x000000007fffffff, 0xffffffffc0000001 },
+        { 0x0000000000000000, 0x0000000000000000, 0xfffffffff0c56012,
+          0x000000006e5f00c0, 0xffffffffc36619d1, 0x000000007edb61b5 },
+        { 0x0000000000000000, 0x0000000000000000, 0x0000000000000000,
+          0x0000000000000000, 0x000000007fffffff, 0x0000000000000000 },
+        { 0x0000000000000000, 0x0000000000000000, 0x0000000045114c00,
+          0x0000000006f5de4a, 0x00000000776e7780, 0x000000002457eeff },
+    } },
+    { "PMULTH.rd0", 0x70220709, {
+        { 0x0000000000000000, 0x0000000000000000, 0xc000800000000000,
+          0xc07f4080fffe02ff, 0x0000800000000000, 0xc000800040000000 },
+        { 0x0000000000000000, 0x0000000000000000, 0x0136a9740b876bf0,
+          0xfded49290d4d90c7, 0xebbf4774f72ef7c0, 0x18f90836fbd158ad },
+        { 0x0000000000000000, 0x0000000000000000, 0x0000000000000000,
+          0x0000000000000000, 0x0000000000000000, 0x0000800000000000 },
+        { 0x0000000000000000, 0x0000000000000000, 0x000121dd00452199,
+          0x00670fcce7810970, 0xc51120d518ef7780, 0x06f5daec002eef00 },
+    } },
+    { "PMULTH.rs", 0x70220f09, {
+        { 0x0000000000000000, 0xfffe02ff40000000, 0xc000800000000000,
+          0xc07f4080fffe02ff, 0x0000800000000000, 0xc000800040000000 },
+        { 0x0b876bf0f72ef7c0, 0x0d4d90c7fbd158ad, 0x0136a9740b876bf0,
+          0xfded49290d4d90c7, 0xebbf4774f72ef7c0, 0x18f90836fbd158ad },
+        { 0x0000000000000000, 0x0000000000000000, 0x0000000000000000,
+          0x0000000000000000, 0x0000000000000000, 0x0000800000000000 },
+        { 0x0045219918ef7780, 0xe7810970002eef00, 0x000121dd00452199,
+          0x00670fcce7810970, 0xc51120d518ef7780, 0x06f5daec002eef00 },
+    } },
+    { "PPACB.rs", 0x70220ec8, {
+        { 0x7fff00000000ffff, 0x8001ff00ffff0000, 0x000000007fffffff,
+          0xffffffff80000000, 0x00000000ffffffff, 0x7fffffff00000001 },
+        { 0xadeffe0d11223344, 0xeda965213478bcf0, 0x0102030405060708,
+          0x1122334455667788, 0x8877665544332211, 0x0f0e0d0c0b0a0908 },
+        { 0x0000ffff00000000, 0xfff9000000000005, 0xffffffffffffffff,
+          0x0000000100000000, 0x7fffffff7fffffff, 0x8000000080000000 },
+        { 0xa55a0ff0ffff7f80, 0xdc9854102367abef, 0x0000000080000001,
+          0x00000000fffffffe, 0x7fffffffffff0000, 0x123400005678ffff },
+    } },
+    { "PEXCW.rt", 0x700217a9, {
+        { 0x80008000ffffffff, 0x807f01ff80000000, 0x000000007fffffff,
+          0xffffffff80000000, 0x00000000ffffffff, 0x7fffffff00000001 },
+        { 0xcafef00d33334444, 0xdeadbeef11112222, 0x0102030405060708,
+          0x1122334455667788, 0x8877665544332211, 0x0f0e0d0c0b0a0908 },
+        { 0xffffffff00000000, 0x0000000000000000, 0xffffffffffffffff,
+          0x0000000100000000, 0x7fffffff7fffffff, 0x8000000080000000 },
+        { 0x0f0f00f07f7f8080, 0xa5a55a5a00ff00ff, 0x0000000080000001,
+          0x00000000fffffffe, 0x7fffffffffff0000, 0x123400005678ffff },
+    } },
+    { "QFSRV.rt", 0x702216e8, {
+        { 0xff80008000800000, 0xff80000000807f01, 0x000000007fffffff,
+          0xffffffff80000000, 0x00000000ffffffff, 0x7fffffff00000001 },
+        { 0x9abcdef0deadbeef, 0x8765432112345678, 0x0102030405060708,
+          0x1122334455667788, 0x8877665544332211, 0x0f0e0d0c0b0a0908 },
+        { 0x0000000000000000, 0x00000000ffffffff, 0xffffffffffffffff,
+          0x0000000100000000, 0x7fffffff7fffffff, 0x8000000080000000 },
+        { 0xa5a55a5a0f0f00f0, 0x0123456789abcdef, 0x0000000080000001,
+          0x00000000fffffffe, 0x7fffffffffff0000, 0x123400005678ffff },
+    } },
+    { "PSRAH.rt", 0x700210f7, {
+        { 0xf0000000ffffffff, 0xf00f003ff000f000, 0x000000007fffffff,
+          0xffffffff80000000, 0x00000000ffffffff, 0x7fffffff00000001 },
+        { 0x0222044406660888, 0xfbd5f7ddf95ffe01, 0x0102030405060708,
+          0x1122334455667788, 0x8877665544332211, 0x0f0e0d0c0b0a0908 },
+        { 0x0000000000000000, 0x00000000ffffffff, 0xffffffffffffffff,
+          0x0000000100000000, 0x7fffffff7fffffff, 0x8000000080000000 },
+        { 0x001f001f0feff010, 0xf4b40b4b01e1001e, 0x0000000080000001,
+          0x00000000fffffffe, 0x7fffffffffff0000, 0x123400005678ffff },
+    } },
+};
+
+/* The rd, HI and LO of each case of mmi_ops go here, 48 bytes each. */
+#define MMI_OUT         0x00300000
+
+/* Reserved encodings of the instructions in mmi_ops */
+static const uint32_t mmi_reserved[] = {
+    0x70001970, /* pmfhl v1, format 5 */
+    0x70201830, /* pmfhl v1 with rs 1 */
+    0x70201831, /* pmthl at with rd 3 */
+    0x70221974, /* psllh v1, v0, 5 with rs 1 */
+    0x70221868, /* pabsw v1, v0 with rs 1 */
+    0x70221b49, /* pdivw at, v0 with rd 3 */
+    0x70221f49, /* pdivbw at, v0 with rd 3 */
+    0x70221fa9, /* pexcw v1, v0 with rs 1 */
+};
+
+static void mmi_li(GArray *code, int reg, uint32_t val)
+{
+    uint32_t insn[] = {
+        0x3c000000 | reg << 16 | val >> 16,              /* lui */
+        0x34000000 | reg << 21 | reg << 16 | (val & 0xffff),  /* ori */
+    };
+
+    g_array_append_vals(code, insn, ARRAY_SIZE(insn));
+}
+
+/*
+ * Per case load rs ($1), rt ($2), HI, LO and SA from the input set at s7,
+ * clear $3, run the instruction and store rd, HI and LO at a1.  Then run
+ * the reserved encodings, and append the input sets.
+ */
+static GArray *mmi_ops_code(void)
+{
+    static const uint32_t head[] = {
+        0x3c10a020, /* lui s0, 0xa020 */
+        0x34140000, /* ori s4, zero, 0 */
+        0x26150100, /* addiu s5, s0, 0x100 */
+        0x3c081000, /* lui t0, 0x1000 */
+        0x40886000, /* mtc0 t0, Status */
+        0x0000040f, /* sync.p */
+    };
+    static const uint32_t tail[] = {
+        0x34080001, /* ori t0, zero, 1 */
+        0xae08007c, /* sw t0, 0x7c(s0) */
+        0x1000ffff, /* b . */
+        0x00000000, /* nop */
+    };
+    GArray *code = g_array_new(false, false, sizeof(uint32_t));
+    uint32_t sets;
+    size_t data;
+
+    g_array_append_vals(code, head, ARRAY_SIZE(head));
+    mmi_li(code, 5, 0xa0000000 | MMI_OUT);
+    data = code->len;
+    mmi_li(code, 23, 0);
+    for (int i = 0; i < ARRAY_SIZE(mmi_ops); i++) {
+        for (int k = 0; k < ARRAY_SIZE(mmi_sets); k++) {
+            uint32_t b = k * 80, insn = mmi_ops[i].insn;
+            uint32_t run[] = {
+                0x7ae10000 | b,         /* lq at, b(s7) */
+                0x7ae20000 | (b + 16),  /* lq v0, b + 16(s7) */
+                0x7ae80000 | (b + 32),  /* lq t0, b + 32(s7) */
+                0x71000229,             /* pmthi t0 */
+                0x7ae80000 | (b + 48),  /* lq t0, b + 48(s7) */
+                0x71000269,             /* pmtlo t0 */
+                0xdee80000 | (b + 64),  /* ld t0, b + 64(s7) */
+                0x01000029,             /* mtsa t0 */
+                0x70001ca9,             /* por v1, zero, zero */
+                insn,
+                0x7ca00000 | (insn & 0xf800) << 5, /* sq rd, 0(a1) */
+                0x70004209,             /* pmfhi t0 */
+                0x7ca80010,             /* sq t0, 16(a1) */
+                0x70004249,             /* pmflo t0 */
+                0x7ca80020,             /* sq t0, 32(a1) */
+                0x64a50030,             /* daddiu a1, a1, 48 */
+            };
+
+            g_array_append_vals(code, run, ARRAY_SIZE(run));
+        }
+    }
+    g_array_append_vals(code, mmi_reserved, ARRAY_SIZE(mmi_reserved));
+    g_array_append_vals(code, tail, ARRAY_SIZE(tail));
+    while (code->len % 4) {
+        g_array_append_val(code, (uint32_t) { 0 });
+    }
+
+    sets = KSEG0_KERNEL + code->len * 4;
+    g_array_index(code, uint32_t, data) |= sets >> 16;
+    g_array_index(code, uint32_t, data + 1) |= sets & 0xffff;
+    for (int k = 0; k < ARRAY_SIZE(mmi_sets); k++) {
+        for (int j = 0; j < 10; j++) {
+            uint64_t v = j < 9 ? mmi_sets[k][j] : 0;
+            uint32_t w[] = { v, v >> 32 };
+
+            g_array_append_vals(code, w, ARRAY_SIZE(w));
+        }
+    }
+    return code;
+}
+
+static void test_mmi_ops(void)
+{
+    g_autoptr(GArray) code = mmi_ops_code();
+    const uint32_t *c = (const uint32_t *)code->data;
+    QTestState *qts = r5900_run(c, code->len, MMI_DONE);
+    size_t ri = code_index(c, code->len, mmi_reserved[0]);
+    uint64_t out = MMI_OUT;
+    int i;
+
+    for (i = 0; i < ARRAY_SIZE(mmi_ops); i++) {
+        for (int k = 0; k < ARRAY_SIZE(mmi_sets); k++) {
+            g_test_message("%s, set %d", mmi_ops[i].name, k);
+            for (int j = 0; j < 6; j++) {
+                g_assert_cmphex(qtest_readq(qts, out + j * 8), ==,
+                                mmi_ops[i].want[k][j]);
+            }
+            out += 48;
+        }
+    }
+    for (i = 0; i < ARRAY_SIZE(mmi_reserved); i++) {
+        assert_fault(qts, MMI_FAULTS, i, KSEG0_KERNEL, ri + i, CAUSE_RI);
+    }
+    g_assert_cmphex(qtest_readl(qts, MMI_FAULTS + i * 8), ==, 0);
+    qtest_quit(qts);
+}
+
+
+/* Stateful migration round-trip across PS2 EE and IOP devices. */
+static void test_migrate(void)
+{
+    g_autofree char *dir = g_dir_make_tmp("ps2-mig-state-XXXXXX", NULL);
+    g_autofree char *mig = g_build_filename(dir, "state", NULL);
+    g_autofree char *bios = make_bios(true, BIOS_TEST_SIZE);
+    g_autofree char *uri = g_strdup_printf("exec:cat > %s", mig);
+    g_autofree char *in_uri = g_strdup_printf("exec:cat %s", mig);
+    g_autofree char *in_args = g_strdup_printf("-incoming '%s'", in_uri);
+    QTestState *src, *dst;
+
+    src = qtest_initf("-M ps2 -bios %s", bios);
+
+    /* EE INTC mask */
+    qtest_writel(src, EE_INTC_MASK, 0x000002a5);
+    /* EE Timer 0 COMP and HOLD */
+    qtest_writel(src, EE_TIMER_BASE + EE_TIMER_COMP, 0x4321);
+    qtest_writel(src, EE_TIMER_BASE + EE_TIMER_HOLD, 0x1357);
+    /* EE MCH sdevid == 1 (first RDRAM device acked via SRD on INIT) */
+    g_assert_cmphex(mch_read(src, MCH_RICM(MCH_SA_INIT, MCH_SOP_SRD, 0)),
+                    ==, MCH_INIT_ACK);
+    /* DVE register state */
+    dve_writew(src, 0x04, 0x2468);
+    /* GS half-qword buffered in GIF FIFO (qw_len == 8) */
+    qtest_writeq(src, GIF_FIFO, 0x0000000000008001ULL);
+    /* IOP INTC mask */
+    qtest_writel(src, EE_IOP_INTC + IOP_INTC_MASK, 0x00050019);
+    /* IOP DMA DPCR and channel 0 MADR/BCR */
+    qtest_writel(src, EE_IOP_DMA1 + IOP_DMA_DPCR, 0x08888888);
+    qtest_writel(src, EE_IOP_DMA1 + IOP_DMA_MADR, 0x00012340);
+    qtest_writel(src, EE_IOP_DMA1 + IOP_DMA_BCR, 0x00040010);
+    /* SIF MSCOM and MSFLAG (EE-writable registers) */
+    qtest_writel(src, EE_SIF_MSCOM, 0x11223344);
+    qtest_writel(src, EE_SIF_MSFLAG, 0x00010002);
+    /* IOP Root Counter 3 target */
+    qtest_writel(src, rcnt_reg(3, RCNT_TARGET), 0x00123456);
+    /* SIO2 SEND3[0] and FIFO_TX */
+    qtest_writel(src, SIO2_SEND3(0), SIO2_CMD(3, 1));
+    qtest_writel(src, SIO2_FIFO_TX, 0xdeadbeef);
+    /* SPU2 TSA and Sound RAM word */
+    spu2_set_addr(src, 0, SPU2_TSA, 0x2000);
+    spu2_write(src, 0, SPU2_DATA, 0xabcd);
+    /* DEV9 SPEED interrupt mask */
+    qtest_writew(src, EE_SPEED_BASE + SPEED_INTR_MASK, 0x0001);
+
+    qtest_qmp_assert_success(src, "{ 'execute': 'migrate', "
+                             "'arguments': { 'uri': %s } }", uri);
+    wait_migrate_done(src);
+    qtest_quit(src);
+
+    dst = qtest_initf("-M ps2 -bios %s %s", bios, in_args);
+    wait_migrate_done(dst);
+
+    g_assert_cmphex(qtest_readl(dst, EE_INTC_MASK), ==, 0x000002a5);
+    g_assert_cmphex(qtest_readl(dst, EE_TIMER_BASE + EE_TIMER_COMP), ==,
+                    0x4321);
+    g_assert_cmphex(qtest_readl(dst, EE_TIMER_BASE + EE_TIMER_HOLD), ==,
+                    0x1357);
+    /* MCH ricm and sdevid == 1 survived: second DRD returns ACK, third 0. */
+    g_assert_cmphex(qtest_readl(dst, EE_MCH_DRD), ==, MCH_INIT_ACK);
+    g_assert_cmphex(qtest_readl(dst, EE_MCH_DRD), ==, 0);
+    g_assert_cmphex(dve_readw(dst, 0x04), ==, 0x2468);
+    /* Complete the half-qword GIFtag (A+D NLOOP=1 EOP=1 -> FINISH event). */
+    qtest_writeq(dst, GIF_FIFO + 8, 0x000000000000000eULL);
+    qtest_writeq(dst, GIF_FIFO, 0);
+    qtest_writeq(dst, GIF_FIFO + 8, 0x61);
+    g_assert_cmphex(qtest_readq(dst, GS_CSR) & 2, ==, 2);
+    g_assert_cmphex(qtest_readl(dst, EE_IOP_INTC + IOP_INTC_MASK), ==,
+                    0x00050019);
+    g_assert_cmphex(qtest_readl(dst, EE_IOP_DMA1 + IOP_DMA_DPCR), ==,
+                    0x08888888);
+    g_assert_cmphex(qtest_readl(dst, EE_IOP_DMA1 + IOP_DMA_MADR), ==,
+                    0x00012340);
+    g_assert_cmphex(qtest_readl(dst, EE_IOP_DMA1 + IOP_DMA_BCR), ==,
+                    0x00040010);
+    g_assert_cmphex(qtest_readl(dst, EE_SIF_MSCOM), ==, 0x11223344);
+    g_assert_cmphex(qtest_readl(dst, EE_SIF_MSFLAG), ==, 0x00010002);
+    g_assert_cmphex(qtest_readl(dst, rcnt_reg(3, RCNT_TARGET)), ==,
+                    0x00123456);
+    g_assert_cmphex(qtest_readl(dst, SIO2_SEND3(0)), ==, SIO2_CMD(3, 1));
+    g_assert_cmphex(qtest_readl(dst, SIO2_FIFO_TX), ==, 0xdeadbeef);
+    g_assert_cmphex(spu2_addr(dst, 0, SPU2_TSA), ==, 0x2001);
+    g_assert_cmphex(qtest_readw(dst, EE_SPEED_BASE + SPEED_INTR_MASK), ==,
+                    0x0001);
+
+    qtest_quit(dst);
+    unlink(mig);
+    rmdir(dir);
+}
+
 int main(int argc, char **argv)
 {
     g_test_init(&argc, &argv, NULL);
@@ -4505,14 +7676,24 @@ int main(int argc, char **argv)
     qtest_add_func("ps2/sif-ee", test_sif_ee);
     qtest_add_func("ps2/iop-dma", test_iop_dma);
     qtest_add_func("ps2/sif-dma", test_sif_dma);
+    qtest_add_func("ps2/dmac/spr", test_dmac_spr);
     if (qtest_has_accel("tcg")) {
+        qtest_add_func("ps2/scratchpad", test_scratchpad);
         qtest_add_func("ps2/cop2", test_cop2);
+        qtest_add_func("ps2/fpu", test_fpu);
+        qtest_add_func("ps2/cop0", test_cop0);
+        qtest_add_func("ps2/r5900-addr", test_r5900_addr);
+        qtest_add_func("ps2/mmi", test_mmi);
+        qtest_add_func("ps2/mmi/ops", test_mmi_ops);
         qtest_add_func("ps2/prid-split", test_prid_split);
         qtest_add_func("ps2/boot/elf", test_boot_elf);
         qtest_add_func("ps2/boot/lite-bios-wait", test_lite_bios_wait);
+        qtest_add_func("ps2/lite-bios/sif", test_lite_bios_sif);
+        qtest_add_func("ps2/lite-bios/irx", test_lite_bios_irx);
         qtest_add_func("ps2/sif-iop", test_sif_iop);
     }
     qtest_add_func("ps2/gs/migrate-idle", test_gs_migrate_idle);
+    qtest_add_func("ps2/migrate", test_migrate);
 #ifdef CONFIG_PIXMAN
     qtest_add_func("ps2/gs/field", test_gs_field);
     qtest_add_func("ps2/gs/raster", test_gs_raster);
