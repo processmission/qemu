@@ -41,6 +41,21 @@
 #define EE_SIO_RXFIFO   (EE_SIO_BASE + 0xc0)
 #define EE_SIO_FCR_RFRST 0x02
 
+#define EE_MCH_RICM     0x1000f430
+#define EE_MCH_DRD      0x1000f440
+
+/* An MCH serial command: RDRAM register, operation and device */
+#define MCH_RICM(sa, sop, sdev) ((sa) << 16 | (sop) << 6 | (sdev))
+#define MCH_RICM_BUSY   0x80000000
+#define MCH_DRD_SRP     (1 << 7)
+#define MCH_SA_INIT     0x21
+#define MCH_SA_CNFGA    0x23
+#define MCH_SA_CNFGB    0x24
+#define MCH_SA_DEVID    0x40
+#define MCH_SOP_SRD     0
+#define MCH_SOP_INIT    1
+#define MCH_INIT_ACK    0x1f
+
 #define ROM0_BASE       0x1fc00000
 #define ROM1_BASE       0x1e000000
 #define ROM2_BASE       0x1e400000
@@ -193,6 +208,7 @@ static const char *const ps2_mtree[] = {
     "000000001000e000-000000001000efff (prio -1000, i/o): ps2.dmac-ctrl",
     "000000001000f000-000000001000f01f (prio 0, i/o): ps2-intc",
     "000000001000f100-000000001000f1ff (prio 0, i/o): ps2-sio",
+    "000000001000f430-000000001000f44f (prio 0, i/o): ps2-mch",
     "000000001000f000-000000001000ffff (prio -1000, i/o): ps2.ee-sysregs",
     "000000001a000000-000000001a00ffff (prio -1000, i/o): ps2.dve",
     "000000001e000000-000000001e3fffff (prio 0, rom): ps2.rom1",
@@ -380,6 +396,81 @@ static void test_sio(void)
     qtest_quit(qts);
 }
 
+static uint32_t mch_read(QTestState *qts, uint32_t ricm)
+{
+    qtest_writel(qts, EE_MCH_RICM, ricm);
+    return qtest_readl(qts, EE_MCH_DRD);
+}
+
+static void mch_assert_init_acks(QTestState *qts)
+{
+    uint32_t ricm = MCH_RICM(MCH_SA_INIT, MCH_SOP_SRD, 0);
+
+    /* Both RDRAM devices answer INIT once, then nothing answers. */
+    g_assert_cmphex(mch_read(qts, ricm), ==, MCH_INIT_ACK);
+    g_assert_cmphex(qtest_readl(qts, EE_MCH_DRD), ==, MCH_INIT_ACK);
+    g_assert_cmphex(qtest_readl(qts, EE_MCH_DRD), ==, 0);
+    g_assert_cmphex(qtest_readl(qts, EE_MCH_DRD), ==, 0);
+}
+
+static void test_mch(void)
+{
+    QTestState *qts = ps2_start();
+    uint32_t init = MCH_RICM(MCH_SA_INIT, MCH_SOP_INIT, 0);
+
+    mch_assert_init_acks(qts);
+    /* Only the INIT operation restarts the count, not a read of INIT. */
+    g_assert_cmphex(mch_read(qts, MCH_RICM(MCH_SA_INIT, MCH_SOP_SRD, 0)), ==,
+                    0);
+
+    /* INIT restarts the count only while the SIO repeater bit is clear. */
+    qtest_writel(qts, EE_MCH_DRD, MCH_DRD_SRP);
+    qtest_writel(qts, EE_MCH_RICM, init);
+    g_assert_cmphex(mch_read(qts, MCH_RICM(MCH_SA_INIT, MCH_SOP_SRD, 0)), ==,
+                    0);
+    qtest_writel(qts, EE_MCH_DRD, 0x85f);
+    qtest_writel(qts, EE_MCH_RICM, init | MCH_RICM_BUSY);
+    mch_assert_init_acks(qts);
+
+    /* RICM reads 0; the command still selects what DRD returns. */
+    qtest_writel(qts, EE_MCH_RICM, init);
+    qtest_writel(qts, EE_MCH_RICM, 0xb021f01f);
+    g_assert_cmphex(qtest_readl(qts, EE_MCH_RICM), ==, 0);
+    g_assert_cmphex(qtest_readl(qts, EE_MCH_DRD), ==, MCH_INIT_ACK);
+
+    /* Narrow accesses and the holes between the registers do nothing. */
+    g_assert_cmphex(qtest_readw(qts, EE_MCH_DRD), ==, 0);
+    g_assert_cmphex(qtest_readl(qts, EE_MCH_RICM + 4), ==, 0);
+    g_assert_cmphex(qtest_readl(qts, EE_MCH_DRD + 4), ==, 0);
+    g_assert_cmphex(qtest_readl(qts, EE_MCH_DRD), ==, MCH_INIT_ACK);
+    g_assert_cmphex(qtest_readl(qts, EE_MCH_DRD), ==, 0);
+
+    g_assert_cmphex(mch_read(qts, MCH_RICM(MCH_SA_CNFGA, MCH_SOP_SRD, 0)), ==,
+                    0x0d0d);
+    g_assert_cmphex(mch_read(qts, MCH_RICM(MCH_SA_CNFGB, MCH_SOP_SRD, 0)), ==,
+                    0x0090);
+    g_assert_cmphex(mch_read(qts, MCH_RICM_BUSY |
+                             MCH_RICM(MCH_SA_DEVID, MCH_SOP_SRD, 0x15)), ==,
+                    0x15);
+    g_assert_cmphex(mch_read(qts,
+                             MCH_RICM(MCH_SA_DEVID, MCH_SOP_SRD, 0x3f)), ==,
+                    0x1f);
+
+    /* Other operations and other RDRAM registers read 0. */
+    g_assert_cmphex(mch_read(qts, MCH_RICM(MCH_SA_CNFGA, MCH_SOP_INIT, 0)), ==,
+                    0);
+    g_assert_cmphex(mch_read(qts, MCH_RICM(MCH_SA_DEVID, 2, 0x15)), ==, 0);
+    g_assert_cmphex(mch_read(qts, MCH_RICM(0x22, MCH_SOP_SRD, 0)), ==, 0);
+
+    /* Reset clears the count and DRD. */
+    qtest_writel(qts, EE_MCH_DRD, MCH_DRD_SRP);
+    qtest_system_reset(qts);
+    mch_assert_init_acks(qts);
+    qtest_writel(qts, EE_MCH_RICM, init);
+    mch_assert_init_acks(qts);
+    qtest_quit(qts);
+}
+
 static void test_boot_bios(gconstpointer data)
 {
     size_t size = GPOINTER_TO_SIZE(data);
@@ -497,6 +588,7 @@ int main(int argc, char **argv)
     qtest_add_func("ps2/intc", test_intc);
     qtest_add_func("ps2/irq", test_irq);
     qtest_add_func("ps2/sio", test_sio);
+    qtest_add_func("ps2/mch", test_mch);
     qtest_add_data_func("ps2/boot/bios", GSIZE_TO_POINTER(BIOS_TEST_SIZE),
                         test_boot_bios);
     qtest_add_data_func("ps2/boot/bios-large", GSIZE_TO_POINTER(ROM_SIZE + 1),

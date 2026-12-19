@@ -33,6 +33,7 @@ struct PS2EEState {
     PS2INTCState intc;
     PS2TimerState timer;
     PS2SIOState sio;
+    DeviceState *mch;
 
     char *cpu_type;
     MemoryRegion *memory;

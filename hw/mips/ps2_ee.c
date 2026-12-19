@@ -15,12 +15,14 @@
 #include "hw/core/qdev-properties.h"
 #include "hw/mips/mips.h"
 #include "hw/mips/ps2_ee.h"
+#include "hw/misc/ps2_mch.h"
 #include "hw/misc/unimp.h"
 #include "system/reset.h"
 
 #define PS2_EE_TIMER_BASE       0x10000000
 #define PS2_EE_INTC_BASE        0x1000f000
 #define PS2_EE_SIO_BASE         0x1000f100
+#define PS2_EE_MCH_BASE         0x1000f430
 
 #define PS2_EE_UNIMPLEMENTED(name, base, size) \
     { "unimpl-" name, "ps2." name, base, size, -1000 }
@@ -117,6 +119,14 @@ static void ps2_ee_realize(DeviceState *dev, Error **errp)
         return;
     }
     ps2_ee_map(s, sbd, 0, PS2_EE_SIO_BASE);
+
+    s->mch = qdev_new(TYPE_PS2_MCH);
+    object_property_add_child(OBJECT(s), "mch", OBJECT(s->mch));
+    sbd = SYS_BUS_DEVICE(s->mch);
+    if (!sysbus_realize_and_unref(sbd, errp)) {
+        return;
+    }
+    ps2_ee_map(s, sbd, 0, PS2_EE_MCH_BASE);
 
     create_unimplemented_devices(OBJECT(s), s->memory, ps2_ee_unimpl_devices);
 }

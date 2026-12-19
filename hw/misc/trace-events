@@ -575,3 +575,9 @@ rockchip_iommu_dte_addr(uint32_t core, uint32_t bank, uint64_t dte_addr) "core=%
 rockchip_iommu_command(uint32_t core, uint32_t bank, uint64_t command) "core=%u bank=%u command=%" PRIu64
 rockchip_iommu_zap_one_line(uint32_t core, uint32_t bank, uint64_t iova) "core=%u bank=%u iova=0x%08" PRIx64
 rockchip_iommu_int_mask(uint32_t core, uint32_t bank, uint64_t mask, uint32_t status) "core=%u bank=%u mask=0x%08" PRIx64 " status=0x%08x"
+
+# ps2_mch.c
+ps2_mch_reset(void) ""
+ps2_mch_ricm_write(uint32_t value, uint32_t sdevid) "value 0x%08" PRIx32 " sdevid %" PRIu32
+ps2_mch_drd_write(uint32_t value) "value 0x%08" PRIx32
+ps2_mch_read(uint32_t addr, uint32_t value, uint32_t sdevid) "addr 0x%02" PRIx32 " value 0x%08" PRIx32 " sdevid %" PRIu32
