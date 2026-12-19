@@ -1732,6 +1732,14 @@ F: hw/mips/boston.c
 F: hw/pci-host/xilinx-pcie.c
 F: include/hw/pci-host/xilinx-pcie.h
 
+PlayStation 2
+M: Mig Yang <temashking@foxmail.com>
+S: Odd Fixes
+F: hw/intc/ps2_intc.c
+F: include/hw/intc/ps2_intc.h
+F: target/mips/tcg/system/tx79*
+F: target/mips/tcg/tx79*
+
 OpenRISC Machines
 -----------------
 or1k-sim
