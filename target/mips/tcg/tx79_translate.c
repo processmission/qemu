@@ -640,3 +640,68 @@ static bool trans_PROT3W(DisasContext *ctx, arg_r *a)
     tcg_gen_rotri_i64(cpu_gpr[a->rd], cpu_gpr[a->rd], 32);
     return true;
 }
+
+#ifndef CONFIG_USER_ONLY
+/*
+ *     COP0
+ *     ----
+ * EI                        Enable interrupts (set Status.EIE)
+ * DI                        Disable interrupts (clear Status.EIE)
+ *
+ * Neither PCSX2 (pcsx2/COP0.cpp) nor ps2tek checks Status.CU0 for EI/DI;
+ * Status.EDI gates user-mode use inside helper_tx79_eidi().
+ */
+
+static bool trans_EI(DisasContext *ctx, arg_EI *a)
+{
+    gen_helper_tx79_eidi(tcg_env, tcg_constant_i32(1));
+    /* Leave the TB so that a pending interrupt is taken. */
+    tcg_gen_movi_tl(cpu_PC, ctx->base.pc_next + 4);
+    ctx->base.is_jmp = DISAS_EXIT;
+    return true;
+}
+
+static bool trans_DI(DisasContext *ctx, arg_DI *a)
+{
+    gen_helper_tx79_eidi(tcg_env, tcg_constant_i32(0));
+    return true;
+}
+
+static bool trans_BC0(DisasContext *ctx, arg_BC0 *a)
+{
+    TCGv_i32 t0;
+
+    if (ctx->hflags & MIPS_HFLAG_BMASK) {
+        gen_reserved_instruction(ctx);
+        return true;
+    }
+    if (!check_cp0_enabled(ctx)) {
+        return true;
+    }
+    /* rt 0 to 3 are BC0F, BC0T, BC0FL and BC0TL; the rest are reserved. */
+    if (a->rt > 3) {
+        gen_reserved_instruction(ctx);
+        return true;
+    }
+    t0 = tcg_temp_new_i32();
+    tcg_gen_ld_i32(t0, tcg_env, offsetof(CPUMIPSState, tx79_cpcond0));
+    if (!(a->rt & 1)) {
+        tcg_gen_xori_i32(t0, t0, 1);
+    }
+    tcg_gen_extu_i32_tl(bcond, t0);
+    ctx->hflags |= a->rt & 2 ? MIPS_HFLAG_BL : MIPS_HFLAG_BC;
+    ctx->hflags |= MIPS_HFLAG_BDS32;
+    ctx->btarget = ctx->base.pc_next + 4 + (a->offset << 2);
+    return true;
+}
+#else
+#define GEN_FALSE_TRANS(name)                                   \
+static bool trans_##name(DisasContext *ctx, arg_##name * a)     \
+{                                                               \
+    return false;                                               \
+}
+
+GEN_FALSE_TRANS(EI)
+GEN_FALSE_TRANS(DI)
+GEN_FALSE_TRANS(BC0)
+#endif

@@ -171,6 +171,7 @@ DEF_HELPER_3(ginvt, void, env, tl, i32)
 /* Special */
 DEF_HELPER_1(di, tl, env)
 DEF_HELPER_1(ei, tl, env)
+DEF_HELPER_FLAGS_2(tx79_eidi, TCG_CALL_NO_WG, void, env, i32)
 DEF_HELPER_1(eret, void, env)
 DEF_HELPER_1(eretnc, void, env)
 DEF_HELPER_1(deret, void, env)

@@ -824,6 +824,9 @@ typedef struct CPUArchState {
 #define CP0St_TS    21
 #define CP0St_SR    20
 #define CP0St_NMI   19
+/* TX79: Status.EDI (17) and EIE (16); EIE shares bit 16 with MIPS I IsC. */
+#define CP0St_TX79_EDI   17
+#define CP0St_TX79_EIE   16
 /*
  * MIPS I: Status.IsC (bit 16, shared with TX79 EIE) and Status.KUc
  * (bit 1, shared with MIPS II+ EXL), plus the 6-bit KU/IE stack.
@@ -1259,6 +1262,10 @@ typedef struct CPUArchState {
 #endif
 
     const mips_def_t *cpu_model;
+#ifndef CONFIG_USER_ONLY
+    /* TX79 CPCOND0 input line (driven by the DMAC on the PlayStation 2). */
+    int32_t tx79_cpcond0;
+#endif
     QEMUTimer *timer; /* Internal timer */
     target_ulong exception_base; /* ExceptionBase input to the core */
 } CPUMIPSState;

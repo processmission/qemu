@@ -422,6 +422,7 @@ static const VMStateDescription mips_vmstate_r5900 = {
     .fields = (const VMStateField[]) {
         VMSTATE_STRUCT_POINTER(env.tlb, MIPSCPU, vmstate_tlb_r5900,
                                CPUMIPSTLBContext),
+        VMSTATE_INT32(env.tx79_cpcond0, MIPSCPU),
         VMSTATE_END_OF_LIST()
     }
 };
