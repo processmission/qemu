@@ -238,3 +238,6 @@ ps2_dve_read(uint64_t offset, uint64_t val) "offset 0x%02" PRIx64 " val 0x%04" P
 ps2_dve_write(uint64_t offset, uint64_t val) "offset 0x%02" PRIx64 " val 0x%04" PRIx64
 ps2_dve_xfer(uint16_t addr, unsigned count, uint8_t index, uint16_t data0, uint16_t stat) "addr 0x%02x count %u index 0x%02x data0 0x%04x stat 0x%x"
 ps2_dve_reset(void) ""
+
+# ps2_vif.c
+ps2_vif_code(const char *vif, uint32_t cmd) "%s code 0x%08x"
