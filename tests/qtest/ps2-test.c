@@ -37,6 +37,19 @@
 #define EE_INTC_MASK    0x1000f010
 #define INTC_VBLANK_START 2
 #define INTC_VBLANK_END 3
+#define EE_SIF_MSCOM    0x1000f200
+#define EE_SIF_SMCOM    0x1000f210
+#define EE_SIF_MSFLAG   0x1000f220
+#define EE_SIF_SMFLAG   0x1000f230
+#define EE_SIF_CTRL     0x1000f240
+#define EE_SIF_BD6      0x1000f260
+#define SMFLAG_IOP_UP   0x70000
+#define SIF_SIFINIT     0x10000
+#define SIF_CMDINIT     0x20000
+#define SIF_BOOTEND     0x40000
+#define SIF_CTRL_EE     0xf0000102
+#define SIF_CTRL_IOP    0xf0000002
+#define SIF_BD6_RESET   0x1d000060
 
 #define EE_IOP_RAM_BASE 0x1c000000
 #define IOP_RAM_SIZE    0x200000
@@ -55,11 +68,14 @@
 #define EE_IOP_DMA2     0x1f801500
 #define IOP_DMA_MADR    0x0
 #define IOP_DMA_CHCR    0x8
+#define IOP_DMA_TADR    0xc
 #define IOP_DMA_DPCR    0x70
 #define IOP_DMA_DICR    0x74
 #define IOP_DMA_DMACEN  0x78
 #define IOP_DMA_DMACINTEN 0x7c
 #define IOP_DMA_DPCR_RESET 0x07777777
+#define IOP_DMA_CHCR_FROM_RAM 0x00000001
+#define IOP_DMA_CHCR_TAG 0x00000100
 #define IOP_DMA_CHCR_START 0x01000000
 #define IOP_DICR_FORCE  BIT(15)
 #define IOP_DICR_MASTER BIT(23)
@@ -69,6 +85,13 @@
 #define IOP_DICR_MASK(i) BIT(16 + (i))
 #define IOP_DICR_FLAG(i) BIT(24 + (i))
 #define IOP_DMA_SIF0    2   /* channel 9 */
+#define IOP_DMA_SIF1    3   /* channel 10 */
+#define IOP_TAG_END     0x80000000
+#define EE_DMAC_SIF0    0x1000c000
+#define EE_DMAC_SIF1    0x1000c400
+#define EE_D_STAT_SIF0  BIT(5)
+#define EE_D_STAT_SIF1  BIT(6)
+#define EE_DMA_TAG_RET  (6u << 28)
 
 #define EE_SIO_BASE     0x1000f100
 #define EE_SIO_ISR      (EE_SIO_BASE + 0x30)
@@ -272,6 +295,81 @@ static const uint32_t prid_iop[] = {
     0x00000000, /* nop */
 };
 
+/*
+ * IOP code for the PRId split BIOS that checks the IOP side of the SIF.
+ * Results at 0x200 of IOP RAM; 0x220 is set after the first stage, which
+ * waits for CMDINIT; the second stage waits for BOOTEND.
+ */
+#define SIF_RESULT      0x200
+#define SIF_STAGE1_DONE (SIF_RESULT + 0x20)
+#define SIF_STAGE2_CTRL (SIF_RESULT + 0x24)
+#define SIF_MSCOM_VALUE 0xcafe0000
+#define SIF_SMCOM_VALUE 0x12345678
+
+static const uint32_t sif_iop[] = {
+    0x3c10a000, /* lui s0, 0xa000 */
+    0x3c11bd00, /* lui s1, 0xbd00 */
+    0x8e280060, /* lw t0, 0x60(s1) */
+    0x00000000, /* nop */
+    0xae080200, /* sw t0, 0x200(s0) */
+    0x8e280040, /* lw t0, 0x40(s1) */
+    0x00000000, /* nop */
+    0xae080204, /* sw t0, 0x204(s0) */
+    0x3c090002, /* lui t1, 2 */
+    0x8e280020, /* 1: lw t0, 0x20(s1) */
+    0x00000000, /* nop */
+    0x01094024, /* and t0, t0, t1 */
+    0x1100fffc, /* beqz t0, 1b */
+    0x00000000, /* nop */
+    0x8e280000, /* lw t0, 0x00(s1) */
+    0x00000000, /* nop */
+    0xae080208, /* sw t0, 0x208(s0) */
+    0xae290020, /* sw t1, 0x20(s1) */
+    0x8e280020, /* lw t0, 0x20(s1) */
+    0x00000000, /* nop */
+    0xae08020c, /* sw t0, 0x20c(s0) */
+    0xae300000, /* sw s0, 0x00(s1) */
+    0x24080020, /* li t0, 0x20 */
+    0xae280040, /* sw t0, 0x40(s1) */
+    0x8e280040, /* lw t0, 0x40(s1) */
+    0x00000000, /* nop */
+    0xae080210, /* sw t0, 0x210(s0) */
+    0x24080030, /* li t0, 0x30 */
+    0xae280040, /* sw t0, 0x40(s1) */
+    0x8e280040, /* lw t0, 0x40(s1) */
+    0x00000000, /* nop */
+    0xae080214, /* sw t0, 0x214(s0) */
+    0x24080010, /* li t0, 0x10 */
+    0xae280040, /* sw t0, 0x40(s1) */
+    0x8e280040, /* lw t0, 0x40(s1) */
+    0x00000000, /* nop */
+    0xae080218, /* sw t0, 0x218(s0) */
+    0xae300060, /* sw s0, 0x60(s1) */
+    0x8e280010, /* lw t0, 0x10(s1) */
+    0x00000000, /* nop */
+    0xae08021c, /* sw t0, 0x21c(s0) */
+    0x3c081234, /* lui t0, 0x1234 */
+    0x35085678, /* ori t0, t0, 0x5678 */
+    0xae280010, /* sw t0, 0x10(s1) */
+    0x3c080001, /* lui t0, 1 */
+    0xae280030, /* sw t0, 0x30(s1) */
+    0x3c080006, /* lui t0, 6 */
+    0xae280030, /* sw t0, 0x30(s1) */
+    0x24080001, /* li t0, 1 */
+    0xae080220, /* sw t0, 0x220(s0) */
+    0x3c090004, /* lui t1, 4 */
+    0x8e280020, /* 2: lw t0, 0x20(s1) */
+    0x00000000, /* nop */
+    0x01094024, /* and t0, t0, t1 */
+    0x1100fffc, /* beqz t0, 2b */
+    0x00000000, /* nop */
+    0x8e280040, /* lw t0, 0x40(s1) */
+    0x00000000, /* nop */
+    0xae080224, /* sw t0, 0x224(s0) */
+    0x1000ffff, /* 3: b 3b */
+    0x00000000, /* nop */
+};
+
 static void unlink_tmp(gpointer p)
 {
     unlink(p);
@@ -450,6 +548,7 @@ static const char *const ps2_mtree[] = {
     "000000001000e000-000000001000efff (prio -1000, i/o): ps2.dmac-ctrl",
     "000000001000f000-000000001000f01f (prio 0, i/o): ps2-intc",
     "000000001000f100-000000001000f1ff (prio 0, i/o): ps2-sio",
+    "000000001000f200-000000001000f2ff (prio 0, i/o): ps2-sif",
     "000000001000f430-000000001000f44f (prio 0, i/o): ps2-mch",
     "000000001000f500-000000001000f5ff (prio 0, i/o): ps2-dmac-enable",
     "000000001000f000-000000001000ffff (prio -1000, i/o): ps2.ee-sysregs",
@@ -480,6 +579,7 @@ static const char *const ps2_mtree[] = {
     "0000000000000000-00000000001fffff (prio 0, ram): ps2.iop-ram",
     "0000000000600000-00000000007fffff (prio 0, ram): "
         "alias ps2.iop-ram-mirror3 @ps2.iop-ram",
+    "000000001d000000-000000001d0000ff (prio 0, i/o): ps2-sif-iop",
     "000000001e000000-000000001e3fffff (prio 0, rom): "
         "alias ps2.iop-rom1 @ps2.rom1",
     "000000001e400000-000000001e7fffff (prio 0, rom): "
@@ -2166,6 +2266,251 @@ static void test_iop_dma(void)
     qtest_quit(qts);
 }
 
+/* The IOP side of the SIF registers, against the EE side. */
+static void test_sif_iop(void)
+{
+    QTestState *qts = ps2_boot_args(make_prid_bios(sif_iop,
+                                                   ARRAY_SIZE(sif_iop)),
+                                    "-accel tcg");
+
+    /* The IOP code only reads until the EE sets CMDINIT. */
+    g_assert_cmphex(qtest_readl(qts, EE_SIF_BD6), ==, SIF_BD6_RESET);
+    qtest_writel(qts, EE_SIF_SMCOM, 0xdead);
+    qtest_writel(qts, EE_SIF_MSCOM, SIF_MSCOM_VALUE);
+    qtest_writel(qts, EE_SIF_MSFLAG, SIF_CMDINIT | 1);
+    wait_iop_word(qts, SIF_STAGE1_DONE);
+
+    /* What the IOP read: BD6, CTRL, MSCOM, MSFLG, CTRL x3, SMCOM */
+    g_assert_cmphex(qtest_readl(qts, EE_IOP_RAM_BASE + SIF_RESULT), ==, 0);
+    g_assert_cmphex(qtest_readl(qts, EE_IOP_RAM_BASE + SIF_RESULT + 4), ==,
+                    SIF_CTRL_IOP);
+    g_assert_cmphex(qtest_readl(qts, EE_IOP_RAM_BASE + SIF_RESULT + 8), ==,
+                    SIF_MSCOM_VALUE);
+    g_assert_cmphex(qtest_readl(qts, EE_IOP_RAM_BASE + SIF_RESULT + 0xc), ==,
+                    1);
+    g_assert_cmphex(qtest_readl(qts, EE_IOP_RAM_BASE + SIF_RESULT + 0x10), ==,
+                    SIF_CTRL_IOP | 0x2020);
+    g_assert_cmphex(qtest_readl(qts, EE_IOP_RAM_BASE + SIF_RESULT + 0x14), ==,
+                    SIF_CTRL_IOP | 0x2000);
+    g_assert_cmphex(qtest_readl(qts, EE_IOP_RAM_BASE + SIF_RESULT + 0x18), ==,
+                    SIF_CTRL_IOP | 0x2010);
+    g_assert_cmphex(qtest_readl(qts, EE_IOP_RAM_BASE + SIF_RESULT + 0x1c), ==,
+                    0);
+
+    /* What the IOP wrote: MSCOM is read-only, its BD6 write clears it. */
+    g_assert_cmphex(qtest_readl(qts, EE_SIF_MSCOM), ==, SIF_MSCOM_VALUE);
+    g_assert_cmphex(qtest_readl(qts, EE_SIF_SMCOM), ==, SIF_SMCOM_VALUE);
+    g_assert_cmphex(qtest_readl(qts, EE_SIF_MSFLAG), ==, 1);
+    g_assert_cmphex(qtest_readl(qts, EE_SIF_SMFLAG), ==, SMFLAG_IOP_UP);
+    g_assert_cmphex(qtest_readl(qts, EE_SIF_CTRL), ==, SIF_CTRL_EE | 0x2010);
+    g_assert_cmphex(qtest_readl(qts, EE_SIF_BD6), ==, 0);
+
+    /* The EE keeps only bit 8 of its CTRL writes, and clears SMFLG bits. */
+    qtest_writel(qts, EE_SIF_CTRL, 0x120);
+    qtest_writel(qts, EE_SIF_SMFLAG, SIF_CMDINIT);
+    g_assert_cmphex(qtest_readl(qts, EE_SIF_SMFLAG), ==,
+                    SIF_SIFINIT | SIF_BOOTEND);
+    qtest_writel(qts, EE_SIF_MSFLAG, SIF_BOOTEND);
+    wait_iop_word(qts, SIF_STAGE2_CTRL);
+    g_assert_cmphex(qtest_readl(qts, EE_IOP_RAM_BASE + SIF_STAGE2_CTRL), ==,
+                    SIF_CTRL_IOP | 0x2110);
+
+    qtest_system_reset(qts);
+    g_assert_cmphex(qtest_readl(qts, EE_SIF_MSCOM), ==, 0);
+    g_assert_cmphex(qtest_readl(qts, EE_SIF_SMCOM), ==, 0);
+    g_assert_cmphex(qtest_readl(qts, EE_SIF_MSFLAG), ==, 0);
+    g_assert_cmphex(qtest_readl(qts, EE_SIF_SMFLAG), ==, 0);
+    g_assert_cmphex(qtest_readl(qts, EE_SIF_CTRL), ==, SIF_CTRL_EE);
+    g_assert_cmphex(qtest_readl(qts, EE_SIF_BD6), ==, SIF_BD6_RESET);
+    qtest_quit(qts);
+}
+
+/* The EE side of the SIF registers. */
+static void test_sif_ee(void)
+{
+    QTestState *qts = ps2_boot(make_bios(true, BIOS_TEST_SIZE));
+
+    g_assert_cmphex(qtest_readl(qts, EE_SIF_CTRL), ==, SIF_CTRL_EE);
+    g_assert_cmphex(qtest_readl(qts, EE_SIF_BD6), ==, SIF_BD6_RESET);
+    /* SMCOM belongs to the IOP. */
+    qtest_writel(qts, EE_SIF_MSCOM, SIF_MSCOM_VALUE);
+    qtest_writel(qts, EE_SIF_SMCOM, SIF_SMCOM_VALUE);
+    qtest_writel(qts, EE_SIF_BD6, 0xff);
+    qtest_writel(qts, EE_SIF_CTRL, 0xff);
+    g_assert_cmphex(qtest_readl(qts, EE_SIF_MSCOM), ==, SIF_MSCOM_VALUE);
+    g_assert_cmphex(qtest_readl(qts, EE_SIF_SMCOM), ==, 0);
+    g_assert_cmphex(qtest_readl(qts, EE_SIF_BD6), ==, 0xff);
+    g_assert_cmphex(qtest_readl(qts, EE_SIF_CTRL), ==, SIF_CTRL_EE);
+    /* The EE sets MSFLG bits. */
+    qtest_writel(qts, EE_SIF_MSFLAG, 1);
+    qtest_writel(qts, EE_SIF_MSFLAG, 2);
+    g_assert_cmphex(qtest_readl(qts, EE_SIF_MSFLAG), ==, 3);
+
+    qtest_system_reset(qts);
+    g_assert_cmphex(qtest_readl(qts, EE_SIF_MSCOM), ==, 0);
+    g_assert_cmphex(qtest_readl(qts, EE_SIF_MSFLAG), ==, 0);
+    g_assert_cmphex(qtest_readl(qts, EE_SIF_BD6), ==, SIF_BD6_RESET);
+    qtest_quit(qts);
+}
+
+#define SIF_EE_DST      0x00300000
+#define SIF_EE_SRC      0x00310000
+#define SIF_IOP_SRC     0x1000
+#define SIF_IOP_TAGS    0x2000
+#define SIF_IOP_DST     0x3000
+/* More than the 128 words that a SIF FIFO holds */
+#define SIF0_WORDS      162
+#define SIF1_WORDS      160
+
+/* SIF DMA from the IOP to the EE and back, through the FIFOs. */
+static void test_sif_dma(void)
+{
+    QTestState *qts = ps2_boot(make_bios(true, BIOS_TEST_SIZE));
+    uint32_t sif0 = IOP_DMA_CH(EE_IOP_DMA2, IOP_DMA_SIF0);
+    uint32_t sif1 = IOP_DMA_CH(EE_IOP_DMA2, IOP_DMA_SIF1);
+    static const uint32_t data[] = {
+        0xd0, 0xd1, 0xd2, 0xd3, 0xd4, 0xd5,
+    };
+    /* The data address and word count, then the EE destination chain tag */
+    static const uint32_t tag[] = {
+        IOP_TAG_END | SIF_IOP_SRC, ARRAY_SIZE(data),
+        EE_DMA_TAG_END | 2, SIF_EE_DST, 0, 0,
+    };
+
+    write_words(qts, EE_IOP_RAM_BASE + SIF_IOP_SRC, data, ARRAY_SIZE(data));
+    write_words(qts, EE_IOP_RAM_BASE + SIF_IOP_TAGS, tag, ARRAY_SIZE(tag));
+    qtest_writel(qts, EE_IOP_DMA2 + IOP_DMA_DPCR,
+                 IOP_DMA_DPCR_RESET | IOP_DPCR_EN(IOP_DMA_SIF0));
+    qtest_writel(qts, EE_IOP_DMA1 + IOP_DMA_DICR, IOP_DICR_MASTER);
+
+    /* SIF0: the FIFO holds what the IOP sends until the EE takes it. */
+    qtest_writel(qts, sif0 + IOP_DMA_TADR, SIF_IOP_TAGS);
+    qtest_writel(qts, sif0 + IOP_DMA_CHCR, IOP_DMA_CHCR_START |
+                 IOP_DMA_CHCR_TAG | IOP_DMA_CHCR_FROM_RAM);
+    g_assert_cmphex(qtest_readl(qts, sif0 + IOP_DMA_CHCR), ==,
+                    IOP_DMA_CHCR_TAG | IOP_DMA_CHCR_FROM_RAM);
+    g_assert_cmphex(qtest_readl(qts, EE_IOP_DMA2 + IOP_DMA_DICR), ==,
+                    IOP_DICR_FLAG(IOP_DMA_SIF0));
+    g_assert_cmphex(qtest_readl(qts, EE_IOP_INTC + IOP_INTC_STAT), ==,
+                    BIT(IOP_INTC_DMA));
+    g_assert_cmphex(qtest_readl(qts, SIF_EE_DST), ==, 0);
+
+    qtest_writel(qts, EE_DMAC_SIF0 + EE_DMAC_CHCR,
+                 EE_DMA_CHCR_CHAIN | EE_DMA_CHCR_STR);
+    g_assert_cmphex(qtest_readl(qts, EE_DMAC_SIF0 + EE_DMAC_CHCR) &
+                    EE_DMA_CHCR_STR, ==, 0);
+    g_assert_cmphex(qtest_readl(qts, EE_DMAC_STAT), ==, EE_D_STAT_SIF0);
+    /* The partial quadword is padded from the one before. */
+    assert_qword(qts, SIF_EE_DST, 0xd0, 0xd1, 0xd2, 0xd3);
+    assert_qword(qts, SIF_EE_DST + 16, 0xd4, 0xd5, 0xd2, 0xd3);
+    g_assert_cmphex(qtest_readl(qts, SIF_EE_DST + 32), ==, 0);
+
+    /* The IOP stops on a full FIFO and goes on as the EE drains it. */
+    for (int i = 0; i < SIF0_WORDS; i++) {
+        qtest_writel(qts, EE_IOP_RAM_BASE + SIF_IOP_SRC + 0x100 + i * 4,
+                     0x50000000 + i);
+    }
+    qtest_writel(qts, EE_IOP_RAM_BASE + SIF_IOP_TAGS + 0x100,
+                 IOP_TAG_END | (SIF_IOP_SRC + 0x100));
+    qtest_writel(qts, EE_IOP_RAM_BASE + SIF_IOP_TAGS + 0x104, SIF0_WORDS);
+    qtest_writel(qts, EE_IOP_RAM_BASE + SIF_IOP_TAGS + 0x108,
+                 EE_DMA_TAG_END | DIV_ROUND_UP(SIF0_WORDS, 4));
+    qtest_writel(qts, EE_IOP_RAM_BASE + SIF_IOP_TAGS + 0x10c,
+                 SIF_EE_DST + 0x1000);
+    qtest_writel(qts, EE_IOP_DMA2 + IOP_DMA_DICR, IOP_DICR_FLAG(IOP_DMA_SIF0));
+    qtest_writel(qts, EE_DMAC_STAT, EE_D_STAT_SIF0);
+    /* The tag address has 24 bits. */
+    qtest_writel(qts, sif0 + IOP_DMA_TADR,
+                 0xff000000 | (SIF_IOP_TAGS + 0x100));
+    qtest_writel(qts, sif0 + IOP_DMA_CHCR, IOP_DMA_CHCR_START |
+                 IOP_DMA_CHCR_TAG | IOP_DMA_CHCR_FROM_RAM);
+    g_assert_cmphex(qtest_readl(qts, sif0 + IOP_DMA_CHCR), ==,
+                    IOP_DMA_CHCR_START | IOP_DMA_CHCR_TAG |
+                    IOP_DMA_CHCR_FROM_RAM);
+    g_assert_cmphex(qtest_readl(qts, EE_IOP_DMA2 + IOP_DMA_DICR), ==, 0);
+    /* Starting a running channel again changes nothing. */
+    qtest_writel(qts, sif0 + IOP_DMA_CHCR, IOP_DMA_CHCR_START |
+                 IOP_DMA_CHCR_TAG | IOP_DMA_CHCR_FROM_RAM);
+
+    qtest_writel(qts, EE_DMAC_SIF0 + EE_DMAC_CHCR,
+                 EE_DMA_CHCR_CHAIN | EE_DMA_CHCR_STR);
+    g_assert_cmphex(qtest_readl(qts, EE_DMAC_SIF0 + EE_DMAC_CHCR) &
+                    EE_DMA_CHCR_STR, ==, 0);
+    g_assert_cmphex(qtest_readl(qts, sif0 + IOP_DMA_CHCR), ==,
+                    IOP_DMA_CHCR_TAG | IOP_DMA_CHCR_FROM_RAM);
+    g_assert_cmphex(qtest_readl(qts, EE_IOP_DMA2 + IOP_DMA_DICR), ==,
+                    IOP_DICR_FLAG(IOP_DMA_SIF0));
+    for (int i = 0; i < SIF0_WORDS; i++) {
+        g_assert_cmphex(qtest_readl(qts, SIF_EE_DST + 0x1000 + i * 4), ==,
+                        0x50000000 + i);
+    }
+    g_assert_cmphex(qtest_readl(qts, SIF_EE_DST + 0x1000 + SIF0_WORDS * 4),
+                    ==, 0x50000000 + SIF0_WORDS - 4);
+    g_assert_cmphex(qtest_readl(qts, SIF_EE_DST + 0x1000 + SIF0_WORDS * 4 + 4),
+                    ==, 0x50000000 + SIF0_WORDS - 3);
+    g_assert_cmphex(qtest_readl(qts, SIF_EE_DST + 0x1000 + SIF0_WORDS * 4 + 8),
+                    ==, 0);
+
+    /*
+     * SIF1: an EE source chain, with the IOP tag ahead of the data.  Its
+     * RET tag without a return address ends it.
+     */
+    qtest_writel(qts, SIF_EE_SRC, EE_DMA_TAG_RET | (1 + SIF1_WORDS / 4));
+    qtest_writel(qts, SIF_EE_SRC + 16, IOP_TAG_END | SIF_IOP_DST);
+    qtest_writel(qts, SIF_EE_SRC + 20, SIF1_WORDS);
+    for (int i = 0; i < SIF1_WORDS; i++) {
+        qtest_writel(qts, SIF_EE_SRC + 32 + i * 4, 0x51000000 + i);
+    }
+
+    /*
+     * The EE channel sends whatever CHCR.DIR says and stalls on a full
+     * FIFO, which the IOP channel leaves alone until DPCR enables it.
+     */
+    qtest_writel(qts, sif1 + IOP_DMA_CHCR,
+                 IOP_DMA_CHCR_START | IOP_DMA_CHCR_TAG);
+    qtest_writel(qts, EE_DMAC_SIF1 + EE_DMAC_TADR, SIF_EE_SRC);
+    qtest_writel(qts, EE_DMAC_SIF1 + EE_DMAC_CHCR,
+                 EE_DMA_CHCR_CHAIN | EE_DMA_CHCR_TIE | EE_DMA_CHCR_STR);
+    g_assert_cmphex(qtest_readl(qts, EE_DMAC_SIF1 + EE_DMAC_CHCR) &
+                    EE_DMA_CHCR_STR, ==, EE_DMA_CHCR_STR);
+    g_assert_cmphex(qtest_readl(qts, sif1 + IOP_DMA_CHCR), ==,
+                    IOP_DMA_CHCR_START | IOP_DMA_CHCR_TAG);
+    g_assert_cmphex(qtest_readl(qts, EE_IOP_RAM_BASE + SIF_IOP_DST), ==, 0);
+
+    qtest_writel(qts, EE_IOP_DMA2 + IOP_DMA_DPCR,
+                 IOP_DMA_DPCR_RESET | IOP_DPCR_EN(IOP_DMA_SIF0) |
+                 IOP_DPCR_EN(IOP_DMA_SIF1));
+    qtest_writel(qts, sif1 + IOP_DMA_CHCR,
+                 IOP_DMA_CHCR_START | IOP_DMA_CHCR_TAG);
+    g_assert_cmphex(qtest_readl(qts, sif1 + IOP_DMA_CHCR), ==,
+                    IOP_DMA_CHCR_TAG);
+    g_assert_cmphex(qtest_readl(qts, EE_DMAC_SIF1 + EE_DMAC_CHCR) &
+                    EE_DMA_CHCR_STR, ==, 0);
+    g_assert_cmphex(qtest_readl(qts, EE_DMAC_STAT), ==,
+                    EE_D_STAT_SIF0 | EE_D_STAT_SIF1);
+    g_assert_cmphex(qtest_readl(qts, EE_DMAC_SIF1 + EE_DMAC_TADR), ==,
+                    SIF_EE_SRC);
+    g_assert_cmphex(qtest_readl(qts, EE_IOP_DMA2 + IOP_DMA_DICR), ==,
+                    IOP_DICR_FLAG(IOP_DMA_SIF0) | IOP_DICR_FLAG(IOP_DMA_SIF1));
+    for (int i = 0; i < SIF1_WORDS; i++) {
+        g_assert_cmphex(qtest_readl(qts, EE_IOP_RAM_BASE + SIF_IOP_DST + i * 4),
+                        ==, 0x51000000 + i);
+    }
+    g_assert_cmphex(qtest_readl(qts, EE_IOP_RAM_BASE + SIF_IOP_DST +
+                                SIF1_WORDS * 4), ==, 0);
+
+    /* Unmapped TADR raises DICR.15 bus error and clears CHCR.START. */
+    qtest_writel(qts, EE_IOP_DMA1 + IOP_DMA_DICR, 0);
+    qtest_writel(qts, sif0 + IOP_DMA_TADR, 0x00800000);
+    qtest_writel(qts, sif0 + IOP_DMA_CHCR, IOP_DMA_CHCR_START |
+                 IOP_DMA_CHCR_TAG | IOP_DMA_CHCR_FROM_RAM);
+    g_assert_cmphex(qtest_readl(qts, sif0 + IOP_DMA_CHCR) &
+                    IOP_DMA_CHCR_START, ==, 0);
+    g_assert_cmphex(qtest_readl(qts, EE_IOP_DMA1 + IOP_DMA_DICR) &
+                    IOP_DICR_FORCE, ==, IOP_DICR_FORCE);
+    qtest_quit(qts);
+}
+
 static void test_boot_bios(gconstpointer data)
 {
     size_t size = GPOINTER_TO_SIZE(data);
@@ -2292,10 +2637,13 @@ int main(int argc, char **argv)
     qtest_add_func("ps2/vif0", test_vif0);
     qtest_add_func("ps2/sbus", test_sbus);
     qtest_add_func("ps2/iop-intc", test_iop_intc);
+    qtest_add_func("ps2/sif-ee", test_sif_ee);
     qtest_add_func("ps2/iop-dma", test_iop_dma);
+    qtest_add_func("ps2/sif-dma", test_sif_dma);
     if (qtest_has_accel("tcg")) {
         qtest_add_func("ps2/cop2", test_cop2);
         qtest_add_func("ps2/prid-split", test_prid_split);
+        qtest_add_func("ps2/sif-iop", test_sif_iop);
     }
     qtest_add_func("ps2/gs/migrate-idle", test_gs_migrate_idle);
 #ifdef CONFIG_PIXMAN

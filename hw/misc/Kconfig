@@ -489,3 +489,9 @@ config SF32LB52X_MAILBOX
 config PS2_MCH
     bool
     select REGISTER
+
+config PS2_SIF
+    bool
+    select REGISTER
+    select PS2_DMAC
+    select PS2_IOP_DMA

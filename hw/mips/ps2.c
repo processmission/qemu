@@ -21,12 +21,14 @@
 #include "hw/mips/mips.h"
 #include "hw/mips/ps2_ee.h"
 #include "hw/mips/ps2_iop.h"
+#include "hw/misc/ps2_sif.h"
 #include "hw/misc/unimp.h"
 #include "system/address-spaces.h"
 #include "system/system.h"
 #include "elf.h"
 
 #define PS2_RAM_SIZE        (32 * MiB)
+#define PS2_SIF_BASE        0x1000f200
 #define PS2_GS_BASE         0x12000000
 #define PS2_ROM1_BASE       0x1e000000
 #define PS2_ROM2_BASE       0x1e400000
@@ -39,6 +41,9 @@
 #define PS2_EE_IOP_RAM_SIZE (8 * MiB)
 #define PS2_EE_IOP_IO_BASE  0x1f000000
 #define PS2_EE_IOP_IO_SIZE  0xa00000
+
+/* IOP physical addresses. */
+#define PS2_IOP_SIF_BASE    0x1d000000
 
 #define PS2_UNIMPLEMENTED(name, base, size) \
     { "unimpl-" name, "ps2." name, base, size, -1000 }
@@ -215,8 +220,9 @@ static void ps2_init(MachineState *machine)
     MemoryRegion *iop_mem = &pms->iop_mem;
     MemoryRegion *iop_rom = pms->iop_rom;
     MemoryRegion *sbus = pms->sbus;
-    DeviceState *ee, *iop, *gs, *dev;
+    DeviceState *ee, *iop, *gs, *sif, *dev;
     DeviceState *vblank[2];
+    PS2EEState *ees;
 
     if (machine->ram_size != PS2_RAM_SIZE) {
         error_report("the PS2 has 32 MiB of RAM");
@@ -245,6 +251,7 @@ static void ps2_init(MachineState *machine)
     sysbus_mmio_map(SYS_BUS_DEVICE(dev), 0, PS2_DVE_BASE);
 
     ee = qdev_new(TYPE_PS2_EE);
+    ees = PS2_EE(ee);
     object_property_add_child(OBJECT(machine), "ee", OBJECT(ee));
     qdev_prop_set_string(ee, "cpu-type", machine->cpu_type);
     qdev_prop_set_chr(ee, "chardev", serial_hd(0));
@@ -295,6 +302,20 @@ static void ps2_init(MachineState *machine)
                           qdev_get_gpio_in(ee, PS2_INTC_VBLANK_END));
     qdev_connect_gpio_out(vblank[1], 1,
                           qdev_get_gpio_in(iop, PS2_IOP_INTC_VBLANK_END));
+
+    sif = qdev_new(TYPE_PS2_SIF);
+    object_property_add_child(OBJECT(machine), "sif", OBJECT(sif));
+    object_property_set_link(OBJECT(sif), "dmac", OBJECT(&ees->dmac),
+                             &error_fatal);
+    object_property_set_link(OBJECT(sif), "iop-memory", OBJECT(iop_mem),
+                             &error_fatal);
+    object_property_set_link(OBJECT(sif), "iop-dma",
+                             OBJECT(&PS2_IOP(iop)->dma), &error_fatal);
+    sysbus_realize_and_unref(SYS_BUS_DEVICE(sif), &error_fatal);
+    sysbus_mmio_map(SYS_BUS_DEVICE(sif), 0, PS2_SIF_BASE);
+    memory_region_add_subregion(iop_mem, PS2_IOP_SIF_BASE,
+                                sysbus_mmio_get_region(SYS_BUS_DEVICE(sif),
+                                                       1));
 
     /* SBUS windows of the EE into the IOP bus. */
     memory_region_init_alias(&sbus[0], OBJECT(machine), "ps2.sbus-iop-ram",
