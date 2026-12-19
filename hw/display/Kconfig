@@ -168,3 +168,7 @@ config SF32LB52X_LCDC
 config PS2_DVE
     bool
     select REGISTER
+
+config PS2_GS
+    bool
+    select REGISTER

@@ -20,6 +20,8 @@
 #include "system/reset.h"
 
 #define PS2_EE_TIMER_BASE       0x10000000
+#define PS2_EE_GIF_BASE         0x10003000
+#define PS2_EE_GIF_FIFO_BASE    0x10006000
 #define PS2_EE_DMAC_BASE        0x10008000
 #define PS2_EE_INTC_BASE        0x1000f000
 #define PS2_EE_SIO_BASE         0x1000f100
@@ -67,9 +69,9 @@ static void ps2_ee_realize(DeviceState *dev, Error **errp)
     SysBusDevice *sbd;
     CPUMIPSState *env;
 
-    if (!s->memory || !s->cpu_type) {
-        error_setg(errp, "%s: the memory and cpu-type properties must be set",
-                   TYPE_PS2_EE);
+    if (!s->memory || !s->gs || !s->cpu_type) {
+        error_setg(errp, "%s: the memory, gs and cpu-type properties must "
+                   "be set", TYPE_PS2_EE);
         return;
     }
 
@@ -170,6 +172,13 @@ static void ps2_ee_realize(DeviceState *dev, Error **errp)
                                 qdev_get_gpio_in_named(DEVICE(s->cpu),
                                                        "cpcond0", 0));
 
+    /* The GIF of the EE feeds the GS. */
+    ps2_ee_map(s, SYS_BUS_DEVICE(s->gs), 1, PS2_EE_GIF_BASE);
+    ps2_ee_map(s, SYS_BUS_DEVICE(s->gs), 2, PS2_EE_GIF_FIFO_BASE);
+    ps2_gs_set_dmac(s->gs, &s->dmac);
+    ps2_dmac_set_channel_ops(&s->dmac, PS2_DMAC_GIF, ps2_gs_get_dma_ops(),
+                             s->gs);
+
     create_unimplemented_devices(OBJECT(s), s->memory, ps2_ee_unimpl_devices);
 }
 
@@ -177,6 +186,7 @@ static const Property ps2_ee_properties[] = {
     DEFINE_PROP_STRING("cpu-type", PS2EEState, cpu_type),
     DEFINE_PROP_LINK("memory", PS2EEState, memory, TYPE_MEMORY_REGION,
                      MemoryRegion *),
+    DEFINE_PROP_LINK("gs", PS2EEState, gs, TYPE_PS2_GS, PS2GSState *),
 };
 
 static void ps2_ee_class_init(ObjectClass *klass, const void *data)

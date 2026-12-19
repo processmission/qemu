@@ -143,6 +143,7 @@ endif
 
 system_ss.add(when: 'CONFIG_OMAP', if_true: files('omap_lcdc.c'))
 system_ss.add(when: 'CONFIG_PS2_DVE', if_true: files('ps2_dve.c'))
+system_ss.add(when: 'CONFIG_PS2_GS', if_true: files('ps2_gs.c'))
 
 rk3566_rga_ss = ss.source_set()
 rk3566_rga_libavutil = dependency('libavutil', required: false)

@@ -25,6 +25,7 @@
 #include "elf.h"
 
 #define PS2_RAM_SIZE        (32 * MiB)
+#define PS2_GS_BASE         0x12000000
 #define PS2_ROM1_BASE       0x1e000000
 #define PS2_ROM2_BASE       0x1e400000
 #define PS2_ROM0_BASE       0x1fc00000
@@ -195,7 +196,7 @@ static void ps2_init(MachineState *machine)
 {
     PS2MachineState *pms = PS2_MACHINE(machine);
     MemoryRegion *sysmem = get_system_memory();
-    DeviceState *ee, *dev;
+    DeviceState *ee, *gs, *dev;
 
     if (machine->ram_size != PS2_RAM_SIZE) {
         error_report("the PS2 has 32 MiB of RAM");
@@ -213,6 +214,11 @@ static void ps2_init(MachineState *machine)
         memory_region_add_subregion(sysmem, ps2_rom_base[i], &pms->rom[i]);
     }
 
+    gs = qdev_new(TYPE_PS2_GS);
+    object_property_add_child(OBJECT(machine), "gs", OBJECT(gs));
+    sysbus_realize_and_unref(SYS_BUS_DEVICE(gs), &error_fatal);
+    sysbus_mmio_map(SYS_BUS_DEVICE(gs), 0, PS2_GS_BASE);
+
     dev = qdev_new(TYPE_PS2_DVE);
     object_property_add_child(OBJECT(machine), "dve", OBJECT(dev));
     sysbus_realize_and_unref(SYS_BUS_DEVICE(dev), &error_fatal);
@@ -224,11 +230,19 @@ static void ps2_init(MachineState *machine)
     qdev_prop_set_chr(ee, "chardev", serial_hd(0));
     object_property_set_link(OBJECT(ee), "memory", OBJECT(sysmem),
                              &error_abort);
+    object_property_set_link(OBJECT(ee), "gs", OBJECT(gs), &error_abort);
     qdev_realize_and_unref(ee, NULL, &error_fatal);
 
     create_unimplemented_devices(OBJECT(machine), sysmem, ps2_unimpl_devices);
 
     ps2_load_rom0(pms, memory_region_get_ram_ptr(&pms->rom[0]));
+
+    sysbus_connect_irq(SYS_BUS_DEVICE(gs), 0,
+                       qdev_get_gpio_in(ee, PS2_INTC_GS));
+    sysbus_connect_irq(SYS_BUS_DEVICE(gs), 1,
+                       qdev_get_gpio_in(ee, PS2_INTC_VBLANK_START));
+    sysbus_connect_irq(SYS_BUS_DEVICE(gs), 2,
+                       qdev_get_gpio_in(ee, PS2_INTC_VBLANK_END));
 }
 
 static void ps2_machine_class_init(ObjectClass *oc, const void *data)
