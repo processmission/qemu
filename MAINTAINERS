@@ -365,6 +365,7 @@ S: Odd Fixes
 F: target/mips/
 F: disas/*mips.c
 F: docs/system/cpu-models-mips.rst.inc
+F: tests/qtest/r3000a-test.c
 F: tests/tcg/mips*/
 
 OpenRISC TCG CPUs
