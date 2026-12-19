@@ -55,6 +55,23 @@
 #define MCH_SOP_INIT    1
 #define MCH_INIT_ACK    0x1f
 
+#define EE_DMAC_TO_SPR  0x1000d400
+#define EE_DMAC_CTRL    0x1000e000
+#define EE_DMAC_STAT    0x1000e010
+#define EE_DMAC_PCR     0x1000e020
+#define EE_DMAC_ENABLER 0x1000f520
+#define EE_DMAC_ENABLEW 0x1000f590
+#define EE_DMA_CHCR_CHAIN (1u << 2)
+#define EE_DMA_CHCR_TIE (1u << 7)
+#define EE_DMA_CHCR_STR (1u << 8)
+#define EE_DMA_TAG_CNT  (1u << 28)
+#define EE_DMA_TAG_NEXT (2u << 28)
+#define EE_DMA_TAG_REF  (3u << 28)
+#define EE_DMA_TAG_CALL (5u << 28)
+#define EE_DMA_TAG_RET  (6u << 28)
+#define EE_DMA_TAG_END  (7u << 28)
+#define EE_DMA_TAG_IRQ  (1u << 31)
+
 #define ROM0_BASE       0x1fc00000
 #define ROM1_BASE       0x1e000000
 #define ROM2_BASE       0x1e400000
@@ -204,10 +221,12 @@ static const char *const ps2_mtree[] = {
     "0000000010000000-0000000010001fff (prio 0, i/o): ps2-timer",
     "0000000010002000-0000000010002fff (prio -1000, i/o): ps2.ipu",
     "0000000010007000-0000000010007fff (prio -1000, i/o): ps2.ipu-fifo",
+    "0000000010008000-000000001000e0ff (prio 0, i/o): ps2-dmac",
     "000000001000e000-000000001000efff (prio -1000, i/o): ps2.dmac-ctrl",
     "000000001000f000-000000001000f01f (prio 0, i/o): ps2-intc",
     "000000001000f100-000000001000f1ff (prio 0, i/o): ps2-sio",
     "000000001000f430-000000001000f44f (prio 0, i/o): ps2-mch",
+    "000000001000f500-000000001000f5ff (prio 0, i/o): ps2-dmac-enable",
     "000000001000f000-000000001000ffff (prio -1000, i/o): ps2.ee-sysregs",
     "000000001a000000-000000001a00ffff (prio -1000, i/o): ps2.dve",
     "000000001e000000-000000001e3fffff (prio 0, rom): ps2.rom1",
@@ -470,6 +489,64 @@ static void test_mch(void)
     qtest_quit(qts);
 }
 
+static void write_qw(QTestState *qts, uint64_t addr, uint32_t w0, uint32_t w1)
+{
+    qtest_writel(qts, addr, w0);
+    qtest_writel(qts, addr + 4, w1);
+    qtest_writel(qts, addr + 8, 0);
+    qtest_writel(qts, addr + 12, 0);
+}
+
+static void test_dmac(void)
+{
+    QTestState *qts = ps2_start();
+
+    g_assert_cmphex(qtest_readl(qts, EE_DMAC_ENABLER), ==, 0x1201);
+    qtest_writel(qts, EE_DMAC_ENABLEW, 0x1200);
+    g_assert_cmphex(qtest_readl(qts, EE_DMAC_ENABLER), ==, 0x1200);
+    g_assert_cmphex(qtest_readl(qts, EE_DMAC_ENABLEW), ==, 0x1200);
+
+    /* Enable DMAC and run a source chain: CALL -> REF -> CNT -> RET -> END. */
+    qtest_writel(qts, EE_DMAC_CTRL, 1);
+    qtest_writel(qts, EE_DMAC_PCR, 1u << 9);
+    write_qw(qts, 0x200000, EE_DMA_TAG_CALL | 0, 0x200100);
+    write_qw(qts, 0x200010, EE_DMA_TAG_END | 1, 0);
+    write_qw(qts, 0x200100, EE_DMA_TAG_REF | 1, 0x200200);
+    write_qw(qts, 0x200110, EE_DMA_TAG_CNT | 1, 0);
+    write_qw(qts, 0x200130, EE_DMA_TAG_RET | 0, 0);
+
+    qtest_writel(qts, EE_DMAC_TO_SPR + 0x30, 0x200000);
+    qtest_writel(qts, EE_DMAC_TO_SPR + 0x20, 0);
+    qtest_writel(qts, EE_DMAC_TO_SPR, EE_DMA_CHCR_CHAIN | EE_DMA_CHCR_STR);
+    g_assert_cmphex(qtest_readl(qts, EE_DMAC_TO_SPR) & EE_DMA_CHCR_STR, ==, 0);
+    g_assert_cmphex(qtest_readl(qts, EE_DMAC_TO_SPR) & (3u << 4), ==, 0);
+    g_assert_cmphex(qtest_readl(qts, EE_DMAC_STAT), ==, 1u << 9);
+    /* D_STAT W1C for status bits and W1T for mask bits. */
+    qtest_writel(qts, EE_DMAC_STAT, (1u << 9) | (1u << 25));
+    g_assert_cmphex(qtest_readl(qts, EE_DMAC_STAT), ==, 1u << 25);
+    qtest_writel(qts, EE_DMAC_STAT, 1u << 25);
+    g_assert_cmphex(qtest_readl(qts, EE_DMAC_STAT), ==, 0);
+
+    /* TIE ends a chain on a tag with the IRQ bit set. */
+    write_qw(qts, 0x200000, EE_DMA_TAG_IRQ | EE_DMA_TAG_NEXT | 0, 0x200400);
+    qtest_writel(qts, EE_DMAC_TO_SPR + 0x30, 0x200000);
+    qtest_writel(qts, EE_DMAC_TO_SPR,
+                 EE_DMA_CHCR_CHAIN | EE_DMA_CHCR_TIE | EE_DMA_CHCR_STR);
+    g_assert_cmphex(qtest_readl(qts, EE_DMAC_TO_SPR) & EE_DMA_CHCR_STR, ==, 0);
+    g_assert_cmphex(qtest_readl(qts, EE_DMAC_TO_SPR + 0x30), ==, 0x200400);
+    qtest_writel(qts, EE_DMAC_STAT, 1u << 9);
+
+    /* CALL stack overflow raises BEIS and clears CHCR.STR. */
+    write_qw(qts, 0x200300, EE_DMA_TAG_CALL | 0, 0x200310);
+    write_qw(qts, 0x200310, EE_DMA_TAG_CALL | 0, 0x200320);
+    write_qw(qts, 0x200320, EE_DMA_TAG_CALL | 0, 0x200330);
+    qtest_writel(qts, EE_DMAC_TO_SPR + 0x30, 0x200300);
+    qtest_writel(qts, EE_DMAC_TO_SPR, EE_DMA_CHCR_CHAIN | EE_DMA_CHCR_STR);
+    g_assert_cmphex(qtest_readl(qts, EE_DMAC_TO_SPR) & EE_DMA_CHCR_STR, ==, 0);
+    g_assert_cmphex(qtest_readl(qts, EE_DMAC_STAT) & (1u << 15), ==, 1u << 15);
+    qtest_quit(qts);
+}
+
 static void test_boot_bios(gconstpointer data)
 {
     size_t size = GPOINTER_TO_SIZE(data);
@@ -588,6 +665,7 @@ int main(int argc, char **argv)
     qtest_add_func("ps2/irq", test_irq);
     qtest_add_func("ps2/sio", test_sio);
     qtest_add_func("ps2/mch", test_mch);
+    qtest_add_func("ps2/dmac", test_dmac);
     qtest_add_data_func("ps2/boot/bios", GSIZE_TO_POINTER(BIOS_TEST_SIZE),
                         test_boot_bios);
     qtest_add_data_func("ps2/boot/bios-large", GSIZE_TO_POINTER(ROM_SIZE + 1),
