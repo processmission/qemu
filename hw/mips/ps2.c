@@ -9,6 +9,7 @@
 #include "qemu/osdep.h"
 #include "qemu/units.h"
 #include "qapi/error.h"
+#include "qemu/ctype.h"
 #include "qemu/error-report.h"
 #include "target/mips/cpu.h"
 #include "hw/core/boards.h"
@@ -20,6 +21,7 @@
 #include "hw/mips/mips.h"
 #include "hw/mips/ps2_ee.h"
 #include "hw/mips/ps2_iop.h"
+#include "hw/misc/ps2_cdvd.h"
 #include "hw/misc/ps2_sif.h"
 #include "hw/misc/unimp.h"
 #include "system/address-spaces.h"
@@ -43,6 +45,7 @@
 
 /* IOP physical addresses. */
 #define PS2_IOP_SIF_BASE    0x1d000000
+#define PS2_IOP_CDVD_BASE   0x1f402000
 
 #define PS2_UNIMPLEMENTED(name, base, size) \
     { "unimpl-" name, "ps2." name, base, size, -1000 }
@@ -61,6 +64,8 @@ struct PS2MachineState {
     MemoryRegion iop_mem;
     MemoryRegion iop_rom[ARRAY_SIZE(ps2_rom_base)];
     MemoryRegion sbus[3];
+    char *nvm;
+    char *mec;
 };
 
 static const UnimplementedDeviceConfig ps2_unimpl_devices[] = {
@@ -146,9 +151,9 @@ static void ps2_write_elf_reset(uint8_t *rom, uint32_t entry)
 
 /*
  * ROM0 holds a PS2 BIOS image given with -kernel, or reset code that
- * starts an ELF kernel.
+ * starts an ELF kernel.  Return whether an ELF kernel was loaded.
  */
-static void ps2_load_rom0(PS2MachineState *pms, uint8_t *rom)
+static bool ps2_load_rom0(PS2MachineState *pms, uint8_t *rom, char *romver)
 {
     MachineState *machine = MACHINE(pms);
     const char *filename = machine->kernel_filename;
@@ -161,7 +166,7 @@ static void ps2_load_rom0(PS2MachineState *pms, uint8_t *rom)
         warn_report("-initrd is ignored: the kernel has no way to find it");
     }
     if (!filename) {
-        return;
+        return false;
     }
 
     size = load_image_size(filename, ident, sizeof(ident));
@@ -186,7 +191,8 @@ static void ps2_load_rom0(PS2MachineState *pms, uint8_t *rom)
                          filename);
             exit(1);
         }
-        return;
+        memcpy(romver, rom + offset, PS2_ROMVER_LEN);
+        return false;
     }
 
     if (size < EI_NIDENT || ident[EI_CLASS] != ELFCLASS32 ||
@@ -210,6 +216,73 @@ static void ps2_load_rom0(PS2MachineState *pms, uint8_t *rom)
         exit(1);
     }
     ps2_write_elf_reset(rom, entry);
+    return true;
+}
+
+/* The NVM or MechaCon version file next to the BIOS image, as in PCSX2 */
+static char *ps2_bios_sibling(const char *bios, const char *ext)
+{
+    g_autofree char *dir = g_path_get_dirname(bios);
+    g_autofree char *base = g_path_get_basename(bios);
+    const char *dot = strrchr(base, '.');
+    g_autofree char *stem = dot ? g_strndup(base, dot - base) : g_strdup(base);
+    g_autofree char *upper_name = g_strconcat(stem, ".", ext, NULL);
+    g_autofree char *ext_lc = g_ascii_strdown(ext, -1);
+    g_autofree char *lower_name = g_strconcat(stem, ".", ext_lc, NULL);
+    g_autofree char *upper = g_build_filename(dir, upper_name, NULL);
+    g_autofree char *lower = g_build_filename(dir, lower_name, NULL);
+
+    if (g_file_test(upper, G_FILE_TEST_IS_REGULAR)) {
+        return g_steal_pointer(&upper);
+    }
+    if (g_file_test(lower, G_FILE_TEST_IS_REGULAR)) {
+        return g_steal_pointer(&lower);
+    }
+    return NULL;
+}
+
+static void ps2_init_cdvd(PS2MachineState *pms, MemoryRegion *iop_mem,
+                          DeviceState *iop, bool lite_bios, const char *romver)
+{
+    MachineState *machine = MACHINE(pms);
+    g_autofree char *nvm = g_strdup(pms->nvm);
+    g_autofree char *mec = g_strdup(pms->mec);
+    DeviceState *dev = qdev_new(TYPE_PS2_CDVD);
+
+    object_property_add_child(OBJECT(machine), "cdvd", OBJECT(dev));
+    if (machine->kernel_filename && !lite_bios) {
+        if (!nvm) {
+            nvm = ps2_bios_sibling(machine->kernel_filename, "NVM");
+        }
+        if (!mec) {
+            mec = ps2_bios_sibling(machine->kernel_filename, "MEC");
+        }
+    }
+    if (nvm) {
+        qdev_prop_set_string(dev, "nvm", nvm);
+    }
+    if (mec) {
+        qdev_prop_set_string(dev, "mec", mec);
+    }
+    /* Match European v2.30 NVM layout when booting an ELF with SCPH-50004. */
+    if (lite_bios && !romver[0]) {
+        romver = "0230EC20040614";
+    }
+    /* Version digits and a region letter, as in 0160A */
+    if (qemu_isdigit(romver[0]) && qemu_isdigit(romver[1]) &&
+        qemu_isdigit(romver[2]) && qemu_isdigit(romver[3]) &&
+        qemu_isupper(romver[4])) {
+        qdev_prop_set_string(dev, "romver", romver);
+    }
+    if (lite_bios) {
+        qdev_prop_set_string(dev, "machine-name", "SCPH-50004");
+    }
+    sysbus_realize_and_unref(SYS_BUS_DEVICE(dev), &error_fatal);
+    memory_region_add_subregion(iop_mem, PS2_IOP_CDVD_BASE,
+                                sysbus_mmio_get_region(SYS_BUS_DEVICE(dev),
+                                                       0));
+    sysbus_connect_irq(SYS_BUS_DEVICE(dev), 0,
+                       qdev_get_gpio_in(iop, PS2_IOP_INTC_CDVD));
 }
 
 static void ps2_init(MachineState *machine)
@@ -222,6 +295,8 @@ static void ps2_init(MachineState *machine)
     DeviceState *ee, *iop, *gs, *sif, *dev;
     DeviceState *vblank[2];
     PS2EEState *ees;
+    char romver[PS2_ROMVER_LEN + 1] = "";
+    bool lite_bios;
 
     if (machine->ram_size != PS2_RAM_SIZE) {
         error_report("the PS2 has 32 MiB of RAM");
@@ -261,7 +336,8 @@ static void ps2_init(MachineState *machine)
 
     create_unimplemented_devices(OBJECT(machine), sysmem, ps2_unimpl_devices);
 
-    ps2_load_rom0(pms, memory_region_get_ram_ptr(&pms->rom[0]));
+    lite_bios = ps2_load_rom0(pms, memory_region_get_ram_ptr(&pms->rom[0]),
+                              romver);
 
     /* The IOP bus with the ROMs, which the IOP boots from as well. */
     memory_region_init(iop_mem, OBJECT(machine), "ps2.iop", 4 * GiB);
@@ -304,6 +380,8 @@ static void ps2_init(MachineState *machine)
     qdev_connect_gpio_out(vblank[1], 1,
                           qdev_get_gpio_in(iop, PS2_IOP_INTC_VBLANK_END));
 
+    ps2_init_cdvd(pms, iop_mem, iop, lite_bios, romver);
+
     sif = qdev_new(TYPE_PS2_SIF);
     object_property_add_child(OBJECT(machine), "sif", OBJECT(sif));
     object_property_set_link(OBJECT(sif), "dmac", OBJECT(&ees->dmac),
@@ -327,6 +405,40 @@ static void ps2_init(MachineState *machine)
     memory_region_add_subregion(sysmem, PS2_EE_IOP_IO_BASE, &sbus[1]);
 }
 
+static char *ps2_get_nvm(Object *obj, Error **errp)
+{
+    return g_strdup(PS2_MACHINE(obj)->nvm);
+}
+
+static void ps2_set_nvm(Object *obj, const char *value, Error **errp)
+{
+    PS2MachineState *pms = PS2_MACHINE(obj);
+
+    g_free(pms->nvm);
+    pms->nvm = g_strdup(value);
+}
+
+static char *ps2_get_mec(Object *obj, Error **errp)
+{
+    return g_strdup(PS2_MACHINE(obj)->mec);
+}
+
+static void ps2_set_mec(Object *obj, const char *value, Error **errp)
+{
+    PS2MachineState *pms = PS2_MACHINE(obj);
+
+    g_free(pms->mec);
+    pms->mec = g_strdup(value);
+}
+
+static void ps2_machine_finalize(Object *obj)
+{
+    PS2MachineState *pms = PS2_MACHINE(obj);
+
+    g_free(pms->nvm);
+    g_free(pms->mec);
+}
+
 static void ps2_machine_class_init(ObjectClass *oc, const void *data)
 {
     static const char *const valid_cpu_types[] = {
@@ -342,6 +454,15 @@ static void ps2_machine_class_init(ObjectClass *oc, const void *data)
     mc->min_cpus = mc->max_cpus = mc->default_cpus = 2;
     mc->default_ram_size = PS2_RAM_SIZE;
     mc->default_ram_id = "ps2.ram";
+
+    object_class_property_add_str(oc, "nvm", ps2_get_nvm, ps2_set_nvm);
+    object_class_property_set_description(oc, "nvm",
+        "NVM image of the CD/DVD controller, 1024 bytes; by default the "
+        ".NVM file next to the BIOS image");
+    object_class_property_add_str(oc, "mec", ps2_get_mec, ps2_set_mec);
+    object_class_property_set_description(oc, "mec",
+        "MechaCon version file, 4 bytes; by default the .MEC file next to "
+        "the BIOS image");
 }
 
 static const TypeInfo ps2_machine_types[] = {
@@ -349,6 +470,7 @@ static const TypeInfo ps2_machine_types[] = {
         .name = TYPE_PS2_MACHINE,
         .parent = TYPE_MACHINE,
         .instance_size = sizeof(PS2MachineState),
+        .instance_finalize = ps2_machine_finalize,
         .class_init = ps2_machine_class_init,
     },
 };

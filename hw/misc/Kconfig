@@ -497,3 +497,6 @@ config PS2_SIF
 
 config PS2_IOP_SSBUS
     bool
+
+config PS2_CDVD
+    bool
