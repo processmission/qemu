@@ -178,6 +178,18 @@ DEF_HELPER_1(deret, void, env)
 DEF_HELPER_1(rfe, void, env)
 DEF_HELPER_3(cache, void, env, tl, i32)
 
+/* TX79 FPU */
+DEF_HELPER_3(tx79_add_s, i32, env, i32, i32)
+DEF_HELPER_3(tx79_sub_s, i32, env, i32, i32)
+DEF_HELPER_3(tx79_mul_s, i32, env, i32, i32)
+DEF_HELPER_3(tx79_div_s, i32, env, i32, i32)
+DEF_HELPER_2(tx79_sqrt_s, i32, env, i32)
+DEF_HELPER_3(tx79_rsqrt_s, i32, env, i32, i32)
+DEF_HELPER_4(tx79_madd_s, i32, env, i32, i32, i32)
+DEF_HELPER_4(tx79_c_s, void, env, i32, i32, i32)
+DEF_HELPER_FLAGS_1(tx79_cvt_s_w, TCG_CALL_NO_RWG_SE, i32, i32)
+DEF_HELPER_FLAGS_1(tx79_cvt_w_s, TCG_CALL_NO_RWG_SE, i32, i32)
+
 #ifdef TARGET_MIPS64
 /* Longson CSR */
 DEF_HELPER_2(lcsr_rdcsr, i64, env, tl)

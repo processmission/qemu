@@ -601,10 +601,13 @@ const mips_def_t mips_defs[] =
         .CP0_PRid = 0x00002E20,
         /* No L2 cache, icache size 16k, dcache size 8k, uncached coherency. */
         .CP0_Config0 = (0x2 << 9) | (0x1 << 6) | (0x2 << CP0C0_K0),
-        .CP0_Config1 = (47 << CP0C1_MMU),
+        .CP0_Config1 = (1 << CP0C1_FP) | (47 << CP0C1_MMU),
         /* Count increments at the CPU clock. */
         .CCRes = 1,
         .CP0_Status_rw_bitmask = 0xF4C79C1F,
+        .CP1_fcr0 = (0x2E << FCR0_PRID) | (0x30 << FCR0_REV),
+        .CP1_fcr31 = 0x1,
+        .CP1_fcr31_rw_bitmask = 0x0083FFFC,
         .SEGBITS = 32,
         .PABITS = 32,
         .insn_flags = CPU_MIPS3 | INSN_R5900 | ASE_MMI,
