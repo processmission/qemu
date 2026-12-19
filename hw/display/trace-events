@@ -232,3 +232,9 @@ apple_gfx_iosfc_map_memory_new_region(size_t i, void *region, uint64_t start, ui
 apple_gfx_iosfc_unmap_memory(void *a, void *b, void *c, void *d, void *e, void *f) "a=%p b=%p c=%p d=%p e=%p f=%p"
 apple_gfx_iosfc_unmap_memory_region(void* mem, void *region) "unmapping @ %p from memory region %p"
 apple_gfx_iosfc_raise_irq(uint32_t vector) "vector=0x%x"
+
+# ps2_dve.c
+ps2_dve_read(uint64_t offset, uint64_t val) "offset 0x%02" PRIx64 " val 0x%04" PRIx64
+ps2_dve_write(uint64_t offset, uint64_t val) "offset 0x%02" PRIx64 " val 0x%04" PRIx64
+ps2_dve_xfer(uint16_t addr, unsigned count, uint8_t index, uint16_t data0, uint16_t stat) "addr 0x%02x count %u index 0x%02x data0 0x%04x stat 0x%x"
+ps2_dve_reset(void) ""

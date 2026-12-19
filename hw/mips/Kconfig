@@ -53,6 +53,7 @@ config PLAYSTATION2
     depends on MIPS64 && !TARGET_BIG_ENDIAN
     select CPU_CLUSTER
     select PS2_DMAC
+    select PS2_DVE
     select PS2_INTC
     select PS2_MCH
     select PS2_SIO
