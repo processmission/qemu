@@ -654,6 +654,12 @@ typedef struct CPUArchState {
 # define CP0EnLo_RI 31
 # define CP0EnLo_XI 30
 #endif
+/*
+ * R5900: EntryLo0 bit 31 (S) maps the 16 KiB scratchpad RAM; PageMask, V
+ * and D are ignored.  Shares bit 31 with 32-bit CP0EnLo_RI (unused on
+ * R5900); only meaningful when INSN_R5900 is set.
+ */
+#define CP0EnLo0_S 31
     int32_t CP0_GlobalNumber;
 #define CP0GN_VPId 0
 /*
@@ -1278,6 +1284,7 @@ struct ArchCPU {
 
     /* Properties */
     bool is_big_endian;
+    uint64_t scratchpad_base;
 };
 
 /**

@@ -32,6 +32,17 @@
 #include "exec/helper-proto.h"
 
 /* TLB management */
+/* 1k pages are not supported.  An R5900 scratchpad entry maps 16 KiB. */
+#define R5900_SPR_MASK 0x3fff
+
+static target_ulong r4k_tlb_mask(const r4k_tlb_t *tlb)
+{
+    if (tlb->S) {
+        return R5900_SPR_MASK;
+    }
+    return tlb->PageMask | ~(TARGET_PAGE_MASK << 1);
+}
+
 static void r4k_mips_tlb_flush_extra(CPUMIPSState *env, int first)
 {
     /* Discard entries from env->tlb[first] onwards.  */
@@ -75,7 +86,10 @@ static void r4k_fill_tlb(CPUMIPSState *env, int idx)
     tlb->C0 = (env->CP0_EntryLo0 >> 3) & 0x7;
     tlb->XI0 = (env->CP0_EntryLo0 >> CP0EnLo_XI) & 1;
     tlb->RI0 = (env->CP0_EntryLo0 >> CP0EnLo_RI) & 1;
-    tlb->PFN[0] = (get_tlb_pfn_from_entrylo(env->CP0_EntryLo0) & ~mask) << 12;
+    tlb->S = (env->insn_flags & INSN_R5900) &&
+             extract64(env->CP0_EntryLo0, CP0EnLo0_S, 1);
+    tlb->PFN[0] = (get_tlb_pfn_from_entrylo(env->CP0_EntryLo0 &
+                   ~((uint64_t)tlb->S << CP0EnLo0_S)) & ~mask) << 12;
     tlb->V1 = (env->CP0_EntryLo1 & 2) != 0;
     tlb->D1 = (env->CP0_EntryLo1 & 4) != 0;
     tlb->C1 = (env->CP0_EntryLo1 >> 3) & 0x7;
@@ -121,7 +135,7 @@ static void r4k_helper_tlbwi(CPUMIPSState *env)
     uint16_t ASID = env->CP0_EntryHi & env->CP0_EntryHi_ASID_mask;
     uint32_t MMID = env->CP0_MemoryMapID;
     uint32_t tlb_mmid;
-    bool EHINV, G, V0, D0, V1, D1, XI0, XI1, RI0, RI1;
+    bool EHINV, G, V0, D0, V1, D1, XI0, XI1, RI0, RI1, S;
     r4k_tlb_t *tlb;
     int idx;
 
@@ -143,13 +157,15 @@ static void r4k_helper_tlbwi(CPUMIPSState *env)
     D1 = (env->CP0_EntryLo1 & 4) != 0;
     XI1 = (env->CP0_EntryLo1 >> CP0EnLo_XI) &1;
     RI1 = (env->CP0_EntryLo1 >> CP0EnLo_RI) &1;
+    S = (env->insn_flags & INSN_R5900) &&
+        extract64(env->CP0_EntryLo0, CP0EnLo0_S, 1);
 
     tlb_mmid = mi ? tlb->MMID : (uint32_t) tlb->ASID;
     /*
      * Discard cached TLB entries, unless tlbwi is just upgrading access
      * permissions on the current entry.
      */
-    if (tlb->VPN != VPN || tlb_mmid != MMID || tlb->G != G ||
+    if (tlb->VPN != VPN || tlb_mmid != MMID || tlb->G != G || tlb->S != S ||
         (!tlb->EHINV && EHINV) ||
         (tlb->V0 && !V0) || (tlb->D0 && !D0) ||
         (!tlb->XI0 && XI0) || (!tlb->RI0 && RI0) ||
@@ -185,8 +201,7 @@ static void r4k_helper_tlbp(CPUMIPSState *env)
     MMID = mi ? MMID : (uint32_t) ASID;
     for (i = 0; i < env->tlb->nb_tlb; i++) {
         tlb = &env->tlb->mmu.r4k.tlb[i];
-        /* 1k pages are not supported. */
-        mask = tlb->PageMask | ~(TARGET_PAGE_MASK << 1);
+        mask = r4k_tlb_mask(tlb);
         tag = env->CP0_EntryHi & ~mask;
         VPN = tlb->VPN & ~mask;
 #if defined(TARGET_MIPS64)
@@ -204,8 +219,7 @@ static void r4k_helper_tlbp(CPUMIPSState *env)
         /* No match.  Discard any shadow entries, if any of them match.  */
         for (i = env->tlb->nb_tlb; i < env->tlb->tlb_in_use; i++) {
             tlb = &env->tlb->mmu.r4k.tlb[i];
-            /* 1k pages are not supported. */
-            mask = tlb->PageMask | ~(TARGET_PAGE_MASK << 1);
+            mask = r4k_tlb_mask(tlb);
             tag = env->CP0_EntryHi & ~mask;
             VPN = tlb->VPN & ~mask;
 #if defined(TARGET_MIPS64)
@@ -266,7 +280,8 @@ static void r4k_helper_tlbr(CPUMIPSState *env)
         env->CP0_EntryLo0 = tlb->G | (tlb->V0 << 1) | (tlb->D0 << 2) |
                         ((uint64_t)tlb->RI0 << CP0EnLo_RI) |
                         ((uint64_t)tlb->XI0 << CP0EnLo_XI) | (tlb->C0 << 3) |
-                        get_entrylo_pfn_from_tlb(tlb->PFN[0] >> 12);
+                        get_entrylo_pfn_from_tlb(tlb->PFN[0] >> 12) |
+                        ((uint64_t)tlb->S << CP0EnLo0_S);
         env->CP0_EntryLo1 = tlb->G | (tlb->V1 << 1) | (tlb->D1 << 2) |
                         ((uint64_t)tlb->RI1 << CP0EnLo_RI) |
                         ((uint64_t)tlb->XI1 << CP0EnLo_XI) | (tlb->C1 << 3) |
@@ -404,8 +419,7 @@ static int r4k_map_address(CPUMIPSState *env, hwaddr *physical, int *prot,
 
     for (i = 0; i < env->tlb->tlb_in_use; i++) {
         r4k_tlb_t *tlb = &env->tlb->mmu.r4k.tlb[i];
-        /* 1k pages are not supported. */
-        target_ulong mask = tlb->PageMask | ~(TARGET_PAGE_MASK << 1);
+        target_ulong mask = r4k_tlb_mask(tlb);
         target_ulong tag = address & ~mask;
         target_ulong VPN = tlb->VPN & ~mask;
 #if defined(TARGET_MIPS64)
@@ -416,7 +430,22 @@ static int r4k_map_address(CPUMIPSState *env, hwaddr *physical, int *prot,
         tlb_mmid = mi ? tlb->MMID : (uint32_t) tlb->ASID;
         if ((tlb->G == 1 || tlb_mmid == MMID) && VPN == tag && !tlb->EHINV) {
             /* TLB match */
-            int n = !!(address & mask & ~(mask >> 1));
+            int n;
+
+            if (tlb->S) {
+                uint64_t spr_base = env_archcpu(env)->scratchpad_base;
+
+                if (spr_base == UINT64_MAX) {
+                    qemu_log_mask(LOG_UNIMP,
+                                  "R5900 scratchpad TLB entry without "
+                                  "scratchpad-base\n");
+                    return TLBRET_NOMATCH;
+                }
+                *physical = spr_base | (address & mask);
+                *prot = PAGE_READ | PAGE_WRITE | PAGE_EXEC;
+                return TLBRET_MATCH;
+            }
+            n = !!(address & mask & ~(mask >> 1));
             /* Check access rights */
             if (!(n ? tlb->V1 : tlb->V0)) {
                 return TLBRET_INVALID;
@@ -1482,9 +1511,8 @@ void r4k_invalidate_tlb(CPUMIPSState *env, int idx, int use_extra)
         return;
     }
 
-    /* 1k pages are not supported. */
-    mask = tlb->PageMask | ~(TARGET_PAGE_MASK << 1);
-    if (tlb->V0) {
+    mask = r4k_tlb_mask(tlb);
+    if (tlb->V0 || tlb->S) {
         addr = tlb->VPN & ~mask;
 #if defined(TARGET_MIPS64)
         if (addr >= (0xFFFFFFFF80000000ULL & env->SEGMask)) {
@@ -1497,7 +1525,7 @@ void r4k_invalidate_tlb(CPUMIPSState *env, int idx, int use_extra)
             addr += TARGET_PAGE_SIZE;
         }
     }
-    if (tlb->V1) {
+    if (tlb->V1 || tlb->S) {
         addr = (tlb->VPN & ~mask) | ((mask >> 1) + 1);
 #if defined(TARGET_MIPS64)
         if (addr >= (0xFFFFFFFF80000000ULL & env->SEGMask)) {
