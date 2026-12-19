@@ -1751,6 +1751,7 @@ F: hw/mips/ps2.c
 F: hw/mips/ps2_ee.c
 F: hw/mips/ps2_iop.c
 F: hw/misc/ps2_cdvd.c
+F: hw/misc/ps2_dev9.c
 F: hw/misc/ps2_iop_ssbus.c
 F: hw/misc/ps2_mch.c
 F: hw/misc/ps2_sif.c
@@ -1773,6 +1774,7 @@ F: include/hw/mips/ps2_ee.h
 F: include/hw/mips/ps2_iop.h
 F: include/hw/mips/r5900_cop2.h
 F: include/hw/misc/ps2_cdvd.h
+F: include/hw/misc/ps2_dev9.h
 F: include/hw/misc/ps2_iop_ssbus.h
 F: include/hw/misc/ps2_mch.h
 F: include/hw/misc/ps2_sif.h

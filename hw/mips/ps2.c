@@ -20,13 +20,17 @@
 #include "hw/core/sysbus.h"
 #include "hw/audio/ps2_spu2.h"
 #include "hw/display/ps2_dve.h"
+#include "hw/ide/mmio.h"
 #include "hw/mips/mips.h"
 #include "hw/mips/ps2_ee.h"
 #include "hw/mips/ps2_iop.h"
 #include "hw/misc/ps2_cdvd.h"
+#include "hw/misc/ps2_dev9.h"
 #include "hw/misc/ps2_sif.h"
 #include "hw/misc/unimp.h"
+#include "hw/usb/hcd-ohci.h"
 #include "system/address-spaces.h"
+#include "system/blockdev.h"
 #include "system/system.h"
 #include "elf.h"
 
@@ -40,14 +44,18 @@
 #define PS2_DVE_BASE        0x1a000000
 
 /* The EE reaches parts of the IOP bus through these SBUS windows. */
+#define PS2_EE_SPEED_BASE   0x14000000
 #define PS2_EE_IOP_RAM_BASE 0x1c000000
 #define PS2_EE_IOP_RAM_SIZE (8 * MiB)
 #define PS2_EE_IOP_IO_BASE  0x1f000000
 #define PS2_EE_IOP_IO_SIZE  0xa00000
 
 /* IOP physical addresses. */
+#define PS2_IOP_SPEED_BASE  0x10000000
 #define PS2_IOP_SIF_BASE    0x1d000000
 #define PS2_IOP_CDVD_BASE   0x1f402000
+#define PS2_IOP_DEV9_BASE   0x1f801460
+#define PS2_IOP_OHCI_BASE   0x1f801600
 #define PS2_IOP_SPU2_BASE   0x1f900000
 
 #define PS2_UNIMPLEMENTED(name, base, size) \
@@ -67,6 +75,7 @@ struct PS2MachineState {
     MemoryRegion iop_mem;
     MemoryRegion iop_rom[ARRAY_SIZE(ps2_rom_base)];
     MemoryRegion sbus[3];
+    MemoryRegion ata_cmd;
     char *nvm;
     char *mec;
 };
@@ -77,6 +86,7 @@ static const UnimplementedDeviceConfig ps2_unimpl_devices[] = {
 };
 
 static const UnimplementedDeviceConfig ps2_iop_unimpl_devices[] = {
+    PS2_UNIMPLEMENTED("dev9-exp", 0x16000000, 0x200000),
     PS2_UNIMPLEMENTED("iop-exp1", 0x1f000000, 0x10000),
     /* The second SPU2 window that the BIOS maps through the SSBUS */
     PS2_UNIMPLEMENTED("spu2-ext", 0x1f900800, 0x800),
@@ -297,8 +307,10 @@ static void ps2_init(MachineState *machine)
     MemoryRegion *iop_mem = &pms->iop_mem;
     MemoryRegion *iop_rom = pms->iop_rom;
     MemoryRegion *sbus = pms->sbus;
-    DeviceState *ee, *iop, *gs, *sif, *dev;
+    MemoryRegion *ata_cmd = &pms->ata_cmd;
+    DeviceState *ee, *iop, *gs, *sif, *dev9, *dev;
     DeviceState *vblank[2];
+    DriveInfo *hdd;
     PS2EEState *ees;
     char romver[PS2_ROMVER_LEN + 1] = "";
     bool lite_bios;
@@ -414,13 +426,69 @@ static void ps2_init(MachineState *machine)
                                 sysbus_mmio_get_region(SYS_BUS_DEVICE(sif),
                                                        1));
 
+    /* The USB host controller of the IOP accesses the IOP bus directly. */
+    dev = qdev_new(TYPE_SYSBUS_OHCI);
+    object_property_add_child(OBJECT(machine), "ohci", OBJECT(dev));
+    qdev_prop_set_uint32(dev, "num-ports", 2);
+    object_property_set_link(OBJECT(dev), "dma-memory", OBJECT(iop_mem),
+                             &error_abort);
+    sysbus_realize_and_unref(SYS_BUS_DEVICE(dev), &error_fatal);
+    memory_region_add_subregion(iop_mem, PS2_IOP_OHCI_BASE,
+                                sysbus_mmio_get_region(SYS_BUS_DEVICE(dev),
+                                                       0));
+    sysbus_connect_irq(SYS_BUS_DEVICE(dev), 0,
+                       qdev_get_gpio_in(iop, PS2_IOP_INTC_USB));
+
+    /*
+     * The expansion bay with SPEED and its ATA PIO interface, whose 16-bit
+     * task file registers are 2 bytes apart, with device control at 0x5c.
+     */
+    hdd = drive_get(IF_IDE, 0, 0);
+    dev9 = qdev_new(TYPE_PS2_DEV9);
+    object_property_add_child(OBJECT(machine), "dev9", OBJECT(dev9));
+    qdev_prop_set_bit(dev9, "has-hdd", hdd != NULL);
+    sysbus_realize_and_unref(SYS_BUS_DEVICE(dev9), &error_fatal);
+    sysbus_connect_irq(SYS_BUS_DEVICE(dev9), 0,
+                       qdev_get_gpio_in(iop, PS2_IOP_INTC_DEV9));
+    memory_region_add_subregion(iop_mem, PS2_IOP_DEV9_BASE,
+                                sysbus_mmio_get_region(SYS_BUS_DEVICE(dev9),
+                                                       0));
+    memory_region_add_subregion(iop_mem, PS2_IOP_SPEED_BASE,
+                                sysbus_mmio_get_region(SYS_BUS_DEVICE(dev9),
+                                                       1));
+
+    dev = qdev_new(TYPE_MMIO_IDE);
+    object_property_add_child(OBJECT(machine), "ide", OBJECT(dev));
+    qdev_prop_set_uint32(dev, "shift", 1);
+    /* The IDE bus takes its interrupt line when it is realized. */
+    sysbus_connect_irq(SYS_BUS_DEVICE(dev), 0,
+                       qdev_get_gpio_in_named(dev9, "ata", 0));
+    sysbus_realize_and_unref(SYS_BUS_DEVICE(dev), &error_fatal);
+    /*
+     * mmio-ide exposes 16 << shift (0x20) bytes on MMIO 0, which would
+     * mirror the 8 ATA task file registers over SPEED 0x50..0x5b.  Map
+     * only the first 0x10 bytes (0x40..0x4f).
+     */
+    memory_region_init_alias(ata_cmd, OBJECT(machine), "ps2.ata-cmd",
+                             sysbus_mmio_get_region(SYS_BUS_DEVICE(dev), 0),
+                             0, PS2_SPEED_ATA_SIZE);
+    memory_region_add_subregion_overlap(iop_mem,
+        PS2_IOP_SPEED_BASE + PS2_SPEED_ATA_BASE, ata_cmd, 1);
+    memory_region_add_subregion_overlap(iop_mem,
+        PS2_IOP_SPEED_BASE + PS2_SPEED_ATA_CTL,
+        sysbus_mmio_get_region(SYS_BUS_DEVICE(dev), 1), 2);
+    mmio_ide_init_drives(dev, hdd, NULL);
+
     /* SBUS windows of the EE into the IOP bus. */
-    memory_region_init_alias(&sbus[0], OBJECT(machine), "ps2.sbus-iop-ram",
+    memory_region_init_alias(&sbus[0], OBJECT(machine), "ps2.sbus-speed",
+                             iop_mem, PS2_IOP_SPEED_BASE, PS2_SPEED_SIZE);
+    memory_region_add_subregion(sysmem, PS2_EE_SPEED_BASE, &sbus[0]);
+    memory_region_init_alias(&sbus[1], OBJECT(machine), "ps2.sbus-iop-ram",
                              iop_mem, 0, PS2_EE_IOP_RAM_SIZE);
-    memory_region_add_subregion(sysmem, PS2_EE_IOP_RAM_BASE, &sbus[0]);
-    memory_region_init_alias(&sbus[1], OBJECT(machine), "ps2.sbus-iop-io",
+    memory_region_add_subregion(sysmem, PS2_EE_IOP_RAM_BASE, &sbus[1]);
+    memory_region_init_alias(&sbus[2], OBJECT(machine), "ps2.sbus-iop-io",
                              iop_mem, PS2_EE_IOP_IO_BASE, PS2_EE_IOP_IO_SIZE);
-    memory_region_add_subregion(sysmem, PS2_EE_IOP_IO_BASE, &sbus[1]);
+    memory_region_add_subregion(sysmem, PS2_EE_IOP_IO_BASE, &sbus[2]);
 }
 
 static char *ps2_get_nvm(Object *obj, Error **errp)
@@ -472,6 +540,7 @@ static void ps2_machine_class_init(ObjectClass *oc, const void *data)
     mc->min_cpus = mc->max_cpus = mc->default_cpus = 2;
     mc->default_ram_size = PS2_RAM_SIZE;
     mc->default_ram_id = "ps2.ram";
+    mc->block_default_type = IF_IDE;
 
     object_class_property_add_str(oc, "nvm", ps2_get_nvm, ps2_set_nvm);
     object_class_property_set_description(oc, "nvm",

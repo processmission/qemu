@@ -589,6 +589,12 @@ ps2_cdvd_ncmd(uint8_t cmd, uint32_t params, uint8_t error) "N-command 0x%02x wit
 ps2_cdvd_scmd(uint8_t cmd, uint32_t params, uint32_t results) "S-command 0x%02x with %u parameters, %u result bytes"
 ps2_cdvd_irq(uint8_t stat) "interrupt status 0x%02x"
 
+# ps2_dev9.c
+ps2_dev9_read(uint64_t addr, uint16_t value) "addr 0x%02" PRIx64 " value 0x%04x"
+ps2_dev9_write(uint64_t addr, uint64_t value) "addr 0x%02" PRIx64 " value 0x%04" PRIx64
+ps2_speed_read(uint64_t addr, uint16_t value) "addr 0x%02" PRIx64 " value 0x%04x"
+ps2_speed_write(uint64_t addr, uint64_t value) "addr 0x%02" PRIx64 " value 0x%04" PRIx64
+
 # ps2_iop_ssbus.c
 ps2_iop_ssbus_read(const char *bank, uint64_t addr, uint32_t value) "%s addr 0x%02" PRIx64 " value 0x%08" PRIx32
 ps2_iop_ssbus_write(const char *bank, uint64_t addr, uint32_t value) "%s addr 0x%02" PRIx64 " value 0x%08" PRIx32
