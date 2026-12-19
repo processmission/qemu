@@ -79,11 +79,17 @@ void cpu_mips_store_status(CPUMIPSState *env, target_ulong val)
 
     env->CP0_Status = (old & ~mask) | (val & mask);
 #if defined(TARGET_MIPS64)
-    if ((env->CP0_Status ^ old) & (old & (7 << CP0St_UX))) {
+    if (!mips_cp0_has_kuie_stack(env) &&
+        ((env->CP0_Status ^ old) & (old & (7 << CP0St_UX)))) {
         /* Access to at least one of the 64-bit segments has been disabled */
         tlb_flush(env_cpu(env));
     }
 #endif
+    if (mips_cp0_has_kuie_stack(env) &&
+        ((env->CP0_Status ^ old) & (1 << CP0St_IsC))) {
+        /* The TLB holds the store mappings of the cache isolation state */
+        tlb_flush(env_cpu(env));
+    }
     if (ase_mt_available(env)) {
         sync_c0_status(env, env, env->current_tc);
     } else {
@@ -97,6 +103,9 @@ void cpu_mips_store_cause(CPUMIPSState *env, target_ulong val)
     uint32_t old = env->CP0_Cause;
     int i;
 
+    if (mips_cp0_has_kuie_stack(env)) {
+        mask = 3 << CP0Ca_IP;
+    }
     if (env->insn_flags & ISA_MIPS_R2) {
         mask |= 1 << CP0Ca_DC;
     }

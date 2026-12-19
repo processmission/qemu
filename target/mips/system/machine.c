@@ -372,6 +372,28 @@ static const VMStateDescription mips_vmstate_octeon_crypto = {
     }
 };
 
+static bool mips_mips1_breakpoints_needed(void *opaque)
+{
+    MIPSCPU *cpu = opaque;
+
+    return mips_cp0_has_kuie_stack(&cpu->env);
+}
+
+static const VMStateDescription mips_vmstate_mips1_breakpoints = {
+    .name = "cpu/mips1-breakpoints",
+    .version_id = 1,
+    .minimum_version_id = 1,
+    .needed = mips_mips1_breakpoints_needed,
+    .fields = (const VMStateField[]) {
+        VMSTATE_INT32(env.CP0_BPC, MIPSCPU),
+        VMSTATE_INT32(env.CP0_BDA, MIPSCPU),
+        VMSTATE_INT32(env.CP0_DCIC, MIPSCPU),
+        VMSTATE_INT32(env.CP0_BDAM, MIPSCPU),
+        VMSTATE_INT32(env.CP0_BPCM, MIPSCPU),
+        VMSTATE_END_OF_LIST()
+    }
+};
+
 const VMStateDescription vmstate_mips_cpu = {
     .name = "cpu",
     .version_id = 21,
@@ -490,6 +512,7 @@ const VMStateDescription vmstate_mips_cpu = {
         &mips_vmstate_timer,
         &mips_vmstate_octeon_multiplier,
         &mips_vmstate_octeon_crypto,
+        &mips_vmstate_mips1_breakpoints,
         NULL
     }
 };
