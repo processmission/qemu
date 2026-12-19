@@ -10,6 +10,7 @@
 #include "qemu/osdep.h"
 #include <sys/socket.h>
 #include <sys/un.h>
+#include "qemu/bitops.h"
 #include "qemu/bswap.h"
 #include "qemu/cutils.h"
 #include "qobject/qdict.h"
@@ -34,6 +35,19 @@
 
 #define EE_INTC_STAT    0x1000f000
 #define EE_INTC_MASK    0x1000f010
+#define INTC_VBLANK_START 2
+#define INTC_VBLANK_END 3
+
+#define EE_IOP_RAM_BASE 0x1c000000
+#define IOP_RAM_SIZE    0x200000
+#define EE_IOP_INTC     0x1f801070
+#define IOP_INTC_STAT   0x0
+#define IOP_INTC_MASK   0x4
+#define IOP_INTC_CTRL   0x8
+#define IOP_INTC_LINES  0x03ffffff
+#define IOP_INTC_VBLANK_START 0
+#define IOP_INTC_VBLANK_END 11
+#define CAUSE_IP2       0x400
 
 #define EE_SIO_BASE     0x1000f100
 #define EE_SIO_ISR      (EE_SIO_BASE + 0x30)
@@ -165,6 +179,78 @@
 /* b . ; nop */
 static const uint32_t kernel_code[] = { 0x1000ffff, 0x00000000 };
 
+/*
+ * A BIOS whose reset code sends the IOP (PRId 0x1f) to 0xbfc02000 and the
+ * EE to 0xbfc00800.  Each CPU stores its PRId at 0x100 of its RAM; the IOP
+ * also stores Status, then takes the vblank start interrupt and stores
+ * Cause, I_STAT, EPC and Status at 0x108.
+ */
+#define PRID_BIOS_SIZE  0x4000
+#define PRID_RESULT     0x100
+#define PRID_DONE       (PRID_RESULT + 0x14)
+#define PRID_TIMEOUT_US (10 * 1000 * 1000)
+#define PRID_IOP_LOOP   0xbfc02038
+
+static const uint32_t prid_reset[] = {
+    0x401a7800, /* mfc0 k0, $15 */
+    0x00000000, /* nop */
+    0x2f5a0100, /* sltiu k0, k0, 0x100 */
+    0x134001fc, /* beqz k0, ee */
+    0x00000000, /* nop */
+    0x100007fa, /* b iop */
+    0x00000000, /* nop */
+};
+
+/* The IOP exception vector with BEV set, at 0xbfc00180 */
+static const uint32_t prid_handler[] = {
+    0x3c1ba000, /* lui k1, 0xa000 */
+    0x401a6800, /* mfc0 k0, $13 */
+    0x00000000, /* nop */
+    0xaf7a0108, /* sw k0, 0x108(k1) */
+    0x3c1abf80, /* lui k0, 0xbf80 */
+    0x8f5a1070, /* lw k0, 0x1070(k0) */
+    0x00000000, /* nop */
+    0xaf7a010c, /* sw k0, 0x10c(k1) */
+    0x401a7000, /* mfc0 k0, $14 */
+    0x00000000, /* nop */
+    0xaf7a0110, /* sw k0, 0x110(k1) */
+    0x401a6000, /* mfc0 k0, $12 */
+    0x00000000, /* nop */
+    0xaf7a0114, /* sw k0, 0x114(k1) */
+    0x1000ffff, /* 1: b 1b */
+    0x00000000, /* nop */
+};
+
+/* At 0xbfc00800 */
+static const uint32_t prid_ee[] = {
+    0x3c10a000, /* lui s0, 0xa000 */
+    0x40087800, /* mfc0 t0, $15 */
+    0x00000000, /* nop */
+    0xae080100, /* sw t0, 0x100(s0) */
+    0x1000ffff, /* 1: b 1b */
+    0x00000000, /* nop */
+};
+
+/* At 0xbfc02000: enable the vblank start interrupt and IM2 */
+static const uint32_t prid_iop[] = {
+    0x3c10a000, /* lui s0, 0xa000 */
+    0x40087800, /* mfc0 t0, $15 */
+    0x00000000, /* nop */
+    0xae080100, /* sw t0, 0x100(s0) */
+    0x40086000, /* mfc0 t0, $12 */
+    0x00000000, /* nop */
+    0xae080104, /* sw t0, 0x104(s0) */
+    0x3c11bf80, /* lui s1, 0xbf80 */
+    0x24080001, /* li t0, 1 */
+    0xae281074, /* sw t0, 0x1074(s1) */
+    0xae281078, /* sw t0, 0x1078(s1) */
+    0x3c080040, /* lui t0, 0x0040 */
+    0x35080401, /* ori t0, t0, 0x0401 */
+    0x40886000, /* mtc0 t0, $12 */
+    0x1000ffff, /* loop: b loop */
+    0x00000000, /* nop */
+};
+
 static void unlink_tmp(gpointer p)
 {
     unlink(p);
@@ -276,6 +362,38 @@ static void assert_reset_pc(QTestState *qts)
 }
 
 /* QEMU has read the -kernel file once it runs. */
+static void put_words(uint8_t *p, const uint32_t *w, size_t n)
+{
+    for (size_t i = 0; i < n; i++) {
+        stl_le_p(p + i * 4, w[i]);
+    }
+}
+
+static char *make_prid_bios(const uint32_t *iop, size_t n)
+{
+    g_autofree uint8_t *image = g_malloc0(PRID_BIOS_SIZE);
+
+    put_words(image, prid_reset, ARRAY_SIZE(prid_reset));
+    put_words(image + 0x180, prid_handler, ARRAY_SIZE(prid_handler));
+    put_words(image + 0x800, prid_ee, ARRAY_SIZE(prid_ee));
+    put_words(image + 0x2000, iop, n);
+    add_romdir(image, true);
+    return write_tmp(image, PRID_BIOS_SIZE);
+}
+
+static uint32_t cpu_cause(QTestState *qts, int cpu)
+{
+    g_autofree char *regs = qtest_hmp(qts, "info registers %d", cpu);
+    const char *cause = strstr(regs, "Cause   0x");
+    const char *end;
+    unsigned long value;
+
+    g_assert_nonnull(cause);
+    g_assert_cmpint(qemu_strtoul(cause + strlen("Cause   "), &end, 16,
+                                 &value), ==, 0);
+    return value;
+}
+
 static QTestState *ps2_boot_args(char *kernel, const char *args)
 {
     QTestState *qts = qtest_initf("%s -M ps2 -kernel %s", args, kernel);
@@ -329,9 +447,35 @@ static const char *const ps2_mtree[] = {
     "0000000012000000-0000000013ffffff (prio 0, i/o): ps2-gs",
     "000000001a000000-000000001a00001f (prio 0, i/o): ps2-dve",
     "000000001a000000-000000001a00ffff (prio -1000, i/o): ps2.dve",
+    "000000001c000000-000000001c7fffff (prio 0, container): "
+        "alias ps2.sbus-iop-ram @ps2.iop 0000000000000000-00000000007fffff",
     "000000001e000000-000000001e3fffff (prio 0, rom): ps2.rom1",
     "000000001e400000-000000001e7fffff (prio 0, rom): ps2.rom2",
+    "000000001f000000-000000001f9fffff (prio 0, container): "
+        "alias ps2.sbus-iop-io @ps2.iop 000000001f000000-000000001f9fffff",
     "000000001fc00000-000000001fffffff (prio 0, rom): ps2.rom0",
+
+    "0000000000000000-00000000ffffffff (prio 0, container): ps2.iop",
+    "0000000000000000-00000000001fffff (prio 0, ram): ps2.iop-ram",
+    "0000000000600000-00000000007fffff (prio 0, ram): "
+        "alias ps2.iop-ram-mirror3 @ps2.iop-ram",
+    "000000001e000000-000000001e3fffff (prio 0, rom): "
+        "alias ps2.iop-rom1 @ps2.rom1",
+    "000000001e400000-000000001e7fffff (prio 0, rom): "
+        "alias ps2.iop-rom2 @ps2.rom2",
+    "000000001f000000-000000001f00ffff (prio -1000, i/o): ps2.iop-exp1",
+    "000000001f800000-000000001f8003ff (prio -1000, i/o): ps2.iop-scratchpad",
+    "000000001f801000-000000001f801fff (prio -1001, i/o): ps2.iop-hw",
+    "000000001f801040-000000001f80105f (prio -1000, i/o): ps2.iop-sio",
+    "000000001f801070-000000001f80107f (prio 0, i/o): ps2-iop-intc",
+    "000000001f8014c0-000000001f8014cf (prio -1000, i/o): ps2.iop-rtc",
+    "000000001f802000-000000001f802fff (prio -1001, i/o): ps2.iop-hw2",
+    "000000001f803000-000000001f803fff (prio -1001, i/o): ps2.iop-hw3",
+    "000000001f808000-000000001f808fff (prio -1001, i/o): ps2.iop-hw8",
+    "000000001f808400-000000001f8085ff (prio -1000, i/o): ps2.ilink",
+    "000000001fc00000-000000001fffffff (prio 0, rom): "
+        "alias ps2.iop-rom0 @ps2.rom0",
+    "00000000fffe0000-00000000fffe01ff (prio -1000, i/o): ps2.iop-cachectl",
 };
 
 static void test_memory_map(void)
@@ -1742,6 +1886,137 @@ static void test_cop2(void)
     qtest_quit(qts);
 }
 
+static void test_sbus(void)
+{
+    QTestState *qts = ps2_start();
+
+    /* 2 MiB of IOP RAM, mirrored over the 8 MiB window. */
+    qtest_writel(qts, EE_IOP_RAM_BASE + 0x10, 0x12345678);
+    for (int i = 1; i < 4; i++) {
+        g_assert_cmphex(qtest_readl(qts, EE_IOP_RAM_BASE + i * IOP_RAM_SIZE
+                                    + 0x10), ==, 0x12345678);
+    }
+    qtest_quit(qts);
+}
+
+static void test_iop_intc(void)
+{
+    QTestState *qts = ps2_boot(make_bios(true, BIOS_TEST_SIZE));
+    uint32_t vblank = BIT(IOP_INTC_VBLANK_START) | BIT(IOP_INTC_VBLANK_END);
+
+    g_assert_cmphex(qtest_readl(qts, EE_IOP_INTC + IOP_INTC_STAT), ==, 0);
+    g_assert_cmphex(qtest_readl(qts, EE_IOP_INTC + 0x0c), ==, 0);
+    qtest_writel(qts, EE_IOP_INTC + IOP_INTC_MASK, 0xffffffff);
+    g_assert_cmphex(qtest_readl(qts, EE_IOP_INTC + IOP_INTC_MASK), ==,
+                    IOP_INTC_LINES);
+    qtest_writel(qts, EE_IOP_INTC + IOP_INTC_STAT, 0xffffffff);
+    g_assert_cmphex(qtest_readl(qts, EE_IOP_INTC + IOP_INTC_STAT), ==, 0);
+
+    /* Both interrupt controllers latch the start and the end of vblank. */
+    qtest_clock_step(qts, 20 * 1000 * 1000);
+    g_assert_cmphex(qtest_readl(qts, EE_IOP_INTC + IOP_INTC_STAT), ==,
+                    vblank);
+    g_assert_cmphex(qtest_readb(qts, EE_IOP_INTC + IOP_INTC_STAT + 1), ==,
+                    vblank >> 8);
+    g_assert_cmphex(qtest_readl(qts, EE_INTC_STAT) &
+                    (BIT(INTC_VBLANK_START) | BIT(INTC_VBLANK_END)), ==,
+                    BIT(INTC_VBLANK_START) | BIT(INTC_VBLANK_END));
+
+    /* I_CTRL enables the request to IP2 of the IOP; reading it disables. */
+    g_assert_cmphex(cpu_cause(qts, 1) & CAUSE_IP2, ==, 0);
+    qtest_writel(qts, EE_IOP_INTC + IOP_INTC_CTRL, 0xffffffff);
+    g_assert_cmphex(cpu_cause(qts, 1) & CAUSE_IP2, ==, CAUSE_IP2);
+    g_assert_cmphex(cpu_cause(qts, 0) & CAUSE_IP2, ==, 0);
+    g_assert_cmphex(qtest_readl(qts, EE_IOP_INTC + IOP_INTC_CTRL), ==, 1);
+    g_assert_cmphex(cpu_cause(qts, 1) & CAUSE_IP2, ==, 0);
+    g_assert_cmphex(qtest_readw(qts, EE_IOP_INTC + IOP_INTC_CTRL), ==, 0);
+
+    /* Narrow reads of upper bytes of I_CTRL also disable interrupts. */
+    qtest_writeb(qts, EE_IOP_INTC + IOP_INTC_CTRL, 1);
+    g_assert_cmphex(cpu_cause(qts, 1) & CAUSE_IP2, ==, CAUSE_IP2);
+    g_assert_cmphex(qtest_readb(qts, EE_IOP_INTC + IOP_INTC_CTRL + 1), ==, 0);
+    g_assert_cmphex(cpu_cause(qts, 1) & CAUSE_IP2, ==, 0);
+    qtest_writeb(qts, EE_IOP_INTC + IOP_INTC_CTRL, 1);
+    g_assert_cmphex(qtest_readw(qts, EE_IOP_INTC + IOP_INTC_CTRL + 2), ==, 0);
+    g_assert_cmphex(cpu_cause(qts, 1) & CAUSE_IP2, ==, 0);
+
+    /* I_MASK gates the request. */
+    qtest_writeb(qts, EE_IOP_INTC + IOP_INTC_CTRL, 1);
+    qtest_writel(qts, EE_IOP_INTC + IOP_INTC_MASK, 0);
+    g_assert_cmphex(cpu_cause(qts, 1) & CAUSE_IP2, ==, 0);
+    qtest_writel(qts, EE_IOP_INTC + IOP_INTC_MASK,
+                 BIT(IOP_INTC_VBLANK_END));
+    g_assert_cmphex(cpu_cause(qts, 1) & CAUSE_IP2, ==, CAUSE_IP2);
+
+    /* Writing 0 to an I_STAT bit acknowledges it, in the written bytes only. */
+    qtest_writew(qts, EE_IOP_INTC + IOP_INTC_STAT + 2, 0);
+    qtest_writew(qts, EE_IOP_INTC + IOP_INTC_STAT, 0xfffe);
+    g_assert_cmphex(qtest_readl(qts, EE_IOP_INTC + IOP_INTC_STAT), ==,
+                    BIT(IOP_INTC_VBLANK_END));
+    g_assert_cmphex(cpu_cause(qts, 1) & CAUSE_IP2, ==, CAUSE_IP2);
+    qtest_writeb(qts, EE_IOP_INTC + IOP_INTC_STAT + 1, 0xff);
+    g_assert_cmphex(qtest_readl(qts, EE_IOP_INTC + IOP_INTC_STAT), ==,
+                    BIT(IOP_INTC_VBLANK_END));
+    qtest_writeb(qts, EE_IOP_INTC + IOP_INTC_STAT + 1, 0xf7);
+    g_assert_cmphex(qtest_readl(qts, EE_IOP_INTC + IOP_INTC_STAT), ==, 0);
+    g_assert_cmphex(cpu_cause(qts, 1) & CAUSE_IP2, ==, 0);
+
+    qtest_system_reset(qts);
+    g_assert_cmphex(qtest_readl(qts, EE_IOP_INTC + IOP_INTC_STAT), ==, 0);
+    g_assert_cmphex(qtest_readl(qts, EE_IOP_INTC + IOP_INTC_MASK), ==, 0);
+    g_assert_cmphex(qtest_readl(qts, EE_IOP_INTC + IOP_INTC_CTRL), ==, 0);
+    qtest_quit(qts);
+}
+
+/* Wait for IOP code to leave a nonzero word in IOP RAM. */
+static void wait_iop_word(QTestState *qts, uint32_t offset)
+{
+    gint64 end = g_get_monotonic_time() + PRID_TIMEOUT_US;
+
+    while (qtest_readl(qts, EE_IOP_RAM_BASE + offset) == 0) {
+        if (g_get_monotonic_time() > end) {
+            g_autofree char *regs = qtest_hmp(qts, "info registers -a");
+
+            g_test_message("guest did not finish: %s", regs);
+            g_assert_not_reached();
+        }
+        g_usleep(10 * 1000);
+    }
+}
+
+/* Both CPUs run the reset code, which tells them apart by PRId. */
+static void test_prid_split(void)
+{
+    QTestState *qts = ps2_boot_args(make_prid_bios(prid_iop,
+                                                   ARRAY_SIZE(prid_iop)),
+                                    "-accel tcg");
+
+    wait_iop_word(qts, PRID_DONE);
+    g_assert_cmphex(qtest_readl(qts, PRID_RESULT), ==, 0x2e20);
+    g_assert_cmphex(qtest_readl(qts, EE_IOP_RAM_BASE + PRID_RESULT), ==,
+                    0x1f);
+    /* Status after reset: BEV */
+    g_assert_cmphex(qtest_readl(qts, EE_IOP_RAM_BASE + PRID_RESULT + 4), ==,
+                    0x00400000);
+    /* An interrupt on IP2, from vblank start, with IEc pushed to IEp */
+    g_assert_cmphex(qtest_readl(qts, EE_IOP_RAM_BASE + PRID_RESULT + 8) &
+                    0xff7c, ==, CAUSE_IP2);
+    g_assert_cmphex(qtest_readl(qts, EE_IOP_RAM_BASE + PRID_RESULT + 0xc) &
+                    BIT(IOP_INTC_VBLANK_START), ==, BIT(IOP_INTC_VBLANK_START));
+    g_assert_cmphex(qtest_readl(qts, EE_IOP_RAM_BASE + PRID_RESULT + 0x10), ==,
+                    PRID_IOP_LOOP);
+    g_assert_cmphex(qtest_readl(qts, EE_IOP_RAM_BASE + PRID_RESULT + 0x14), ==,
+                    0x00400404);
+
+    /* A system reset restarts both CPUs at the reset vector. */
+    qtest_writel(qts, PRID_RESULT, 0);
+    qtest_writel(qts, EE_IOP_RAM_BASE + PRID_DONE, 0);
+    qtest_system_reset(qts);
+    wait_iop_word(qts, PRID_DONE);
+    g_assert_cmphex(qtest_readl(qts, PRID_RESULT), ==, 0x2e20);
+    qtest_quit(qts);
+}
+
 static void test_boot_bios(gconstpointer data)
 {
     size_t size = GPOINTER_TO_SIZE(data);
@@ -1866,8 +2141,11 @@ int main(int argc, char **argv)
     qtest_add_func("ps2/gif", test_gif);
     qtest_add_func("ps2/vif1", test_vif1_vu1);
     qtest_add_func("ps2/vif0", test_vif0);
+    qtest_add_func("ps2/sbus", test_sbus);
+    qtest_add_func("ps2/iop-intc", test_iop_intc);
     if (qtest_has_accel("tcg")) {
         qtest_add_func("ps2/cop2", test_cop2);
+        qtest_add_func("ps2/prid-split", test_prid_split);
     }
     qtest_add_func("ps2/gs/migrate-idle", test_gs_migrate_idle);
 #ifdef CONFIG_PIXMAN
