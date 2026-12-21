@@ -30,6 +30,15 @@
 #define ROCK5B_PCIE2X1L2_CFG    0xf4000000ULL
 #define ROCK5B_CRU_BASE         0xfd7c0000ULL
 
+#define CRU_CLKSEL43            0x3ac
+#define CRU_CLKSEL45            0x3b4
+#define CRU_CLKGATE11           0x82c
+#define CRU_CLKGATE13           0x834
+#define CRU_SOFTRST11           0xa2c
+#define CRU_SOFTRST13           0xa34
+#define CRU_I2C1_SCLK           BIT(0)
+#define CRU_UART2_SCLK          BIT(0)
+
 #define RK3X_I2C_CON            0x000
 #define RK3X_I2C_CLKDIV         0x004
 #define RK3X_I2C_MRXADDR        0x008
@@ -102,17 +111,27 @@
 #define DW_UART_IER             0x04
 #define DW_UART_IIR             0x08
 #define DW_UART_FCR             0x08
+#define DW_UART_LCR             0x0c
+#define DW_UART_MCR             0x10
 #define DW_UART_SCR             0x1c
 #define DW_UART_LSR             0x14
 #define DW_UART_USR             0x7c
 
 #define DW_UART_IER_RDI         BIT(0)
+#define DW_UART_IER_THRI        BIT(1)
+#define DW_UART_IER_RLSI        BIT(2)
 #define DW_UART_IIR_NO_INT      BIT(0)
+#define DW_UART_IIR_THRI        0x02
 #define DW_UART_IIR_RDI         0x04
+#define DW_UART_IIR_CTI         0x0c
 #define DW_UART_IIR_FIFO_MASK   0xc0
 #define DW_UART_FCR_FE          BIT(0)
 #define DW_UART_FCR_ITL_4       0x40
+#define DW_UART_LCR_DLAB        BIT(7)
+#define DW_UART_LCR_8N1         0x03
+#define DW_UART_MCR_LOOP        BIT(4)
 #define DW_UART_LSR_DR          BIT(0)
+#define DW_UART_LSR_BI          BIT(4)
 #define DW_UART_LSR_THRE        BIT(5)
 #define DW_UART_LSR_TEMT        BIT(6)
 #define DW_UART_USR_RFNE        BIT(3)
@@ -318,6 +337,7 @@ static void test_uart2_chardev(void)
 
     /* A guest write to THR must arrive at the UART2 character backend. */
     rock5b_uart_write(qts, ROCK5B_UART2_BASE, DW_UART_THR, 'T');
+    qtest_clock_step(qts, 100000);
     g_assert_cmpint(rock5b_uart_recv_byte(serial_fd), ==, 'T');
     g_assert_cmphex(rock5b_uart_read(qts, ROCK5B_UART2_BASE, DW_UART_LSR) &
                     (DW_UART_LSR_THRE | DW_UART_LSR_TEMT), ==,
@@ -426,6 +446,7 @@ static void test_uart3_isolation(void)
 
     rock5b_uart_write(qts, ROCK5B_UART2_BASE, DW_UART_THR, '2');
     rock5b_uart_write(qts, ROCK5B_UART3_BASE, DW_UART_THR, '3');
+    qtest_clock_step(qts, 100000);
     g_assert_cmpint(rock5b_uart_recv_byte(uart2_fd), ==, '2');
     g_assert_cmpint(rock5b_uart_recv_byte(uart3_fd), ==, '3');
 
@@ -449,6 +470,119 @@ static void test_uart3_isolation(void)
     g_unlink(uart3_path);
     g_autofree char *uart3_dir = g_path_get_dirname(uart3_path);
     g_rmdir(uart3_dir);
+}
+
+static void test_uart2_cru(void)
+{
+    g_autofree char *socket_path = NULL;
+    int fd;
+    QTestState *qts = rock5b_uart2_qtest_init(&fd, &socket_path);
+    const uint64_t base = ROCK5B_UART2_BASE;
+    const uint64_t gate = ROCK5B_CRU_BASE + CRU_CLKGATE13;
+    const uint64_t reset = ROCK5B_CRU_BASE + CRU_SOFTRST13;
+    const uint32_t sclk_mask = CRU_UART2_SCLK << 16;
+
+    qtest_irq_intercept_in(qts, "/machine/soc/gic");
+    rock5b_uart_write(qts, base, DW_UART_LCR,
+                      DW_UART_LCR_DLAB | DW_UART_LCR_8N1);
+    rock5b_uart_write(qts, base, DW_UART_THR, 12); /* DLL */
+    rock5b_uart_write(qts, base, DW_UART_IER, 0);  /* DLM */
+    rock5b_uart_write(qts, base, DW_UART_LCR, DW_UART_LCR_8N1);
+
+    /* 8N1 at XIN24M / (16 * 12) sends one character in 80 us. */
+    rock5b_uart_write(qts, base, DW_UART_THR, 'A');
+    qtest_clock_step(qts, 79999);
+    g_assert_cmphex(rock5b_uart_read(qts, base, DW_UART_LSR) &
+                    DW_UART_LSR_TEMT, ==, 0);
+    qtest_clock_step(qts, 2);
+    g_assert_cmpint(rock5b_uart_recv_byte(fd), ==, 'A');
+
+    /* Select the 1.2 GHz GPLL divided by 25, then the integer path. */
+    qtest_writel(qts, ROCK5B_CRU_BASE + CRU_CLKSEL43,
+                 (0xfcu << 16) | (24u << 2));
+    qtest_writel(qts, ROCK5B_CRU_BASE + CRU_CLKSEL45, 3u << 16);
+    rock5b_uart_write(qts, base, DW_UART_THR, 'B');
+    qtest_clock_step(qts, 39999);
+    g_assert_cmphex(rock5b_uart_read(qts, base, DW_UART_LSR) &
+                    DW_UART_LSR_TEMT, ==, 0);
+    qtest_clock_step(qts, 2);
+    g_assert_cmpint(rock5b_uart_recv_byte(fd), ==, 'B');
+
+    /* Draining the FIFO at a gate transition raises THRE exactly once. */
+    rock5b_uart_write(qts, base, DW_UART_FCR, DW_UART_FCR_FE);
+    rock5b_uart_write(qts, base, DW_UART_IER, DW_UART_IER_THRI);
+    rock5b_uart_write(qts, base, DW_UART_THR, 'E');
+    rock5b_uart_write(qts, base, DW_UART_THR, 'F');
+    g_assert_false(qtest_get_irq(qts, ROCK5B_UART2_IRQ));
+    qtest_writel(qts, gate, sclk_mask | CRU_UART2_SCLK);
+    g_assert_cmpint(rock5b_uart_recv_byte(fd), ==, 'E');
+    g_assert_cmpint(rock5b_uart_recv_byte(fd), ==, 'F');
+    g_assert_cmphex(rock5b_uart_read(qts, base, DW_UART_IIR) &
+                    ~DW_UART_IIR_FIFO_MASK, ==, DW_UART_IIR_THRI);
+    qtest_writel(qts, gate, sclk_mask);
+    qtest_writel(qts, gate, sclk_mask | CRU_UART2_SCLK);
+    g_assert_cmphex(rock5b_uart_read(qts, base, DW_UART_IIR) &
+                    ~DW_UART_IIR_FIFO_MASK, ==, DW_UART_IIR_NO_INT);
+
+    /* The gated serial clock blocks outgoing bytes and incoming breaks. */
+    rock5b_uart_write(qts, base, DW_UART_IER, DW_UART_IER_RLSI);
+    rock5b_uart_write(qts, base, DW_UART_THR, 'X');
+    qtest_qmp_assert_success(qts, "{'execute':'chardev-send-break',"
+                                 "'arguments':{'id':'uart2'}}");
+    g_assert_false(qtest_get_irq(qts, ROCK5B_UART2_IRQ));
+    g_assert_cmphex(rock5b_uart_read(qts, base, DW_UART_LSR) &
+                    (DW_UART_LSR_BI | DW_UART_LSR_DR), ==, 0);
+    qtest_clock_step(qts, 100000);
+    qtest_writel(qts, gate, sclk_mask);
+    qtest_qmp_assert_success(qts, "{'execute':'chardev-send-break',"
+                                 "'arguments':{'id':'uart2'}}");
+    g_assert_true(qtest_get_irq(qts, ROCK5B_UART2_IRQ));
+    g_assert_cmphex(rock5b_uart_read(qts, base, DW_UART_LSR) &
+                    (DW_UART_LSR_BI | DW_UART_LSR_DR), ==,
+                    DW_UART_LSR_BI | DW_UART_LSR_DR);
+    g_assert_cmphex(rock5b_uart_read(qts, base, DW_UART_RBR), ==, 0);
+    rock5b_uart_write(qts, base, DW_UART_THR, 'C');
+    qtest_clock_step(qts, 40001);
+    g_assert_cmpint(rock5b_uart_recv_byte(fd), ==, 'C');
+
+    rock5b_uart_write(qts, base, DW_UART_FCR, DW_UART_FCR_FE);
+    rock5b_uart_write(qts, base, DW_UART_IER, DW_UART_IER_RDI);
+    rock5b_uart_write(qts, ROCK5B_UART3_BASE, DW_UART_SCR, 0x53);
+    rock5b_uart_send(fd, "D", 1);
+    rock5b_uart_wait_irq(qts, ROCK5B_UART2_IRQ, true);
+    qtest_writel(qts, reset, sclk_mask | CRU_UART2_SCLK);
+
+    /* Writes must not restart the controller while its reset is asserted. */
+    rock5b_uart_write(qts, base, DW_UART_IER, DW_UART_IER_THRI);
+    g_assert_false(qtest_get_irq(qts, ROCK5B_UART2_IRQ));
+    g_assert_cmphex(rock5b_uart_read(qts, base, DW_UART_IER), ==, 0);
+
+    qtest_writel(qts, reset, sclk_mask);
+    g_assert_false(qtest_get_irq(qts, ROCK5B_UART2_IRQ));
+    g_assert_cmphex(rock5b_uart_read(qts, base, DW_UART_IER), ==, 0);
+    g_assert_cmphex(rock5b_uart_read(qts, base, DW_UART_LSR) &
+                    DW_UART_LSR_DR, ==, 0);
+    g_assert_cmphex(rock5b_uart_read(qts, ROCK5B_UART3_BASE, DW_UART_SCR),
+                    ==, 0x53);
+
+    /* A clock switch must preserve the timeout with less than one tick left. */
+    qtest_writel(qts, ROCK5B_CRU_BASE + CRU_CLKSEL45, (3u << 16) | 2);
+    rock5b_uart_write(qts, base, DW_UART_LCR, DW_UART_LCR_8N1);
+    rock5b_uart_write(qts, base, DW_UART_FCR,
+                      DW_UART_FCR_FE | DW_UART_FCR_ITL_4);
+    rock5b_uart_write(qts, base, DW_UART_IER, DW_UART_IER_RDI);
+    rock5b_uart_write(qts, base, DW_UART_MCR, DW_UART_MCR_LOOP);
+    rock5b_uart_write(qts, base, DW_UART_THR, 'T');
+    qtest_clock_step(qts, 80001);
+    qtest_clock_step(qts, 319980);
+    g_assert_false(qtest_get_irq(qts, ROCK5B_UART2_IRQ));
+    qtest_writel(qts, ROCK5B_CRU_BASE + CRU_CLKSEL45, 3u << 16);
+    qtest_clock_step(qts, 100);
+    g_assert_true(qtest_get_irq(qts, ROCK5B_UART2_IRQ));
+    g_assert_cmphex(rock5b_uart_read(qts, base, DW_UART_IIR) &
+                    ~DW_UART_IIR_FIFO_MASK, ==, DW_UART_IIR_CTI);
+
+    rock5b_uart_qtest_quit(qts, fd, socket_path);
 }
 
 static void test_machine_topology(void)
@@ -947,7 +1081,11 @@ static void test_i2c_irq_mask_clear(void)
 
 static void test_i2c_reset_recovery(void)
 {
-    const uint32_t base = 0xfd880000;
+    const uint32_t base = rock5b_i2c_bases[1];
+    const unsigned int spi = rock5b_i2c_spis[1];
+    const uint32_t mask = CRU_I2C1_SCLK << 16;
+    const uint32_t start = RK3X_I2C_CON_EN | RK3X_I2C_CON_START |
+                          RK3X_I2C_CON_ACTACK;
 
     if (!rock5b_qtest_require_device("tmp105")) {
         return;
@@ -955,23 +1093,37 @@ static void test_i2c_reset_recovery(void)
 
     QTestState *qts = qtest_init(
         "-machine rock-5b -m 128M -smp 8 "
-        "-device tmp105,bus=i2c0-bus,address=0x48");
+        "-device tmp105,bus=i2c1-bus,address=0x48");
 
+    qtest_irq_intercept_in(qts, "/machine/soc/gic");
+    qtest_writel(qts, base + RK3X_I2C_IEN, RK3X_I2C_INT_MBTF);
     qtest_writel(qts, base + RK3X_I2C_TXBUFFER,
                  0x90 | (TMP105_REG_CONFIG << 8) | (0x60 << 16));
-    qtest_writel(qts, base + RK3X_I2C_CON,
-                 RK3X_I2C_CON_EN | RK3X_I2C_CON_START |
-                 RK3X_I2C_CON_ACTACK);
+    qtest_writel(qts, ROCK5B_CRU_BASE + CRU_CLKGATE11, mask | CRU_I2C1_SCLK);
+    qtest_writel(qts, base + RK3X_I2C_CON, start);
     qtest_writel(qts, base + RK3X_I2C_MTXCNT, 3);
-    g_assert_cmphex(qtest_readl(qts, base + RK3X_I2C_IPD) &
-                    RK3X_I2C_INT_MBTF, ==, RK3X_I2C_INT_MBTF);
+    g_assert_cmphex(qtest_readl(qts, base + RK3X_I2C_IPD), ==, 0);
+    g_assert_false(qtest_get_irq(qts, spi));
 
-    qtest_system_reset(qts);
+    qtest_writel(qts, ROCK5B_CRU_BASE + CRU_CLKGATE11, mask);
+    qtest_writel(qts, base + RK3X_I2C_CON, start);
+    qtest_writel(qts, base + RK3X_I2C_MTXCNT, 3);
+    g_assert_true(qtest_get_irq(qts, spi));
+
+    qtest_writel(qts, ROCK5B_CRU_BASE + CRU_SOFTRST11, mask | CRU_I2C1_SCLK);
+    qtest_writel(qts, base + RK3X_I2C_IEN, RK3X_I2C_INT_START);
+    qtest_writel(qts, base + RK3X_I2C_TXBUFFER, 0x90);
+    g_assert_false(qtest_get_irq(qts, spi));
+    qtest_writel(qts, ROCK5B_CRU_BASE + CRU_SOFTRST11, mask);
     g_assert_cmphex(qtest_readl(qts, base + RK3X_I2C_CON) &
                     RK3X_I2C_VERSION_MASK, ==, RK3X_I2C_VERSION);
+    g_assert_cmphex(qtest_readl(qts, base + RK3X_I2C_IEN), ==, 0);
     g_assert_cmphex(qtest_readl(qts, base + RK3X_I2C_IPD), ==, 0);
     g_assert_cmphex(qtest_readl(qts, base + RK3X_I2C_FCNT), ==, 0);
+    g_assert_cmphex(qtest_readl(qts, base + RK3X_I2C_TXBUFFER), ==, 0);
+    g_assert_false(qtest_get_irq(qts, spi));
 
+    g_assert_cmphex(rock5b_i2c_read_config(qts, base, 0x90), ==, 0x60);
     rock5b_i2c_write_config(qts, base, 0x90, 0x20);
     g_assert_cmphex(rock5b_i2c_read_config(qts, base, 0x90), ==, 0x20);
 
@@ -1684,6 +1836,7 @@ int main(int argc, char **argv)
     qtest_add_func("/rock-5b/uart2-chardev", test_uart2_chardev);
     qtest_add_func("/rock-5b/uart2-rx-fifo-irq", test_uart2_rx_fifo_irq);
     qtest_add_func("/rock-5b/uart3-isolation", test_uart3_isolation);
+    qtest_add_func("/rock-5b/uart2-cru", test_uart2_cru);
 
     return g_test_run();
 }

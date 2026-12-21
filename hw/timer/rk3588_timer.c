@@ -5,16 +5,15 @@
 
 #include "qemu/osdep.h"
 #include "qemu/bitops.h"
-#include "qemu/host-utils.h"
 #include "qemu/module.h"
 #include "qemu/timer.h"
 #include "qemu/units.h"
 #include "hw/core/irq.h"
+#include "hw/core/qdev-clock.h"
 #include "hw/core/sysbus.h"
 #include "hw/timer/rk3588_timer.h"
 #include "migration/vmstate.h"
 
-#define TIMER_HZ           24000000
 #define TIMER_STRIDE       0x20
 #define TIMER_LOAD_LO      0x00
 #define TIMER_LOAD_HI      0x04
@@ -35,17 +34,23 @@ OBJECT_DECLARE_SIMPLE_TYPE(RK3588TimerState, RK3588_TIMER)
 typedef struct RK3588TimerChannel {
     QEMUTimer event;
     qemu_irq irq;
+    Clock *clock;
     uint64_t load;
     /* Reload limit while enabled, frozen count while disabled. */
     uint64_t count;
     uint64_t start_tick;
+    uint64_t clock_tick;
+    int64_t clock_ns;
+    uint32_t clock_subtick; /* Fraction of a tick in billionths. */
     uint32_t control;
     bool pending;
+    bool reset_asserted;
 } RK3588TimerChannel;
 
 struct RK3588TimerState {
     SysBusDevice parent_obj;
     MemoryRegion iomem;
+    Clock *pclk;
     uint32_t revision;
     RK3588TimerChannel channel[RK3588_TIMER_CHANNELS];
 };
@@ -53,9 +58,18 @@ struct RK3588TimerState {
 OBJECT_DEFINE_SIMPLE_TYPE(RK3588TimerState, rk3588_timer, RK3588_TIMER,
                           SYS_BUS_DEVICE)
 
-static uint64_t timer_ticks(int64_t ns)
+static uint64_t timer_ticks(const RK3588TimerChannel *c, int64_t ns,
+                            uint32_t *subtick)
 {
-    return muldiv64(ns, TIMER_HZ, NANOSECONDS_PER_SECOND);
+    uint64_t elapsed = ns - c->clock_ns;
+    uint64_t hz = clock_get_hz(c->clock);
+    uint64_t partial = elapsed % NANOSECONDS_PER_SECOND * hz + c->clock_subtick;
+
+    if (subtick) {
+        *subtick = partial % NANOSECONDS_PER_SECOND;
+    }
+    return c->clock_tick + elapsed / NANOSECONDS_PER_SECOND * hz +
+           partial / NANOSECONDS_PER_SECOND;
 }
 
 static uint64_t timer_phase(const RK3588TimerChannel *c, uint64_t elapsed)
@@ -94,25 +108,30 @@ static void timer_expire(void *opaque)
     timer_update_irq(c);
 }
 
-static uint64_t timer_sync(RK3588TimerChannel *c)
+static uint64_t timer_sync_at(RK3588TimerChannel *c, int64_t now,
+                              uint32_t *subtick)
 {
-    int64_t now = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
-
     /* Guest MMIO can observe the deadline before the callback runs. */
     if (timer_pending(&c->event) && timer_expired(&c->event, now)) {
         timer_del(&c->event);
         timer_expire(c);
     }
-    return timer_ticks(now);
+    return timer_ticks(c, now, subtick);
+}
+
+static uint64_t timer_sync(RK3588TimerChannel *c)
+{
+    return timer_sync_at(c, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL), NULL);
 }
 
 static void timer_schedule(RK3588TimerChannel *c, uint64_t now)
 {
+    uint32_t hz = clock_get_hz(c->clock);
     uint64_t elapsed, delay;
 
     timer_del(&c->event);
     /* While pending, only the visible count changes. */
-    if (!(c->control & TIMER_ENABLE) || c->pending) {
+    if (!hz || !(c->control & TIMER_ENABLE) || c->pending) {
         return;
     }
 
@@ -127,10 +146,30 @@ static void timer_schedule(RK3588TimerChannel *c, uint64_t now)
     }
 
     /* A 64-bit load can outlast QEMU's signed nanosecond clock. */
-    if (delay <= timer_ticks(INT64_MAX) - now) {
-        timer_mod(&c->event, muldiv64_round_up(now + delay,
-                                              NANOSECONDS_PER_SECOND,
-                                              TIMER_HZ));
+    if (delay <= timer_ticks(c, INT64_MAX, NULL) - now) {
+        uint64_t ticks = now + delay - c->clock_tick;
+        int64_t tail = (int64_t)(ticks % hz) * NANOSECONDS_PER_SECOND -
+                       c->clock_subtick;
+        uint64_t deadline_ns = c->clock_ns +
+                               ticks / hz * NANOSECONDS_PER_SECOND;
+
+        /* Truncation toward zero already rounds a negative tail up. */
+        deadline_ns += (tail > 0 ? tail + hz - 1 : tail) / hz;
+        timer_mod(&c->event, deadline_ns);
+    }
+}
+
+static void timer_clock_update(void *opaque, ClockEvent event)
+{
+    RK3588TimerChannel *c = opaque;
+
+    if (event == ClockPreUpdate) {
+        int64_t now = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
+
+        c->clock_tick = timer_sync_at(c, now, &c->clock_subtick);
+        c->clock_ns = now;
+    } else {
+        timer_schedule(c, c->clock_tick);
     }
 }
 
@@ -140,6 +179,9 @@ static uint64_t rk3588_timer_read(void *opaque, hwaddr offset, unsigned size)
     unsigned int index = offset / TIMER_STRIDE;
     RK3588TimerChannel *c;
 
+    if (!clock_is_enabled(s->pclk)) {
+        return 0;
+    }
     if (index >= RK3588_TIMER_CHANNELS) {
         return offset == TIMER_REVISION ? s->revision : 0;
     }
@@ -171,6 +213,9 @@ static void rk3588_timer_write(void *opaque, hwaddr offset, uint64_t value,
     unsigned int index = offset / TIMER_STRIDE;
     RK3588TimerChannel *c;
 
+    if (!clock_is_enabled(s->pclk)) {
+        return;
+    }
     if (index >= RK3588_TIMER_CHANNELS) {
         if (offset == TIMER_REVISION) {
             s->revision = value & TIMER_REVISION_WRITABLE;
@@ -178,6 +223,9 @@ static void rk3588_timer_write(void *opaque, hwaddr offset, uint64_t value,
         return;
     }
     c = &s->channel[index];
+    if (c->reset_asserted) {
+        return;
+    }
 
     switch (offset % TIMER_STRIDE) {
     case TIMER_LOAD_LO:
@@ -226,6 +274,35 @@ static const MemoryRegionOps rk3588_timer_ops = {
     .valid = { .min_access_size = 4, .max_access_size = 4 },
 };
 
+static void timer_channel_reset(RK3588TimerChannel *c)
+{
+    timer_del(&c->event);
+    c->load = 0;
+    c->count = 0;
+    c->start_tick = 0;
+    c->control = 0;
+    c->pending = false;
+    timer_update_irq(c);
+}
+
+static void timer_reset_input(void *opaque, int index, int level)
+{
+    RK3588TimerState *s = opaque;
+    RK3588TimerChannel *c = &s->channel[index];
+
+    if (level) {
+        timer_channel_reset(c);
+    }
+    c->reset_asserted = level;
+}
+
+static void timer_bank_reset(void *opaque, int n, int level)
+{
+    if (level) {
+        device_cold_reset(DEVICE(opaque));
+    }
+}
+
 static void rk3588_timer_reset(DeviceState *dev)
 {
     RK3588TimerState *s = RK3588_TIMER(dev);
@@ -234,13 +311,10 @@ static void rk3588_timer_reset(DeviceState *dev)
     for (unsigned int i = 0; i < RK3588_TIMER_CHANNELS; i++) {
         RK3588TimerChannel *c = &s->channel[i];
 
-        timer_del(&c->event);
-        c->load = 0;
-        c->count = 0;
-        c->start_tick = 0;
-        c->control = 0;
-        c->pending = false;
-        timer_update_irq(c);
+        timer_channel_reset(c);
+        c->clock_ns = 0;
+        c->clock_tick = 0;
+        c->clock_subtick = 0;
     }
 }
 
@@ -249,6 +323,20 @@ static int timer_channel_post_load(void *opaque, int version_id)
     timer_update_irq(opaque);
     return 0;
 }
+
+static const VMStateDescription vmstate_rk3588_timer_clock = {
+    .name = "rk3588-timer-channel/clock",
+    .version_id = 2,
+    .minimum_version_id = 1,
+    .fields = (const VMStateField[]) {
+        VMSTATE_CLOCK(clock, RK3588TimerChannel),
+        VMSTATE_UINT64(clock_tick, RK3588TimerChannel),
+        VMSTATE_INT64(clock_ns, RK3588TimerChannel),
+        VMSTATE_BOOL(reset_asserted, RK3588TimerChannel),
+        VMSTATE_UINT32_V(clock_subtick, RK3588TimerChannel, 2),
+        VMSTATE_END_OF_LIST()
+    },
+};
 
 static const VMStateDescription vmstate_rk3588_timer_channel = {
     .name = "rk3588-timer-channel",
@@ -264,17 +352,22 @@ static const VMStateDescription vmstate_rk3588_timer_channel = {
         VMSTATE_BOOL(pending, RK3588TimerChannel),
         VMSTATE_END_OF_LIST()
     },
+    .subsections = (const VMStateDescription * const []) {
+        &vmstate_rk3588_timer_clock,
+        NULL
+    },
 };
 
 static const VMStateDescription vmstate_rk3588_timer = {
     .name = TYPE_RK3588_TIMER,
-    .version_id = 1,
+    .version_id = 2,
     .minimum_version_id = 1,
     .fields = (const VMStateField[]) {
         VMSTATE_UINT32(revision, RK3588TimerState),
         VMSTATE_STRUCT_ARRAY(channel, RK3588TimerState, RK3588_TIMER_CHANNELS,
                              1, vmstate_rk3588_timer_channel,
                              RK3588TimerChannel),
+        VMSTATE_CLOCK_V(pclk, RK3588TimerState, 2),
         VMSTATE_END_OF_LIST()
     },
 };
@@ -287,10 +380,17 @@ static void rk3588_timer_init(Object *obj)
     memory_region_init_io(&s->iomem, obj, &rk3588_timer_ops, s,
                           TYPE_RK3588_TIMER, 32 * KiB);
     sysbus_init_mmio(sbd, &s->iomem);
+    s->pclk = qdev_init_clock_in(DEVICE(obj), "pclk", NULL, NULL, 0);
+    qdev_init_gpio_in_named(DEVICE(obj), timer_bank_reset, "cru-reset", 1);
+    qdev_init_gpio_in_named(DEVICE(obj), timer_reset_input, "timer-reset",
+                            RK3588_TIMER_CHANNELS);
 
     for (unsigned int i = 0; i < RK3588_TIMER_CHANNELS; i++) {
         RK3588TimerChannel *c = &s->channel[i];
+        g_autofree char *name = g_strdup_printf("timer%u", i);
 
+        c->clock = qdev_init_clock_in(DEVICE(obj), name, timer_clock_update,
+                                      c, ClockPreUpdate | ClockUpdate);
         timer_init_ns(&c->event, QEMU_CLOCK_VIRTUAL, timer_expire, c);
         sysbus_init_irq(sbd, &c->irq);
     }
