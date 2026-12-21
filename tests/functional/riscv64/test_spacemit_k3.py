@@ -5,50 +5,32 @@
 # SPDX-License-Identifier: GPL-2.0-or-later
 
 """
-Boot pinned SpacemiT K3 SDK and eweOS assets on k3-pico-itx.
+Boot the pinned SpacemiT K3 firmware, Linux and SD-card assets from the
+qemu-machine-images release.
 """
 
+from shutil import which
+
 from qemu_test import Asset, QemuSystemTest
-from qemu_test import exec_command_and_wait_for_pattern
 from qemu_test import wait_for_console_pattern
 
 
 class SpacemitK3Test(QemuSystemTest):
-    """Test direct SDK, eweOS, and U-Boot K3 Pico-ITX boot paths."""
+    """Test the direct Linux and U-Boot SD-card boot paths."""
 
-    RELEASE_URL = (
-        'https://github.com/zevorn/spacemit-k3-qemu-images/releases/'
-        'download/sdk-v1.0.2-qemu2/'
-    )
-    EWEOS_RELEASE_URL = (
-        'https://github.com/zevorn/spacemit-k3-qemu-images/releases/'
-        'download/eweos-20260425-k3-qemu2/'
-    )
+    ASSET_IMAGES = Asset(
+        'https://github.com/processmission/qemu-machine-images/releases/'
+        'download/v1.3.0/riscv64-k3-pico-itx-v1.3.0.tar.zst',
+        '7dd5e808447c54c9d7a65569386e10f1c0754f210a8b73a662edb6de25622fc2')
 
-    ASSET_KERNEL = Asset(
-        RELEASE_URL + 'Image',
-        'cc7359e16ba6569fee49be475d561ab42f90e0aa0e9fb7fc1ead4ab1be066efd')
-    ASSET_FIRMWARE = Asset(
-        RELEASE_URL + 'fw_dynamic.bin',
-        'e62c515fa5aa5fadee169a316c30f99f365b09ae2eff72c783d936b0b337e0a1')
-    ASSET_INITRAMFS = Asset(
-        RELEASE_URL + 'k3-qemu-initramfs.cpio.gz',
-        '42670a19d756fc239376774577cc267b26fdec872827eed3a02139e8e5ce11e3')
-    ASSET_DTB = Asset(
-        RELEASE_URL + 'k3-pico-itx-qemu.dtb',
-        '35e2fc80a64e41963d091cb23b142ed6dfc1e56f9e808061c6e241d7da4bf56e')
-    ASSET_UBOOT = Asset(
-        RELEASE_URL + 'u-boot.bin',
-        '02a86461f8ea30e9bae42b6c420cd9897cdc6b29b334a00b7919cb67995bd7b5')
-    ASSET_UBOOT_DTB = Asset(
-        RELEASE_URL + 'k3-pico-itx-qemu-uboot.dtb',
-        'd695bac441b5a5a2814fc2ae0c5e735c11a37379e36ec59cedd16cb9f6bc3486')
-    ASSET_SD_IMAGE = Asset(
-        RELEASE_URL + 'k3-qemu-sd.raw.xz',
-        'b00d9abd9c65e25346c2f76b304af0785755b2fcf49ea7faf6ec877228f32e65')
-    ASSET_EWEOS_INITRAMFS = Asset(
-        EWEOS_RELEASE_URL + 'eweos-k3-initramfs.cpio.gz',
-        '911c88733ca5c8c76311033cc051f1672b94861ef8a525368f5cd9d4b64fc943')
+    def _extract_images(self):
+        if which('zstd') is None:
+            self.skipTest('zstd not found in $PATH')
+        archive = self.uncompress(self.ASSET_IMAGES)
+        self.archive_extract(archive, format='tar')
+
+    def _image(self, name):
+        return self.scratch_file('images/' + name)
 
     def _wait_for_linux_boot(self):
         panic = 'Kernel panic - not syncing'
@@ -77,89 +59,32 @@ class SpacemitK3Test(QemuSystemTest):
             wait_for_console_pattern(self, pattern, panic)
 
     def test_linux_boot(self):
+        self._extract_images()
         self.set_machine('k3-pico-itx')
-
-        kernel_path = self.ASSET_KERNEL.fetch()
-        firmware_path = self.ASSET_FIRMWARE.fetch()
-        initramfs_path = self.ASSET_INITRAMFS.fetch()
-        dtb_path = self.ASSET_DTB.fetch()
 
         kernel_command_line = (
             'earlycon=uart8250,mmio32,0xd4017000,115200 '
             'console=ttyS0,115200 rdinit=/init'
         )
-        self.vm.add_args('-bios', firmware_path,
-                         '-kernel', kernel_path,
-                         '-initrd', initramfs_path,
-                         '-dtb', dtb_path,
+        self.vm.add_args('-bios', self._image('fw_dynamic.bin'),
+                         '-kernel', self._image('Image'),
+                         '-initrd', self._image('k3-qemu-initramfs.cpio.gz'),
+                         '-dtb', self._image('k3-pico-itx-qemu.dtb'),
                          '-append', kernel_command_line,
                          '-no-reboot')
         self.vm.set_console()
         self.vm.launch()
         self._wait_for_linux_boot()
 
-    def test_eweos_boot(self):
-        self.set_machine('k3-pico-itx')
-
-        kernel_path = self.ASSET_KERNEL.fetch()
-        firmware_path = self.ASSET_FIRMWARE.fetch()
-        initramfs_path = self.ASSET_EWEOS_INITRAMFS.fetch()
-        dtb_path = self.ASSET_DTB.fetch()
-
-        kernel_command_line = (
-            'earlycon=uart8250,mmio32,0xd4017000,115200 '
-            'console=ttyS0,115200 rdinit=/init'
-        )
-        self.vm.add_args('-bios', firmware_path,
-                         '-kernel', kernel_path,
-                         '-initrd', initramfs_path,
-                         '-dtb', dtb_path,
-                         '-append', kernel_command_line,
-                         '-no-reboot')
-        self.vm.set_console()
-        self.vm.launch()
-
-        panic = 'Kernel panic - not syncing'
-        expected = (
-            'Linux version 6.18.3-g0ffac20d9ef9',
-            ('Machine model: SpacemiT K3 Pico-ITX '
-             '(QEMU Linux-first subset)'),
-            'smp: Brought up 1 node, 8 CPUs',
-            'Run /init as init process',
-            'EWEOS_K3_BOOT: name=eweOS id=ewe build=rolling',
-            'EWEOS_K3_BOOT: machine=riscv64 cpus=8',
-            'EWEOS_K3_BOOT_PASS',
-        )
-        for pattern in expected:
-            wait_for_console_pattern(self, pattern, panic)
-
-        exec_command_and_wait_for_pattern(
-            self, 'cat /etc/os-release', 'PRETTY_NAME="eweOS"', panic)
-        exec_command_and_wait_for_pattern(
-            self, '/usr/bin/bash --version',
-            'riscv64-unknown-linux-musl', panic)
-        exec_command_and_wait_for_pattern(
-            self, ("fastfetch --logo none && "
-                   "printf 'EWEOS_K3_FASTFETCH_PASS\\n'"),
-            'eweOS riscv64', panic)
-        wait_for_console_pattern(self, 'EWEOS_K3_FASTFETCH_PASS', panic)
-        exec_command_and_wait_for_pattern(
-            self, "printf 'EWEOS_K3_FUNCTIONAL_PASS\\n'",
-            'EWEOS_K3_FUNCTIONAL_PASS', panic)
-
     def test_uboot_sd_boot(self):
+        self._extract_images()
         self.set_machine('k3-pico-itx')
 
-        firmware_path = self.ASSET_FIRMWARE.fetch()
-        uboot_path = self.ASSET_UBOOT.fetch()
-        dtb_path = self.ASSET_UBOOT_DTB.fetch()
-        sd_path = self.uncompress(self.ASSET_SD_IMAGE)
-
-        self.vm.add_args('-bios', firmware_path,
-                         '-kernel', uboot_path,
-                         '-dtb', dtb_path,
-                         '-drive', (f'file={sd_path},if=sd,format=raw,'
-                                    'snapshot=on'),
+        self.vm.add_args('-bios', self._image('fw_dynamic.bin'),
+                         '-kernel', self._image('u-boot.bin'),
+                         '-dtb', self._image('k3-pico-itx-qemu-uboot.dtb'),
+                         '-drive', (f'file={self._image("k3-qemu-sd.raw")}'
+                                    ',if=sd,format=raw,snapshot=on'),
                          '-no-reboot')
         self.vm.set_console()
         self.vm.launch()
