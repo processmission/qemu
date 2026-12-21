@@ -78,6 +78,7 @@ struct K3PicoITXState {
 
     SpacemitK3SoCState soc;
     int fdt_size;
+    bool contiguous_ddr;
 };
 
 #endif

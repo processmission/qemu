@@ -53,6 +53,16 @@ const MemMapEntry spacemit_k3_memmap[] = {
     [K3_DEV_DRAM]         = { 0x102000000,           0 },
 };
 
+#define TYPE_K3_PICO_ITX_DDR_MACHINE MACHINE_TYPE_NAME("k3-pico-itx-ddr")
+
+static hwaddr k3_pico_itx_dram_base(MachineState *machine)
+{
+    K3PicoITXState *s = K3_PICO_ITX_MACHINE(machine);
+
+    return spacemit_k3_memmap[s->contiguous_ddr ?
+                             K3_DEV_FIRMWARE : K3_DEV_DRAM].base;
+}
+
 static RISCVCPU *k3_pico_itx_hart(SpacemitK3SoCState *s, unsigned int hartid)
 {
     unsigned int cluster = hartid / K3_PICO_ITX_HARTS_PER_CLUSTER;
@@ -225,15 +235,6 @@ static void spacemit_k3_soc_realize(DeviceState *dev, Error **errp)
         system_memory, spacemit_k3_memmap[K3_DEV_DDR_TRAINING].base,
         &s->ddr_training);
 
-    memory_region_init_ram(&s->firmware, OBJECT(dev), "spacemit.k3.firmware",
-                           spacemit_k3_memmap[K3_DEV_FIRMWARE].size, errp);
-    if (*errp) {
-        return;
-    }
-    memory_region_add_subregion(system_memory,
-                                spacemit_k3_memmap[K3_DEV_FIRMWARE].base,
-                                &s->firmware);
-
     for (cluster = 0; cluster < K3_PICO_ITX_NUM_CLUSTERS; cluster++) {
         qdev_prop_set_string(DEVICE(&s->cpus[cluster]), "cpu-type",
                              ms->cpu_type);
@@ -353,8 +354,14 @@ static const TypeInfo spacemit_k3_soc_type_info = {
 static void k3_pico_itx_validate_machine(MachineState *machine)
 {
     const CpuTopology *smp = &machine->smp;
+    K3PicoITXState *s = K3_PICO_ITX_MACHINE(machine);
 
-    if (machine->ram_size != 2 * GiB) {
+    if (s->contiguous_ddr) {
+        if (machine->ram_size != 8 * GiB) {
+            error_report("k3-pico-itx-ddr requires exactly 8 GiB of RAM");
+            exit(EXIT_FAILURE);
+        }
+    } else if (machine->ram_size != 2 * GiB) {
         error_report("k3-pico-itx requires exactly 2 GiB of RAM");
         exit(EXIT_FAILURE);
     }
@@ -413,7 +420,8 @@ static void k3_pico_itx_validate_fdt(K3PicoITXState *s)
         exit(EXIT_FAILURE);
     }
 
-    offset = fdt_path_offset(machine->fdt, "/memory@102000000");
+    offset = fdt_path_offset(machine->fdt, s->contiguous_ddr ?
+                             "/memory@100000000" : "/memory@102000000");
     prop = offset >= 0 ? fdt_getprop(machine->fdt, offset, "reg", &len) : NULL;
     if (!prop || len != 4 * sizeof(*prop)) {
         error_report("k3-pico-itx DTB requires the 64-bit Linux memory node");
@@ -421,9 +429,14 @@ static void k3_pico_itx_validate_fdt(K3PicoITXState *s)
     }
     base = ((uint64_t)fdt32_to_cpu(prop[0]) << 32) | fdt32_to_cpu(prop[1]);
     size = ((uint64_t)fdt32_to_cpu(prop[2]) << 32) | fdt32_to_cpu(prop[3]);
-    if (base != spacemit_k3_memmap[K3_DEV_DRAM].base ||
+    if (base != k3_pico_itx_dram_base(machine) ||
         size != machine->ram_size) {
-        error_report("k3-pico-itx DTB memory must be 2 GiB at 0x102000000");
+        if (s->contiguous_ddr) {
+            error_report("k3-pico-itx-ddr DTB memory must be 8 GiB at "
+                         "0x100000000");
+        } else {
+            error_report("k3-pico-itx DTB memory must be 2 GiB at 0x102000000");
+        }
         exit(EXIT_FAILURE);
     }
 
@@ -435,18 +448,19 @@ static void k3_pico_itx_validate_fdt(K3PicoITXState *s)
 static void k3_pico_itx_check_loaded_payloads(MachineState *machine,
                                               RISCVBootInfo *info)
 {
-    hwaddr dram_base = spacemit_k3_memmap[K3_DEV_DRAM].base;
-    hwaddr dram_end = dram_base + machine->ram_size;
+    /* Keep the existing 32 MiB firmware load window out of payloads. */
+    hwaddr payload_base = spacemit_k3_memmap[K3_DEV_DRAM].base;
+    hwaddr dram_end = k3_pico_itx_dram_base(machine) + machine->ram_size;
 
     if (info->kernel_size &&
-        (info->image_low_addr < dram_base ||
+        (info->image_low_addr < payload_base ||
          info->image_high_addr > dram_end ||
          info->image_high_addr < info->image_low_addr)) {
         error_report("K3 -kernel payload does not fit in the DRAM window");
         exit(EXIT_FAILURE);
     }
     if (info->initrd_size &&
-        (info->initrd_start < dram_base ||
+        (info->initrd_start < payload_base ||
          info->initrd_start + info->initrd_size > dram_end ||
          info->initrd_start + info->initrd_size < info->initrd_start)) {
         error_report("K3 -initrd payload does not fit in the DRAM window");
@@ -477,13 +491,21 @@ static void k3_pico_itx_machine_init(MachineState *machine)
     hwaddr firmware_load_addr = spacemit_k3_memmap[K3_DEV_FIRMWARE].base;
     hwaddr firmware_end_addr = firmware_load_addr;
     hwaddr fdt_load_addr = 0;
+    hwaddr dram_base = k3_pico_itx_dram_base(machine);
     uint64_t kernel_entry = 0;
 
     k3_pico_itx_validate_machine(machine);
 
-    memory_region_add_subregion(system_memory,
-                                spacemit_k3_memmap[K3_DEV_DRAM].base,
-                                machine->ram);
+    memory_region_add_subregion(system_memory, dram_base, machine->ram);
+    if (!s->contiguous_ddr) {
+        memory_region_init_ram(&s->soc.firmware, OBJECT(&s->soc),
+                               "spacemit.k3.firmware",
+                               spacemit_k3_memmap[K3_DEV_FIRMWARE].size,
+                               &error_fatal);
+        memory_region_add_subregion(system_memory,
+                                    spacemit_k3_memmap[K3_DEV_FIRMWARE].base,
+                                    &s->soc.firmware);
+    }
     qdev_realize(DEVICE(&s->soc), NULL, &error_fatal);
     k3_pico_itx_attach_sd_card(s);
 
@@ -531,11 +553,10 @@ static void k3_pico_itx_machine_init(MachineState *machine)
 
     if (machine->fdt) {
         fdt_load_addr = riscv_compute_fdt_addr(
-            spacemit_k3_memmap[K3_DEV_DRAM].base, machine->ram_size,
-            machine, &boot_info);
+            dram_base, machine->ram_size, machine, &boot_info);
         if (fdt_load_addr < spacemit_k3_memmap[K3_DEV_DRAM].base ||
             fdt_load_addr + fdt_totalsize(machine->fdt) >
-                spacemit_k3_memmap[K3_DEV_DRAM].base + machine->ram_size) {
+                dram_base + machine->ram_size) {
             error_report("K3 DTB does not fit in the DRAM window");
             exit(EXIT_FAILURE);
         }
@@ -599,10 +620,34 @@ static const TypeInfo k3_pico_itx_machine_type_info = {
     .interfaces = riscv64_machine_interfaces,
 };
 
+static void k3_pico_itx_ddr_machine_instance_init(Object *obj)
+{
+    K3_PICO_ITX_MACHINE(obj)->contiguous_ddr = true;
+}
+
+static void k3_pico_itx_ddr_machine_class_init(ObjectClass *oc,
+                                               const void *data)
+{
+    MachineClass *mc = MACHINE_CLASS(oc);
+
+    /* Machine base initialization creates a new compatibility property list. */
+    k3_pico_itx_machine_class_init(oc, data);
+    mc->desc = "SpacemiT K3 Pico-ITX (X100 subset, contiguous DDR)";
+    mc->default_ram_size = 8 * GiB;
+}
+
+static const TypeInfo k3_pico_itx_ddr_machine_type_info = {
+    .name = TYPE_K3_PICO_ITX_DDR_MACHINE,
+    .parent = TYPE_K3_PICO_ITX_MACHINE,
+    .instance_init = k3_pico_itx_ddr_machine_instance_init,
+    .class_init = k3_pico_itx_ddr_machine_class_init,
+};
+
 static void spacemit_k3_register_types(void)
 {
     type_register_static(&spacemit_k3_soc_type_info);
     type_register_static(&k3_pico_itx_machine_type_info);
+    type_register_static(&k3_pico_itx_ddr_machine_type_info);
 }
 
 type_init(spacemit_k3_register_types)
