@@ -124,3 +124,11 @@ config LOONGARCH_EXTIOI
 
 config LOONGARCH_DINTC
     bool
+
+config PS2_INTC
+    bool
+    select REGISTER
+
+config PS2_IOP_INTC
+    bool
+    select REGISTER

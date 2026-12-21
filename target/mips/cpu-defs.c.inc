@@ -56,6 +56,22 @@
 const mips_def_t mips_defs[] =
 {
     {
+        /*
+         * The R3000A, the I/O processor of the PlayStation 2, without an
+         * FPU or a TLB.  CU1-CU3 and the parity bits of Status are fixed.
+         */
+        .name = "R3000A",
+        .CP0_PRid = 0x0000001f,
+        .CP0_Config0 = MMU_TYPE_R3000 << CP0C0_MT,
+        .CCRes = 1,
+        .CP0_Status_rw_bitmask = 0x1043ff3f,
+        .SEGBITS = 32,
+        .PABITS = 32,
+        .insn_flags = CPU_MIPS1,
+        .mmu_type = MMU_TYPE_R3000,
+        .cp0_kuie_stack = true,
+    },
+    {
         .name = "4Kc",
         .CP0_PRid = 0x00018000,
         .CP0_Config0 = MIPS_CONFIG0 | (MMU_TYPE_R4000 << CP0C0_MT),
@@ -567,6 +583,34 @@ const mips_def_t mips_defs[] =
         .SEGBITS = 40,
         .PABITS = 36,
         .insn_flags = CPU_MIPS3,
+        .mmu_type = MMU_TYPE_R4000,
+    },
+    {
+        /*
+         * The Sony/Toshiba R5900, the Emotion Engine core of the
+         * PlayStation 2.  The Toshiba TX System RISC TX79 Core Architecture
+         * manual (https://wiki.qemu.org/File:C790.pdf) describes the C790,
+         * a follow-up to the R5900.  The R5900 FPU is not IEEE 754-1985
+         * compliant (no NaN, infinities or denormals, round-to-zero only,
+         * single precision only) and is enabled in a later patch once its
+         * TX79 implementation is in place.
+         *
+         * Note: Config1 is only used internally; the R5900 has only Config0.
+         */
+        .name = "R5900",
+        .CP0_PRid = 0x00002E20,
+        /* No L2 cache, icache size 16k, dcache size 8k, uncached coherency. */
+        .CP0_Config0 = (0x2 << 9) | (0x1 << 6) | (0x2 << CP0C0_K0),
+        .CP0_Config1 = (1 << CP0C1_FP) | (47 << CP0C1_MMU),
+        /* Count increments at the CPU clock. */
+        .CCRes = 1,
+        .CP0_Status_rw_bitmask = 0xF4C79C1F,
+        .CP1_fcr0 = (0x2E << FCR0_PRID) | (0x30 << FCR0_REV),
+        .CP1_fcr31 = 0x1,
+        .CP1_fcr31_rw_bitmask = 0x0083FFFC,
+        .SEGBITS = 32,
+        .PABITS = 32,
+        .insn_flags = CPU_MIPS3 | INSN_R5900 | ASE_MMI,
         .mmu_type = MMU_TYPE_R4000,
     },
     {

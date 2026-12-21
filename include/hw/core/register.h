@@ -193,6 +193,20 @@ RegisterInfoArray *register_init_block8(DeviceState *owner,
                                         bool debug_enabled,
                                         uint64_t memory_size);
 
+/**
+ * register_init_block16:
+ * Same as register_init_block8(), for a block of 16-bit registers.
+ * Each @rae entry's addr must be 2-byte aligned and index within @data,
+ * and @memory_size sets the size of the returned MemoryRegion.
+ */
+RegisterInfoArray *register_init_block16(DeviceState *owner,
+                                         const RegisterAccessInfo *rae,
+                                         int num, RegisterInfo *ri,
+                                         uint16_t *data,
+                                         const MemoryRegionOps *ops,
+                                         bool debug_enabled,
+                                         uint64_t memory_size);
+
 RegisterInfoArray *register_init_block32(DeviceState *owner,
                                          const RegisterAccessInfo *rae,
                                          int num, RegisterInfo *ri,

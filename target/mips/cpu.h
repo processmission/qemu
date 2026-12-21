@@ -67,6 +67,22 @@ struct CPUMIPSFPUContext {
     /* fcsr */
     uint32_t fcr31_rw_bitmask;
     uint32_t fcr31;
+    /* TX79 FPU accumulator, for ADDA/MULA/MADD and related instructions. */
+    uint32_t tx79_acc;
+/* The TX79 FCR31: C, the I/D/O/U flags and their sticky SI/SD/SO/SU. */
+#define TX79_FCR31_C           (1 << 23)
+#define TX79_FCR31_I           (1 << 17)
+#define TX79_FCR31_D           (1 << 16)
+#define TX79_FCR31_O           (1 << 15)
+#define TX79_FCR31_U           (1 << 14)
+#define TX79_FCR31_SI          (1 << 6)
+#define TX79_FCR31_SD          (1 << 5)
+#define TX79_FCR31_SO          (1 << 4)
+#define TX79_FCR31_SU          (1 << 3)
+#define TX79_FCR31_OU          (TX79_FCR31_O | TX79_FCR31_U)
+#define TX79_FCR31_SOU         (TX79_FCR31_SO | TX79_FCR31_SU)
+#define TX79_FCR31_MASK        0x0083c078
+#define TX79_FCR31_ONES        0x01000001
 #define FCR31_FS 24
 #define FCR31_ABS2008 19
 #define FCR31_NAN2008 18
@@ -476,6 +492,8 @@ struct TCState {
      * and the upper halves in gpr_hi[].
      */
     uint64_t gpr_hi[32];
+    /* TX79 shift amount register (in TCState alongside GPR, HI and LO). */
+    uint64_t sa;
 #endif /* TARGET_MIPS64 */
     target_ulong PC;
     target_ulong HI[MIPS_DSP_ACC];
@@ -654,6 +672,12 @@ typedef struct CPUArchState {
 # define CP0EnLo_RI 31
 # define CP0EnLo_XI 30
 #endif
+/*
+ * R5900: EntryLo0 bit 31 (S) maps the 16 KiB scratchpad RAM; PageMask, V
+ * and D are ignored.  Shares bit 31 with 32-bit CP0EnLo_RI (unused on
+ * R5900); only meaningful when INSN_R5900 is set.
+ */
+#define CP0EnLo0_S 31
     int32_t CP0_GlobalNumber;
 #define CP0GN_VPId 0
 /*
@@ -818,6 +842,19 @@ typedef struct CPUArchState {
 #define CP0St_TS    21
 #define CP0St_SR    20
 #define CP0St_NMI   19
+/* TX79: Status.EDI (17) and EIE (16); EIE shares bit 16 with MIPS I IsC. */
+#define CP0St_TX79_EDI   17
+#define CP0St_TX79_EIE   16
+/*
+ * MIPS I: Status.IsC (bit 16, shared with TX79 EIE) and Status.KUc
+ * (bit 1, shared with MIPS II+ EXL), plus the 6-bit KU/IE stack.
+ */
+#define CP0St_IsC        16
+#define CP0St_KUc        1
+#define CP0St_KUIE_MASK      0x3f
+#define CP0St_KUIE_PUSH_MASK 0x3c
+#define CP0St_KUIE_POP_MASK  0x0f
+#define CP0St_KUIE_SHIFT     2
 #define CP0St_IM    8
 #define CP0St_KX    7
 #define CP0St_SX    6
@@ -1110,6 +1147,15 @@ typedef struct CPUArchState {
     int32_t CP0_DESAVE;
     target_ulong CP0_KScratch[MIPS_KSCRATCH_NUM];
 /*
+ * MIPS I implementation (R3000 series) CP0 Registers 3, 5, 7, 9 and 11:
+ * breakpoint registers
+ */
+    int32_t CP0_BPC;
+    int32_t CP0_BDA;
+    int32_t CP0_DCIC;
+    int32_t CP0_BDAM;
+    int32_t CP0_BPCM;
+/*
  * Loongson CSR CPUCFG registers
  */
     uint32_t lcsr_cpucfg1;
@@ -1234,6 +1280,12 @@ typedef struct CPUArchState {
 #endif
 
     const mips_def_t *cpu_model;
+#ifndef CONFIG_USER_ONLY
+    /* TX79 CPCOND0 input line (driven by the DMAC on the PlayStation 2). */
+    int32_t tx79_cpcond0;
+    /* Transient upper 64 bits from r5900_vf_read() (single BQL acquisition). */
+    uint64_t r5900_cop2_hi;
+#endif
     QEMUTimer *timer; /* Internal timer */
     target_ulong exception_base; /* ExceptionBase input to the core */
 } CPUMIPSState;
@@ -1257,8 +1309,14 @@ struct ArchCPU {
 
     CPUMIPSMVPContext *mvp;
 
+#ifndef CONFIG_USER_ONLY
+    /* R5900 coprocessor 2, an object with the r5900-cop2 interface */
+    Object *cop2;
+#endif
+
     /* Properties */
     bool is_big_endian;
+    uint64_t scratchpad_base;
 };
 
 /**

@@ -23,6 +23,7 @@
 #include "cpu.h"
 #include "internal.h"
 #include "exec/cputlb.h"
+#include "exec/tlb-flags.h"
 #include "exec/page-protection.h"
 #include "exec/target_page.h"
 #include "accel/tcg/cpu-ldst.h"
@@ -31,6 +32,17 @@
 #include "exec/helper-proto.h"
 
 /* TLB management */
+/* 1k pages are not supported.  An R5900 scratchpad entry maps 16 KiB. */
+#define R5900_SPR_MASK 0x3fff
+
+static target_ulong r4k_tlb_mask(const r4k_tlb_t *tlb)
+{
+    if (tlb->S) {
+        return R5900_SPR_MASK;
+    }
+    return tlb->PageMask | ~(TARGET_PAGE_MASK << 1);
+}
+
 static void r4k_mips_tlb_flush_extra(CPUMIPSState *env, int first)
 {
     /* Discard entries from env->tlb[first] onwards.  */
@@ -74,7 +86,10 @@ static void r4k_fill_tlb(CPUMIPSState *env, int idx)
     tlb->C0 = (env->CP0_EntryLo0 >> 3) & 0x7;
     tlb->XI0 = (env->CP0_EntryLo0 >> CP0EnLo_XI) & 1;
     tlb->RI0 = (env->CP0_EntryLo0 >> CP0EnLo_RI) & 1;
-    tlb->PFN[0] = (get_tlb_pfn_from_entrylo(env->CP0_EntryLo0) & ~mask) << 12;
+    tlb->S = (env->insn_flags & INSN_R5900) &&
+             extract64(env->CP0_EntryLo0, CP0EnLo0_S, 1);
+    tlb->PFN[0] = (get_tlb_pfn_from_entrylo(env->CP0_EntryLo0 &
+                   ~((uint64_t)tlb->S << CP0EnLo0_S)) & ~mask) << 12;
     tlb->V1 = (env->CP0_EntryLo1 & 2) != 0;
     tlb->D1 = (env->CP0_EntryLo1 & 4) != 0;
     tlb->C1 = (env->CP0_EntryLo1 >> 3) & 0x7;
@@ -120,7 +135,7 @@ static void r4k_helper_tlbwi(CPUMIPSState *env)
     uint16_t ASID = env->CP0_EntryHi & env->CP0_EntryHi_ASID_mask;
     uint32_t MMID = env->CP0_MemoryMapID;
     uint32_t tlb_mmid;
-    bool EHINV, G, V0, D0, V1, D1, XI0, XI1, RI0, RI1;
+    bool EHINV, G, V0, D0, V1, D1, XI0, XI1, RI0, RI1, S;
     r4k_tlb_t *tlb;
     int idx;
 
@@ -142,13 +157,15 @@ static void r4k_helper_tlbwi(CPUMIPSState *env)
     D1 = (env->CP0_EntryLo1 & 4) != 0;
     XI1 = (env->CP0_EntryLo1 >> CP0EnLo_XI) &1;
     RI1 = (env->CP0_EntryLo1 >> CP0EnLo_RI) &1;
+    S = (env->insn_flags & INSN_R5900) &&
+        extract64(env->CP0_EntryLo0, CP0EnLo0_S, 1);
 
     tlb_mmid = mi ? tlb->MMID : (uint32_t) tlb->ASID;
     /*
      * Discard cached TLB entries, unless tlbwi is just upgrading access
      * permissions on the current entry.
      */
-    if (tlb->VPN != VPN || tlb_mmid != MMID || tlb->G != G ||
+    if (tlb->VPN != VPN || tlb_mmid != MMID || tlb->G != G || tlb->S != S ||
         (!tlb->EHINV && EHINV) ||
         (tlb->V0 && !V0) || (tlb->D0 && !D0) ||
         (!tlb->XI0 && XI0) || (!tlb->RI0 && RI0) ||
@@ -184,8 +201,7 @@ static void r4k_helper_tlbp(CPUMIPSState *env)
     MMID = mi ? MMID : (uint32_t) ASID;
     for (i = 0; i < env->tlb->nb_tlb; i++) {
         tlb = &env->tlb->mmu.r4k.tlb[i];
-        /* 1k pages are not supported. */
-        mask = tlb->PageMask | ~(TARGET_PAGE_MASK << 1);
+        mask = r4k_tlb_mask(tlb);
         tag = env->CP0_EntryHi & ~mask;
         VPN = tlb->VPN & ~mask;
 #if defined(TARGET_MIPS64)
@@ -203,8 +219,7 @@ static void r4k_helper_tlbp(CPUMIPSState *env)
         /* No match.  Discard any shadow entries, if any of them match.  */
         for (i = env->tlb->nb_tlb; i < env->tlb->tlb_in_use; i++) {
             tlb = &env->tlb->mmu.r4k.tlb[i];
-            /* 1k pages are not supported. */
-            mask = tlb->PageMask | ~(TARGET_PAGE_MASK << 1);
+            mask = r4k_tlb_mask(tlb);
             tag = env->CP0_EntryHi & ~mask;
             VPN = tlb->VPN & ~mask;
 #if defined(TARGET_MIPS64)
@@ -265,7 +280,8 @@ static void r4k_helper_tlbr(CPUMIPSState *env)
         env->CP0_EntryLo0 = tlb->G | (tlb->V0 << 1) | (tlb->D0 << 2) |
                         ((uint64_t)tlb->RI0 << CP0EnLo_RI) |
                         ((uint64_t)tlb->XI0 << CP0EnLo_XI) | (tlb->C0 << 3) |
-                        get_entrylo_pfn_from_tlb(tlb->PFN[0] >> 12);
+                        get_entrylo_pfn_from_tlb(tlb->PFN[0] >> 12) |
+                        ((uint64_t)tlb->S << CP0EnLo0_S);
         env->CP0_EntryLo1 = tlb->G | (tlb->V1 << 1) | (tlb->D1 << 2) |
                         ((uint64_t)tlb->RI1 << CP0EnLo_RI) |
                         ((uint64_t)tlb->XI1 << CP0EnLo_XI) | (tlb->C1 << 3) |
@@ -403,8 +419,7 @@ static int r4k_map_address(CPUMIPSState *env, hwaddr *physical, int *prot,
 
     for (i = 0; i < env->tlb->tlb_in_use; i++) {
         r4k_tlb_t *tlb = &env->tlb->mmu.r4k.tlb[i];
-        /* 1k pages are not supported. */
-        target_ulong mask = tlb->PageMask | ~(TARGET_PAGE_MASK << 1);
+        target_ulong mask = r4k_tlb_mask(tlb);
         target_ulong tag = address & ~mask;
         target_ulong VPN = tlb->VPN & ~mask;
 #if defined(TARGET_MIPS64)
@@ -415,7 +430,22 @@ static int r4k_map_address(CPUMIPSState *env, hwaddr *physical, int *prot,
         tlb_mmid = mi ? tlb->MMID : (uint32_t) tlb->ASID;
         if ((tlb->G == 1 || tlb_mmid == MMID) && VPN == tag && !tlb->EHINV) {
             /* TLB match */
-            int n = !!(address & mask & ~(mask >> 1));
+            int n;
+
+            if (tlb->S) {
+                uint64_t spr_base = env_archcpu(env)->scratchpad_base;
+
+                if (spr_base == UINT64_MAX) {
+                    qemu_log_mask(LOG_UNIMP,
+                                  "R5900 scratchpad TLB entry without "
+                                  "scratchpad-base\n");
+                    return TLBRET_NOMATCH;
+                }
+                *physical = spr_base | (address & mask);
+                *prot = PAGE_READ | PAGE_WRITE | PAGE_EXEC;
+                return TLBRET_MATCH;
+            }
+            n = !!(address & mask & ~(mask >> 1));
             /* Check access rights */
             if (!(n ? tlb->V1 : tlb->V0)) {
                 return TLBRET_INVALID;
@@ -449,10 +479,25 @@ static void no_mmu_init(CPUMIPSState *env, const mips_def_t *def)
     env->tlb->map_address = &no_mmu_map_address;
 }
 
+/* R3000-style MMU without a TLB: KUSEG and KSEG2 are identity-mapped. */
+static int r3000_map_address(CPUMIPSState *env, hwaddr *physical, int *prot,
+                             target_ulong address, MMUAccessType access_type)
+{
+    *physical = (uint32_t)address;
+    *prot = PAGE_READ | PAGE_WRITE | PAGE_EXEC;
+    return TLBRET_MATCH;
+}
+
 static void fixed_mmu_init(CPUMIPSState *env, const mips_def_t *def)
 {
     env->tlb->nb_tlb = 1;
     env->tlb->map_address = &fixed_mmu_map_address;
+}
+
+static void r3000_mmu_init(CPUMIPSState *env, const mips_def_t *def)
+{
+    env->tlb->nb_tlb = 1;
+    env->tlb->map_address = &r3000_map_address;
 }
 
 static void r4k_mmu_init(CPUMIPSState *env, const mips_def_t *def)
@@ -482,6 +527,8 @@ void mmu_init(CPUMIPSState *env, const mips_def_t *def)
         fixed_mmu_init(env, def);
         break;
     case MMU_TYPE_R3000:
+        r3000_mmu_init(env, def);
+        break;
     case MMU_TYPE_R6000:
     case MMU_TYPE_R8000:
     default:
@@ -906,6 +953,26 @@ refill:
 }
 #endif
 
+/*
+ * With Status.IsC set, MIPS I stores to RAM and ROM only reach the data
+ * cache and are dropped via TLB_DISCARD_WRITE; stores to devices go through.
+ */
+static bool mips_store_isolated(CPUState *cs, hwaddr physical)
+{
+    CPUMIPSState *env = cpu_env(cs);
+    MemoryRegion *mr;
+    hwaddr xlat, len = 1;
+
+    if (!mips_cp0_has_kuie_stack(env) ||
+        !(env->CP0_Status & (1 << CP0St_IsC))) {
+        return false;
+    }
+    RCU_READ_LOCK_GUARD();
+    mr = address_space_translate(cs->as, physical, &xlat, &len, false,
+                                 MEMTXATTRS_UNSPECIFIED);
+    return memory_region_is_ram(mr) || memory_region_is_romd(mr);
+}
+
 bool mips_cpu_tlb_fill(CPUState *cs, vaddr address, int size,
                        MMUAccessType access_type, int mmu_idx,
                        bool probe, uintptr_t retaddr)
@@ -932,9 +999,22 @@ bool mips_cpu_tlb_fill(CPUState *cs, vaddr address, int size,
         break;
     }
     if (ret == TLBRET_MATCH) {
-        tlb_set_page(cs, address & TARGET_PAGE_MASK,
-                     physical & TARGET_PAGE_MASK, prot,
-                     mmu_idx, TARGET_PAGE_SIZE);
+        CPUTLBEntryFull full = {
+            .phys_addr = physical & TARGET_PAGE_MASK,
+            .attrs = MEMTXATTRS_UNSPECIFIED,
+            .prot = prot,
+            .lg_page_size = TARGET_PAGE_BITS,
+        };
+
+        if (mips_store_isolated(cs, physical & TARGET_PAGE_MASK)) {
+            if (access_type == MMU_DATA_STORE) {
+                full.prot = PAGE_WRITE;
+                full.tlb_fill_flags = TLB_DISCARD_WRITE;
+            } else {
+                full.prot &= ~PAGE_WRITE;
+            }
+        }
+        tlb_set_page_full(cs, mmu_idx, address & TARGET_PAGE_MASK, &full);
         return true;
     }
 #if !defined(TARGET_MIPS64)
@@ -1036,6 +1116,41 @@ static inline void set_badinstr_registers(CPUMIPSState *env)
     }
 }
 
+/* MIPS I exception entry: push the KU/IE stack, no EXL. */
+static void mips_kuie_enter_exception(CPUMIPSState *env, int cause)
+{
+    env->CP0_EPC = exception_resume_pc(env);
+    if (env->hflags & MIPS_HFLAG_BMASK) {
+        env->CP0_Cause |= (1U << CP0Ca_BD);
+    } else {
+        env->CP0_Cause &= ~(1U << CP0Ca_BD);
+    }
+    env->hflags &= ~MIPS_HFLAG_BMASK;
+    env->CP0_Status = (env->CP0_Status & ~CP0St_KUIE_MASK) |
+                      ((env->CP0_Status << CP0St_KUIE_SHIFT) &
+                       CP0St_KUIE_PUSH_MASK);
+    compute_hflags(env);
+    if (env->CP0_Status & (1 << CP0St_BEV)) {
+        env->active_tc.PC = env->exception_base + 0x180;
+    } else {
+        env->active_tc.PC = KSEG0_BASE + 0x80;
+    }
+    env->CP0_Cause = (env->CP0_Cause & ~(0x1f << CP0Ca_EC)) |
+                     (cause << CP0Ca_EC);
+}
+
+/* Set MIPS64 operation and address wrapping mode on exception entry. */
+static void mips_exception_set_addr_mode(CPUMIPSState *env)
+{
+    if (env->insn_flags & ISA_MIPS3) {
+        env->hflags |= MIPS_HFLAG_64;
+        if (!(env->insn_flags & (ISA_MIPS_R6 | INSN_R5900)) ||
+            env->CP0_Status & (1 << CP0St_KX)) {
+            env->hflags &= ~MIPS_HFLAG_AWRAP;
+        }
+    }
+}
+
 void mips_cpu_do_interrupt(CPUState *cs)
 {
     MIPSCPU *cpu = MIPS_CPU(cs);
@@ -1095,13 +1210,7 @@ void mips_cpu_do_interrupt(CPUState *cs)
         env->CP0_DEPC = exception_resume_pc(env);
         env->hflags &= ~MIPS_HFLAG_BMASK;
  enter_debug_mode:
-        if (env->insn_flags & ISA_MIPS3) {
-            env->hflags |= MIPS_HFLAG_64;
-            if (!(env->insn_flags & ISA_MIPS_R6) ||
-                env->CP0_Status & (1 << CP0St_KX)) {
-                env->hflags &= ~MIPS_HFLAG_AWRAP;
-            }
-        }
+        mips_exception_set_addr_mode(env);
         env->hflags |= MIPS_HFLAG_DM | MIPS_HFLAG_CP0;
         env->hflags &= ~(MIPS_HFLAG_KSU);
         /* EJTAG probe trap enable is not implemented... */
@@ -1124,13 +1233,7 @@ void mips_cpu_do_interrupt(CPUState *cs)
         env->CP0_ErrorEPC = exception_resume_pc(env);
         env->hflags &= ~MIPS_HFLAG_BMASK;
         env->CP0_Status |= (1 << CP0St_ERL) | (1 << CP0St_BEV);
-        if (env->insn_flags & ISA_MIPS3) {
-            env->hflags |= MIPS_HFLAG_64;
-            if (!(env->insn_flags & ISA_MIPS_R6) ||
-                env->CP0_Status & (1 << CP0St_KX)) {
-                env->hflags &= ~MIPS_HFLAG_AWRAP;
-            }
-        }
+        mips_exception_set_addr_mode(env);
         env->hflags |= MIPS_HFLAG_CP0;
         env->hflags &= ~(MIPS_HFLAG_KSU);
         if (!(env->CP0_Status & (1 << CP0St_EXL))) {
@@ -1141,7 +1244,10 @@ void mips_cpu_do_interrupt(CPUState *cs)
         break;
     case EXCP_EXT_INTERRUPT:
         cause = 0;
-        if (env->CP0_Cause & (1 << CP0Ca_IV)) {
+        if (env->insn_flags & INSN_R5900) {
+            /* The R5900 has no Cause.IV: interrupts use offset 0x200. */
+            offset = 0x200;
+        } else if (env->CP0_Cause & (1 << CP0Ca_IV)) {
             uint32_t spacing = (env->CP0_IntCtl >> CP0IntCtl_VS) & 0x1f;
 
             if ((env->CP0_Status & (1 << CP0St_BEV)) || spacing == 0) {
@@ -1299,6 +1405,10 @@ void mips_cpu_do_interrupt(CPUState *cs)
         cause = 30;
         offset = 0x100;
  set_EPC:
+        if (mips_cp0_has_kuie_stack(env)) {
+            mips_kuie_enter_exception(env, cause);
+            break;
+        }
         if (!(env->CP0_Status & (1 << CP0St_EXL))) {
             env->CP0_EPC = exception_resume_pc(env);
             if (update_badinstr) {
@@ -1310,13 +1420,7 @@ void mips_cpu_do_interrupt(CPUState *cs)
                 env->CP0_Cause &= ~(1U << CP0Ca_BD);
             }
             env->CP0_Status |= (1 << CP0St_EXL);
-            if (env->insn_flags & ISA_MIPS3) {
-                env->hflags |= MIPS_HFLAG_64;
-                if (!(env->insn_flags & ISA_MIPS_R6) ||
-                    env->CP0_Status & (1 << CP0St_KX)) {
-                    env->hflags &= ~MIPS_HFLAG_AWRAP;
-                }
-            }
+            mips_exception_set_addr_mode(env);
             env->hflags |= MIPS_HFLAG_CP0;
             env->hflags &= ~(MIPS_HFLAG_KSU);
         }
@@ -1410,9 +1514,8 @@ void r4k_invalidate_tlb(CPUMIPSState *env, int idx, int use_extra)
         return;
     }
 
-    /* 1k pages are not supported. */
-    mask = tlb->PageMask | ~(TARGET_PAGE_MASK << 1);
-    if (tlb->V0) {
+    mask = r4k_tlb_mask(tlb);
+    if (tlb->V0 || tlb->S) {
         addr = tlb->VPN & ~mask;
 #if defined(TARGET_MIPS64)
         if (addr >= (0xFFFFFFFF80000000ULL & env->SEGMask)) {
@@ -1425,7 +1528,7 @@ void r4k_invalidate_tlb(CPUMIPSState *env, int idx, int use_extra)
             addr += TARGET_PAGE_SIZE;
         }
     }
-    if (tlb->V1) {
+    if (tlb->V1 || tlb->S) {
         addr = (tlb->VPN & ~mask) | ((mask >> 1) + 1);
 #if defined(TARGET_MIPS64)
         if (addr >= (0xFFFFFFFF80000000ULL & env->SEGMask)) {

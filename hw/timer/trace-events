@@ -133,3 +133,8 @@ imx_epit_cmp(uint32_t sr) "sr was %d"
 stc8g_pca_channel_event(unsigned channel, uint16_t count) "channel=%u count=0x%04x"
 stc8g_pca_output(unsigned channel, bool level, uint16_t count) "channel=%u level=%d count=0x%04x"
 stc8g_pca_overflow(void) "counter overflow"
+
+# ps2_iop_rcnt.c
+ps2_iop_rcnt_read(int n, uint64_t reg, uint64_t value) "counter %d reg 0x%" PRIx64 " value 0x%08" PRIx64
+ps2_iop_rcnt_write(int n, uint64_t reg, uint64_t value) "counter %d reg 0x%" PRIx64 " value 0x%08" PRIx64
+ps2_iop_rcnt_irq(int n, int overflow) "counter %d overflow %d"

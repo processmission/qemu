@@ -83,6 +83,8 @@ struct mips_def_t {
     uint32_t lcsr_cpucfg2;
     uint64_t insn_flags;
     enum mips_mmu_types mmu_type;
+    /* MIPS I CP0: Status has a KU/IE stack instead of EXL/ERL, and RFE. */
+    bool cp0_kuie_stack;
 };
 
 extern const char regnames[32][3];
@@ -102,6 +104,11 @@ void mips_octeon_llm_store(QTree **treep, uint64_t addr, uint64_t value);
 #define KSEG1_BASE      ((target_ulong)(int32_t)0xA0000000UL)
 #define KSEG2_BASE      ((target_ulong)(int32_t)0xC0000000UL)
 #define KSEG3_BASE      ((target_ulong)(int32_t)0xE0000000UL)
+
+static inline bool mips_cp0_has_kuie_stack(const CPUMIPSState *env)
+{
+    return env->cpu_model->cp0_kuie_stack;
+}
 
 #if !defined(CONFIG_USER_ONLY)
 
@@ -138,6 +145,8 @@ struct r4k_tlb_t {
     unsigned int RI0:1;
     unsigned int RI1:1;
     unsigned int EHINV:1;
+    /* R5900: maps the 16 KiB scratchpad; V, D and PageMask are ignored. */
+    unsigned int S:1;
     uint64_t PFN[2];
 };
 
@@ -167,10 +176,16 @@ extern const VMStateDescription vmstate_mips_cpu;
 
 static inline bool cpu_mips_hw_interrupts_enabled(CPUMIPSState *env)
 {
+    if (mips_cp0_has_kuie_stack(env)) {
+        return env->CP0_Status & (1 << CP0St_IE);
+    }
     return (env->CP0_Status & (1 << CP0St_IE)) &&
         !(env->CP0_Status & (1 << CP0St_EXL)) &&
         !(env->CP0_Status & (1 << CP0St_ERL)) &&
         !(env->hflags & MIPS_HFLAG_DM) &&
+        /* The R5900 has an extra master interrupt enable, Status.EIE. */
+        (!(env->insn_flags & INSN_R5900) ||
+         (env->CP0_Status & (1 << CP0St_TX79_EIE))) &&
         /*
          * Note that the TCStatus IXMT field is initialized to zero,
          * and only MT capable cores can set it to one. So we don't
@@ -220,6 +235,12 @@ void cpu_mips_stop_count(CPUMIPSState *env);
 
 static inline void mips_env_set_pc(CPUMIPSState *env, target_ulong value)
 {
+    /* Without a compressed ISA, an odd PC takes an address error. */
+    if (!(env->insn_flags & (ASE_MIPS16 | ASE_MICROMIPS | ISA_NANOMIPS32))) {
+        env->active_tc.PC = value;
+        env->hflags &= ~MIPS_HFLAG_M16;
+        return;
+    }
     env->active_tc.PC = value & ~(target_ulong)1;
     if (value & 1) {
         env->hflags |= MIPS_HFLAG_M16;
@@ -309,24 +330,34 @@ static inline void compute_hflags(CPUMIPSState *env)
                      MIPS_HFLAG_AWRAP | MIPS_HFLAG_DSP | MIPS_HFLAG_DSP_R2 |
                      MIPS_HFLAG_DSP_R3 | MIPS_HFLAG_SBRI | MIPS_HFLAG_MSA |
                      MIPS_HFLAG_FRE | MIPS_HFLAG_ELPA | MIPS_HFLAG_ERL);
-    if (env->CP0_Status & (1 << CP0St_ERL)) {
-        env->hflags |= MIPS_HFLAG_ERL;
-    }
-    if (!(env->CP0_Status & (1 << CP0St_EXL)) &&
-        !(env->CP0_Status & (1 << CP0St_ERL)) &&
-        !(env->hflags & MIPS_HFLAG_DM)) {
-        env->hflags |= (env->CP0_Status >> CP0St_KSU) &
-                       MIPS_HFLAG_KSU;
+    if (mips_cp0_has_kuie_stack(env)) {
+        if (env->CP0_Status & (1 << CP0St_KUc)) {
+            env->hflags |= MIPS_HFLAG_UM;
+        }
+    } else {
+        if (env->CP0_Status & (1 << CP0St_ERL)) {
+            env->hflags |= MIPS_HFLAG_ERL;
+        }
+        if (!(env->CP0_Status & (1 << CP0St_EXL)) &&
+            !(env->CP0_Status & (1 << CP0St_ERL)) &&
+            !(env->hflags & MIPS_HFLAG_DM)) {
+            env->hflags |= (env->CP0_Status >> CP0St_KSU) &
+                           MIPS_HFLAG_KSU;
+        }
     }
 #if defined(TARGET_MIPS64)
     if ((env->insn_flags & ISA_MIPS3) &&
         (((env->hflags & MIPS_HFLAG_KSU) != MIPS_HFLAG_UM) ||
          (env->CP0_Status & (1 << CP0St_PX)) ||
-         (env->CP0_Status & (1 << CP0St_UX)))) {
+         (env->CP0_Status & (1 << CP0St_UX)) ||
+         /* The R5900 has 64-bit operations in all modes. */
+         (env->insn_flags & INSN_R5900))) {
         env->hflags |= MIPS_HFLAG_64;
     }
 
-    if (!(env->insn_flags & ISA_MIPS3)) {
+    if (!(env->insn_flags & ISA_MIPS3) ||
+        /* The R5900 has 32-bit addresses in all modes. */
+        (env->insn_flags & INSN_R5900)) {
         env->hflags |= MIPS_HFLAG_AWRAP;
     } else if (((env->hflags & MIPS_HFLAG_KSU) == MIPS_HFLAG_UM) &&
                !(env->CP0_Status & (1 << CP0St_UX))) {

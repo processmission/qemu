@@ -42,6 +42,7 @@ typedef struct DisasContext {
     bool mvh;
     bool eva;
     bool sc;
+    bool cp0_kuie_stack;
     int CP0_LLAddr_shift;
     bool ps;
     bool vp;

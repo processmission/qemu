@@ -1,0 +1,56 @@
+Sony PlayStation 2 lite BIOS (ps2-lite-bios)
+============================================
+
+ps2-lite-bios is a small GPL-2.0-or-later boot ROM for QEMU's ``ps2``
+machine (``qemu-system-mips64el -M ps2 -kernel <vmlinux>``).  It lets the
+Emotion Engine (R5900) and the real I/O processor (R3000A) boot a 32-bit
+little-endian Linux ELF kernel without requiring a Sony PlayStation 2 BIOS
+dump.
+
+Memory layout
+-------------
+
+ROM (mapped at ``0xbfc00000``, maximum size 32 KiB):
+
+- ``0xbfc00000``: shared EE/IOP reset vector (splits by CP0 ``PRId``)
+- ``0xbfc00040``: board-patched header (``"PS2L"``, version ``1``, EE entry)
+- ``0xbfc00800``: EE stage (waits for ``SIF_BOOTEND``, jumps to EE entry)
+- ``0xbfc02000``: IOP stage (copies kernel to IOP RAM and clears ``.bss``)
+- ``.romdir``: 16-byte aligned ``ROMDIR`` (``RESET``, ``ROMDIR``, ``EXTINFO``,
+  ``ROMVER`` ``0230EC20040614``, ``IOPKERN``, ``ADDDRV``)
+
+IOP RAM (2 MiB, ``0x00000000``..``0x001fffff``):
+
+- ``0x00000080``: IOP general exception vector (installed by ``iop_start``)
+- ``0x00000800``: linked list of loaded IOP modules (``_module_list``)
+- ``0x00001000``: IOP microkernel ``.text`` / ``.rodata`` / ``.data`` / ``.bss``
+- ``_bss_end``..``0x001fffff``: first-fit IOP heap (16-byte aligned)
+
+Building
+--------
+
+``ps2-lite-bios`` targets the 32-bit little-endian MIPS I (R3000) IOP and
+therefore requires a 32-bit little-endian MIPS cross-compiler (``mipsel-*``),
+not a 64-bit ``mips64el`` ABI compiler.  When QEMU's ``configure`` is run
+with ``--target-list=mips64el-softmmu`` and finds a ``mipsel-softmmu``
+cross-compiler, it generates ``pc-bios/ps2-lite-bios/config.mak`` in the
+build directory.
+
+To rebuild the image manually in a separate build directory::
+
+  mkdir -p build-bios && cd build-bios
+  cat > config.mak <<'EOF'
+  SRC_DIR=/path/to/qemu/pc-bios/ps2-lite-bios
+  CC=mipsel-linux-gnu-gcc
+  LD=mipsel-linux-gnu-ld
+  OBJCOPY=mipsel-linux-gnu-objcopy
+  EOF
+  make -f /path/to/qemu/pc-bios/ps2-lite-bios/Makefile
+
+The prebuilt image checked into ``pc-bios/ps2-lite-bios.bin`` is NOT
+automatically overwritten by a normal QEMU build; after modifying sources
+under ``pc-bios/ps2-lite-bios/``, rebuild ``ps2-lite-bios.bin``, copy it
+into ``pc-bios/ps2-lite-bios.bin``, and update the toolchain version and
+SHA256 recorded in ``pc-bios/README``.
+
+SPDX-License-Identifier: GPL-2.0-or-later
