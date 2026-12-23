@@ -2,23 +2,20 @@
 #
 # Functional test that directly boots an AX650X Ubuntu eMMC image
 #
+# Copyright (c) 2026 Process Mission
+#
 # SPDX-License-Identifier: GPL-2.0-or-later
 
 from qemu_test import Asset, LinuxKernelTest
+from qemu_test import skipBigDataTest, skipIfMissingCommands
 
 
 class AX650XUbuntuMachine(LinuxKernelTest):
 
-    ASSET_URL = (
-        'https://github.com/processmission/qemu/releases/download/'
-        'ax650x-ubuntu-22.04-qemu1/'
-    )
-    ASSET_KERNEL = Asset(
-        ASSET_URL + 'Image-5.15.73-axera',
-        '9e3dc56e13cb5e786864d3456ceecfe7560d11fd25e9688531f86c0748be9bf8')
-    ASSET_EMMC = Asset(
-        ASSET_URL + 'ax650x-ubuntu-22.04-emmc.qcow2',
-        'e362cff67d7358bc434394649f91d0b2424156eb9cd3b518438cf32fe3b9800c')
+    ASSET_IMAGES = Asset(
+        ('https://github.com/processmission/qemu-machine-images/releases/'
+         'download/v1.4.0/aarch64-ax650x-pyramid-v1.4.0.tar.zst'),
+        '042713222bd91232e9e5e6998b3ffcea0fa058d4462c1b439d87226e7895e9ba')
 
     PARTS = (
         'mmcblk0:1536K(uboot),1536K(uboot_bk),1M(env),20M(param),'
@@ -26,11 +23,21 @@ class AX650XUbuntuMachine(LinuxKernelTest):
         '1M(recovery_dtb),74M(recovery),30380032K(rootfs)'
     )
 
+    @skipIfMissingCommands('zstd')
+    @skipBigDataTest()
     def test_aarch64_ax650x_ubuntu_quick_boot(self):
-        kernel_path = self.ASSET_KERNEL.fetch()
-        image_path = self.ASSET_EMMC.fetch()
-
         self.set_machine('ax650x-pyramid')
+
+        archive_path = self.uncompress(
+            self.ASSET_IMAGES,
+            target='aarch64-ax650x-pyramid-v1.4.0.tar',
+            format='zstd')
+        self.archive_extract(archive_path, format='tar')
+
+        kernel_path = self.scratch_file('images', 'Image-5.15.73-axera')
+        image_path = self.scratch_file('images',
+                                       'ax650x-ubuntu-22.04-emmc.qcow2')
+
         self.require_accelerator('tcg')
         self.vm.set_console()
 
