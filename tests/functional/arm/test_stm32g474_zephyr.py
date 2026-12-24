@@ -4,6 +4,8 @@
 #
 # SPDX-License-Identifier: GPL-2.0-or-later
 
+from shutil import which
+
 from qemu_test import Asset, QemuSystemTest
 from qemu_test import exec_command_and_wait_for_pattern
 from qemu_test import wait_for_console_pattern
@@ -11,27 +13,27 @@ from qemu_test import wait_for_console_pattern
 
 class Stm32g474Zephyr(QemuSystemTest):
 
-    ASSET_URL = (
-        'https://github.com/processmission/qemu/releases/download/'
-        'stm32g474-ardep-v2-zephyr-qemu1/'
-    )
-    ASSET_HELLO = Asset(
-        ASSET_URL + 'stm32g474-zephyr-hello.bin',
-        '91fdf60e266ffb44baef6c2fece2c5c202944c7bc8d9445cb113b212da72dcd2')
-    ASSET_ARDEP_UART = Asset(
-        ASSET_URL + 'ardep-v2-zephyr-uart.bin',
-        '7839cba2daac2451a78ece9af472f7128206db890396cbf6aef10a4a7393e07a')
-    ASSET_ARDEP_MCUBOOT = Asset(
-        ASSET_URL + 'ardep-v2-mcuboot-led-flash.bin',
-        '785eac3636169f6f1205b6ddd8055e605a439320bb8c1c4ad08241ded2a68146')
+    ASSET_IMAGES = Asset(
+        'https://github.com/processmission/qemu-machine-images/releases/'
+        'download/v1.4.0/arm-stm32g474-v1.4.0.tar.zst',
+        'e68a7361d964e5940adaa10db7d6df5c567bc0055650b5e5889319e8acb036e3')
 
-    def launch_firmware(self, machine, asset):
+    def _extract_images(self):
+        if which('zstd') is None:
+            self.skipTest('zstd not found in $PATH')
+        archive = self.uncompress(self.ASSET_IMAGES)
+        self.archive_extract(archive, format='tar')
+
+    def _image(self, name):
+        return self.scratch_file('images/' + name)
+
+    def launch_firmware(self, machine, image):
         self.set_machine(machine)
         self.require_accelerator('tcg')
         self.vm.set_console()
         self.vm.add_args(
             '-accel', 'tcg',
-            '-kernel', asset.fetch(),
+            '-kernel', self._image(image),
             '-display', 'none',
             '-monitor', 'none',
         )
@@ -49,15 +51,18 @@ class Stm32g474Zephyr(QemuSystemTest):
             wait_for_console_pattern(self, hello.decode())
 
     def test_stm32g474_zephyr_boot(self):
-        self.launch_firmware('stm32g474', self.ASSET_HELLO)
+        self._extract_images()
+        self.launch_firmware('stm32g474', 'stm32g474-zephyr-hello.bin')
         self.wait_for_zephyr_hello()
 
     def test_ardep_v2_zephyr_boot(self):
-        self.launch_firmware('ardep-v2', self.ASSET_HELLO)
+        self._extract_images()
+        self.launch_firmware('ardep-v2', 'stm32g474-zephyr-hello.bin')
         self.wait_for_zephyr_hello()
 
     def test_ardep_v2_uart(self):
-        self.launch_firmware('ardep-v2', self.ASSET_ARDEP_UART)
+        self._extract_images()
+        self.launch_firmware('ardep-v2', 'ardep-v2-zephyr-uart.bin')
         self.wait_for_zephyr()
         wait_for_console_pattern(self, 'Enter a number:')
         exec_command_and_wait_for_pattern(
@@ -66,7 +71,8 @@ class Stm32g474Zephyr(QemuSystemTest):
             self, '4', 'The square of your number: 16.000000')
 
     def test_ardep_v2_mcuboot(self):
-        self.launch_firmware('ardep-v2', self.ASSET_ARDEP_MCUBOOT)
+        self._extract_images()
+        self.launch_firmware('ardep-v2', 'ardep-v2-mcuboot-led-flash.bin')
         wait_for_console_pattern(
             self, '*** Booting MCUboot ee39e2d694bd ***')
         wait_for_console_pattern(
