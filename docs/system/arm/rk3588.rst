@@ -1029,17 +1029,25 @@ The functional backend is register-driven and does not identify model names,
 task numbers, or fixed tensor shapes.  The implemented subset covers INT8 and
 FP16 CNA/CORE/DPU pipelines for matrix multiplication and direct or depthwise
 convolution, DPU-RDMA data movement and arithmetic, conversion and LUT stages,
-and PPU identity and max-pooling operations.  Tensor dimensions, strides,
-valid and storage channels, layouts, and DMA addresses are decoded from the
-submitted register state.
+and PPU identity and max-pooling operations.  Signed INT4 supports W4A4/W4A8
+matrix multiplication and dense convolution with INT16 output.  BF16/TF32
+matrix multiplication and dense convolution reuse the floating-point backend,
+with FP16, BF16 or FP32 output and DPU arithmetic and activation.  Tensor
+dimensions, strides, valid and storage channels, layouts, and DMA addresses
+are decoded from the submitted register state.
 
 The model has been exercised with unmodified ``rocket`` and vendor ``rknpu``
 drivers and with RKNN Runtime workloads.  This validates the implemented
 formats and stage combinations, but does not imply complete RK3588 NPU or
-model coverage.  Unsupported active controls and layouts fail explicitly
-rather than being interpreted as a known workload profile.  Host-memory and
-work limits bound functional execution so malformed guest jobs cannot block or
-exhaust QEMU.
+model coverage.  BF16/TF32 use N16 weights with K aligned to 32/16 elements.
+CBUF reuse is modeled for resident INT4/BF16/TF32 feature data and
+BF16/TF32 weights.  TF32 inputs truncate to ten fraction bits;
+BF16/TF32 round converted 16-bit outputs to nearest-even, with overflow
+to infinity.  Floating-point reduction order can differ from hardware.
+Unsupported active controls and layouts fail
+explicitly rather than being interpreted as a known workload profile.
+Host-memory and work limits bound functional execution so malformed guest
+jobs cannot block or exhaust QEMU.
 
 RKNPU differential testing
 ~~~~~~~~~~~~~~~~~~~~~~~~~~
@@ -1047,7 +1055,7 @@ RKNPU differential testing
 The tools in ``tests/rknpu/`` capture NPU operations on an RK3588 board and
 replay them through qtest to compare QEMU's results with hardware. Capture
 supports the vendor rknpu and mainline Rocket drivers. The checked-in samples
-cover FP16 matrix multiplication and DPU addition::
+cover FP16 matrix multiplication, DPU addition, W4A4/W4A8 and BF16/TF32::
 
   meson test -C build qtest-aarch64/rknpu-difftest-test --print-errorlogs
 

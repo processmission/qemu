@@ -381,12 +381,20 @@ def resolve_buffer(check, buffers, submit):
 
 def operations(source, destination, description, session):
     buffers, submits = acquisition(source)
+    checks = list(description.get("checks", []))
+    if description.get("sync_outputs"):
+        checks.extend(
+            {"submit": s["id"], "buffer": identifier,
+             "spans": [[offset, len(data)] for offset, data in ranges]}
+            for s in submits
+            for identifier, ranges in s["visible"].items()
+        )
     require(
-        description.get("checks") or any(s["result"] for s in submits),
+        checks or any(s["result"] for s in submits),
         "no output checks provided",
     )
     prefix, segments = submission_events(source, submits, session)
-    for item in description["checks"] + description.get("cpu_writes", []):
+    for item in checks + description.get("cpu_writes", []):
         integer(item["submit"], 1, len(submits), "check/update submission")
     operations = mmio_operations(prefix)[1]
     mapped, previous = set(), {}
@@ -474,7 +482,7 @@ def operations(source, destination, description, session):
             for core in sorted(cores)
         )
         operations.extend(mmio)
-        for check in description["checks"]:
+        for check in checks:
             if check["submit"] != submit["id"]:
                 continue
             require(

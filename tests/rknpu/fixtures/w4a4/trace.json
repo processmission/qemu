@@ -1,0 +1,601 @@
+{
+  "format": "rk3588-npu-trace",
+  "version": 1,
+  "initial_state": "reset",
+  "buffers": [
+    {
+      "id": 1,
+      "size": 8192
+    },
+    {
+      "id": 2,
+      "size": 4096
+    },
+    {
+      "id": 3,
+      "size": 4096
+    },
+    {
+      "id": 4,
+      "size": 4096
+    },
+    {
+      "id": 5,
+      "size": 4096
+    },
+    {
+      "id": 6,
+      "size": 4096
+    },
+    {
+      "id": 7,
+      "size": 4096
+    },
+    {
+      "id": 8,
+      "size": 4096
+    },
+    {
+      "id": 9,
+      "size": 4096
+    },
+    {
+      "id": 10,
+      "size": 4096
+    },
+    {
+      "id": 11,
+      "size": 4096
+    }
+  ],
+  "operations": [
+    {
+      "op": "map",
+      "space": 0,
+      "buffer": 1,
+      "offset": 0,
+      "iova": 4294918144,
+      "size": 8192,
+      "permissions": "rw"
+    },
+    {
+      "op": "write-memory",
+      "buffer": 1,
+      "offset": 0,
+      "data": {
+        "file": "data/9f1dcbc35c350d6027f98be0f5c8b43b42ca52b7604459c0c42be3aa88913d47.bin",
+        "size": 8192,
+        "sha256": "9f1dcbc35c350d6027f98be0f5c8b43b42ca52b7604459c0c42be3aa88913d47"
+      }
+    },
+    {
+      "op": "map",
+      "space": 0,
+      "buffer": 2,
+      "offset": 0,
+      "iova": 4294914048,
+      "size": 4096,
+      "permissions": "rw"
+    },
+    {
+      "op": "write-memory",
+      "buffer": 2,
+      "offset": 0,
+      "data": {
+        "file": "data/ad7facb2586fc6e966c004d7d1d16b024f5805ff7cb47c7a85dabd8b48892ca7.bin",
+        "size": 4096,
+        "sha256": "ad7facb2586fc6e966c004d7d1d16b024f5805ff7cb47c7a85dabd8b48892ca7"
+      }
+    },
+    {
+      "op": "map",
+      "space": 0,
+      "buffer": 3,
+      "offset": 0,
+      "iova": 4294909952,
+      "size": 4096,
+      "permissions": "rw"
+    },
+    {
+      "op": "write-memory",
+      "buffer": 3,
+      "offset": 0,
+      "data": {
+        "file": "data/ad7facb2586fc6e966c004d7d1d16b024f5805ff7cb47c7a85dabd8b48892ca7.bin",
+        "size": 4096,
+        "sha256": "ad7facb2586fc6e966c004d7d1d16b024f5805ff7cb47c7a85dabd8b48892ca7"
+      }
+    },
+    {
+      "op": "map",
+      "space": 0,
+      "buffer": 4,
+      "offset": 0,
+      "iova": 4294905856,
+      "size": 4096,
+      "permissions": "rw"
+    },
+    {
+      "op": "write-memory",
+      "buffer": 4,
+      "offset": 0,
+      "data": {
+        "file": "data/ad7facb2586fc6e966c004d7d1d16b024f5805ff7cb47c7a85dabd8b48892ca7.bin",
+        "size": 4096,
+        "sha256": "ad7facb2586fc6e966c004d7d1d16b024f5805ff7cb47c7a85dabd8b48892ca7"
+      }
+    },
+    {
+      "op": "map",
+      "space": 0,
+      "buffer": 5,
+      "offset": 0,
+      "iova": 4294901760,
+      "size": 4096,
+      "permissions": "rw"
+    },
+    {
+      "op": "write-memory",
+      "buffer": 5,
+      "offset": 0,
+      "data": {
+        "file": "data/ad7facb2586fc6e966c004d7d1d16b024f5805ff7cb47c7a85dabd8b48892ca7.bin",
+        "size": 4096,
+        "sha256": "ad7facb2586fc6e966c004d7d1d16b024f5805ff7cb47c7a85dabd8b48892ca7"
+      }
+    },
+    {
+      "op": "map",
+      "space": 0,
+      "buffer": 6,
+      "offset": 0,
+      "iova": 4294897664,
+      "size": 4096,
+      "permissions": "rw"
+    },
+    {
+      "op": "write-memory",
+      "buffer": 6,
+      "offset": 0,
+      "data": {
+        "file": "data/39c3de9db489fdbd8af718132b38896e7e863df5d0710cb3b72012fb308c9b13.bin",
+        "size": 4096,
+        "sha256": "39c3de9db489fdbd8af718132b38896e7e863df5d0710cb3b72012fb308c9b13"
+      }
+    },
+    {
+      "op": "map",
+      "space": 0,
+      "buffer": 7,
+      "offset": 0,
+      "iova": 4294893568,
+      "size": 4096,
+      "permissions": "rw"
+    },
+    {
+      "op": "write-memory",
+      "buffer": 7,
+      "offset": 0,
+      "data": {
+        "file": "data/206c21dda7219162fce68f73a26144c025bb6b5f5ca05bc9346b35e720c6deac.bin",
+        "size": 4096,
+        "sha256": "206c21dda7219162fce68f73a26144c025bb6b5f5ca05bc9346b35e720c6deac"
+      }
+    },
+    {
+      "op": "map",
+      "space": 0,
+      "buffer": 8,
+      "offset": 0,
+      "iova": 4294889472,
+      "size": 4096,
+      "permissions": "rw"
+    },
+    {
+      "op": "write-memory",
+      "buffer": 8,
+      "offset": 0,
+      "data": {
+        "file": "data/e4c5a3ff6593effb3194cbed7f8fd0acc42c06f42c38e9071b9925ceaf2053a6.bin",
+        "size": 4096,
+        "sha256": "e4c5a3ff6593effb3194cbed7f8fd0acc42c06f42c38e9071b9925ceaf2053a6"
+      }
+    },
+    {
+      "op": "map",
+      "space": 0,
+      "buffer": 9,
+      "offset": 0,
+      "iova": 4294885376,
+      "size": 4096,
+      "permissions": "rw"
+    },
+    {
+      "op": "write-memory",
+      "buffer": 9,
+      "offset": 0,
+      "data": {
+        "file": "data/7e4f711f914d3f16301288ab595ef1dddc90b20e21cf823f593da33d23880efe.bin",
+        "size": 4096,
+        "sha256": "7e4f711f914d3f16301288ab595ef1dddc90b20e21cf823f593da33d23880efe"
+      }
+    },
+    {
+      "op": "map",
+      "space": 0,
+      "buffer": 10,
+      "offset": 0,
+      "iova": 4294881280,
+      "size": 4096,
+      "permissions": "rw"
+    },
+    {
+      "op": "write-memory",
+      "buffer": 10,
+      "offset": 0,
+      "data": {
+        "file": "data/afc60098613592b713a46fed285afe53ffe1a313b57ae29beeb0205b8dfa9043.bin",
+        "size": 4096,
+        "sha256": "afc60098613592b713a46fed285afe53ffe1a313b57ae29beeb0205b8dfa9043"
+      }
+    },
+    {
+      "op": "map",
+      "space": 0,
+      "buffer": 11,
+      "offset": 0,
+      "iova": 4294877184,
+      "size": 4096,
+      "permissions": "rw"
+    },
+    {
+      "op": "write-memory",
+      "buffer": 11,
+      "offset": 0,
+      "data": {
+        "file": "data/054edbe8765243545aa6cfb852ea8f8d857a2a0f77a29862d15bdde461d38eec.bin",
+        "size": 4096,
+        "sha256": "054edbe8765243545aa6cfb852ea8f8d857a2a0f77a29862d15bdde461d38eec"
+      }
+    },
+    {
+      "op": "write-memory",
+      "buffer": 1,
+      "offset": 0,
+      "data": {
+        "file": "data/2b23025071b5e32d8cd62ea32b3b066bf42b6a9cfce04f1e16c782eec3597a84.bin",
+        "size": 8192,
+        "sha256": "2b23025071b5e32d8cd62ea32b3b066bf42b6a9cfce04f1e16c782eec3597a84"
+      }
+    },
+    {
+      "op": "write-memory",
+      "buffer": 2,
+      "offset": 0,
+      "data": {
+        "file": "data/08772418d13e4648b94b65b4caa942de4161c413043af4c1a10fbcc0dc9541b4.bin",
+        "size": 4096,
+        "sha256": "08772418d13e4648b94b65b4caa942de4161c413043af4c1a10fbcc0dc9541b4"
+      }
+    },
+    {
+      "op": "set-space",
+      "core": 0,
+      "space": 0
+    },
+    {
+      "op": "write32",
+      "address": 4255842320,
+      "value": 1
+    },
+    {
+      "op": "write32",
+      "address": 4255846404,
+      "value": 14
+    },
+    {
+      "op": "write32",
+      "address": 4255854596,
+      "value": 14
+    },
+    {
+      "op": "write32",
+      "address": 4255842320,
+      "value": 4294897664
+    },
+    {
+      "op": "write32",
+      "address": 4255842324,
+      "value": 55
+    },
+    {
+      "op": "write32",
+      "address": 4255842336,
+      "value": 768
+    },
+    {
+      "op": "write32",
+      "address": 4255842340,
+      "value": 768
+    },
+    {
+      "op": "write32",
+      "address": 4255842352,
+      "value": 28673
+    },
+    {
+      "op": "write32",
+      "address": 4255842356,
+      "value": 0
+    },
+    {
+      "op": "write32",
+      "address": 4255842312,
+      "value": 1
+    },
+    {
+      "op": "write32",
+      "address": 4255842312,
+      "value": 0
+    },
+    {
+      "op": "wait32",
+      "address": 4255842344,
+      "mask": 131071,
+      "value": 256
+    },
+    {
+      "op": "check32",
+      "address": 4255842344,
+      "mask": 131071,
+      "value": 256,
+      "label": "submit-1-core-0-status"
+    },
+    {
+      "op": "write32",
+      "address": 4255842340,
+      "value": 131071
+    },
+    {
+      "op": "check-memory",
+      "buffer": 3,
+      "spans": [
+        [
+          0,
+          1280
+        ]
+      ],
+      "data": {
+        "file": "data/99e24be327ed6b3fc3eebdf083bf431af3cb1e29a01a3376a1f3f011d1e0d457.bin",
+        "size": 1280,
+        "sha256": "99e24be327ed6b3fc3eebdf083bf431af3cb1e29a01a3376a1f3f011d1e0d457"
+      },
+      "compare": {
+        "type": "i16"
+      },
+      "label": "submit-1-buffer-3"
+    },
+    {
+      "op": "write-memory",
+      "buffer": 4,
+      "offset": 0,
+      "data": {
+        "file": "data/08772418d13e4648b94b65b4caa942de4161c413043af4c1a10fbcc0dc9541b4.bin",
+        "size": 4096,
+        "sha256": "08772418d13e4648b94b65b4caa942de4161c413043af4c1a10fbcc0dc9541b4"
+      }
+    },
+    {
+      "op": "set-space",
+      "core": 0,
+      "space": 0
+    },
+    {
+      "op": "write32",
+      "address": 4255842320,
+      "value": 1
+    },
+    {
+      "op": "write32",
+      "address": 4255846404,
+      "value": 14
+    },
+    {
+      "op": "write32",
+      "address": 4255854596,
+      "value": 14
+    },
+    {
+      "op": "write32",
+      "address": 4255842320,
+      "value": 4294889472
+    },
+    {
+      "op": "write32",
+      "address": 4255842324,
+      "value": 55
+    },
+    {
+      "op": "write32",
+      "address": 4255842336,
+      "value": 768
+    },
+    {
+      "op": "write32",
+      "address": 4255842340,
+      "value": 768
+    },
+    {
+      "op": "write32",
+      "address": 4255842352,
+      "value": 28673
+    },
+    {
+      "op": "write32",
+      "address": 4255842356,
+      "value": 0
+    },
+    {
+      "op": "write32",
+      "address": 4255842312,
+      "value": 1
+    },
+    {
+      "op": "write32",
+      "address": 4255842312,
+      "value": 0
+    },
+    {
+      "op": "wait32",
+      "address": 4255842344,
+      "mask": 131071,
+      "value": 512
+    },
+    {
+      "op": "check32",
+      "address": 4255842344,
+      "mask": 131071,
+      "value": 512,
+      "label": "submit-2-core-0-status"
+    },
+    {
+      "op": "write32",
+      "address": 4255842340,
+      "value": 131071
+    },
+    {
+      "op": "check-memory",
+      "buffer": 5,
+      "spans": [
+        [
+          0,
+          1280
+        ]
+      ],
+      "data": {
+        "file": "data/99e24be327ed6b3fc3eebdf083bf431af3cb1e29a01a3376a1f3f011d1e0d457.bin",
+        "size": 1280,
+        "sha256": "99e24be327ed6b3fc3eebdf083bf431af3cb1e29a01a3376a1f3f011d1e0d457"
+      },
+      "compare": {
+        "type": "i16"
+      },
+      "label": "submit-2-buffer-5"
+    },
+    {
+      "op": "write-memory",
+      "buffer": 2,
+      "offset": 0,
+      "data": {
+        "file": "data/3739fec598912afd425f063034d0ff76585f5ba2c716400111948ca883a8b434.bin",
+        "size": 4096,
+        "sha256": "3739fec598912afd425f063034d0ff76585f5ba2c716400111948ca883a8b434"
+      }
+    },
+    {
+      "op": "set-space",
+      "core": 0,
+      "space": 0
+    },
+    {
+      "op": "write32",
+      "address": 4255842320,
+      "value": 1
+    },
+    {
+      "op": "write32",
+      "address": 4255846404,
+      "value": 14
+    },
+    {
+      "op": "write32",
+      "address": 4255854596,
+      "value": 14
+    },
+    {
+      "op": "write32",
+      "address": 4255842320,
+      "value": 4294881280
+    },
+    {
+      "op": "write32",
+      "address": 4255842324,
+      "value": 55
+    },
+    {
+      "op": "write32",
+      "address": 4255842336,
+      "value": 768
+    },
+    {
+      "op": "write32",
+      "address": 4255842340,
+      "value": 768
+    },
+    {
+      "op": "write32",
+      "address": 4255842352,
+      "value": 28673
+    },
+    {
+      "op": "write32",
+      "address": 4255842356,
+      "value": 0
+    },
+    {
+      "op": "write32",
+      "address": 4255842312,
+      "value": 1
+    },
+    {
+      "op": "write32",
+      "address": 4255842312,
+      "value": 0
+    },
+    {
+      "op": "wait32",
+      "address": 4255842344,
+      "mask": 131071,
+      "value": 256
+    },
+    {
+      "op": "check32",
+      "address": 4255842344,
+      "mask": 131071,
+      "value": 256,
+      "label": "submit-3-core-0-status"
+    },
+    {
+      "op": "write32",
+      "address": 4255842340,
+      "value": 131071
+    },
+    {
+      "op": "check-memory",
+      "buffer": 3,
+      "spans": [
+        [
+          0,
+          1280
+        ]
+      ],
+      "data": {
+        "file": "data/903e9e21218bf4ed01e7fe8b5c70df9cbec069f1b1026e74f85e7bccddeaa371.bin",
+        "size": 1280,
+        "sha256": "903e9e21218bf4ed01e7fe8b5c70df9cbec069f1b1026e74f85e7bccddeaa371"
+      },
+      "compare": {
+        "type": "i16"
+      },
+      "label": "submit-3-buffer-3"
+    }
+  ],
+  "provenance": {
+    "workload": "rknpu2-lowbit a4 5 65 65 32",
+    "runtime": "rknpu2_matmul_open 9535ae0c738b8629d76590eb9bc8d0ee27436513",
+    "hardware": "RK3588 OPi 5 Plus",
+    "captured_at": "2026-12-11T19:47:36.775528+00:00",
+    "driver": "RKNPU driver: v0.9.6",
+    "license": "GPL-2.0-or-later"
+  }
+}
