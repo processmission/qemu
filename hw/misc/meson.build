@@ -236,6 +236,7 @@ if rk3566_venc_libavcodec.found() and rk3566_venc_libavutil.found() and \
 endif
 system_ss.add_all(when: 'CONFIG_RK3566_VENC', if_true: rk3566_venc_ss)
 system_ss.add(when: 'CONFIG_SPACEMIT_K3_CTRL', if_true: files('spacemit-k3.c'))
+system_ss.add(when: 'CONFIG_SPACEMIT_K3_PWM', if_true: files('spacemit-k3-pwm.c'))
 system_ss.add(when: 'CONFIG_NXP_S32_MC_ME', if_true: files('nxp_s32_mc_me.c'))
 
 specific_ss.add(when: 'CONFIG_MIPS_CPS', if_true: files('mips_cmgcr.c', 'mips_cpc.c'))
