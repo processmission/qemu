@@ -19,6 +19,8 @@
 #include "hw/misc/rockchip_cru.h"
 #include "migration/vmstate.h"
 #include "qom/object.h"
+#include "system/runstate-action.h"
+#include "system/watchdog.h"
 
 #define TYPE_ROCKCHIP_CRU "rockchip-cru"
 OBJECT_DECLARE_SIMPLE_TYPE(RockchipCRUState, ROCKCHIP_CRU)
@@ -37,6 +39,10 @@ OBJECT_DECLARE_SIMPLE_TYPE(RockchipCRUState, ROCKCHIP_CRU)
 #define CRU_CLKSEL_CON(n) (0x300 + (n) * 4)
 #define CRU_CLKGATE_CON(n) (0x800 + (n) * 4)
 #define CRU_SOFTRST_CON(n) (0xa00 + (n) * 4)
+#define CRU_GLBRST_ST 0xc04
+#define CRU_GLB_RST_CON 0xc10
+#define WDT_RST_ENABLE BIT(6)
+#define WDT_RST_FIRST BIT(11)
 #define CRU_PMU1 0x30000
 #define CRU_XIN24M_HZ 24000000
 #define CRU_XIN32K_HZ 32768
@@ -52,6 +58,7 @@ struct RockchipCRUState {
     Clock *clocks[ROCKCHIP_CRU_CLOCK_COUNT];
     qemu_irq peripheral_reset[ROCKCHIP_CRU_RESET_COUNT];
     bool reset_levels[ROCKCHIP_CRU_RESET_COUNT];
+    uint32_t wdt_reset_status;
 };
 
 #define PLL_POWER_DOWN BIT(13)
@@ -235,10 +242,12 @@ static const RegisterAccessInfo rockchip_cru_clock_regs[] = {
 
     { .name = "GLB_CNT_TH", .addr = 0xc00, .reset = 0x64,
       .ro = 0xfffffc00 },
-    { .name = "GLBRST_ST", .addr = 0xc04, .ro = 0xffff0000 },
+    { .name = "GLBRST_ST", .addr = CRU_GLBRST_ST, .ro = 0xffff0000 },
     { .name = "GLB_SRST_FST_VALUE", .addr = 0xc08, .ro = 0xffff0000 },
     { .name = "GLB_SRST_SND_VALUE", .addr = 0xc0c, .ro = 0xffff0000 },
-    { .name = "GLB_RST_CON", .addr = 0xc10, .ro = 0xffff0020 },
+    /* Firmware routes WDT0 to the first global reset before Linux boots. */
+    { .name = "GLB_RST_CON", .addr = CRU_GLB_RST_CON, .ro = 0xffff0020,
+      .reset = WDT_RST_ENABLE | WDT_RST_FIRST },
 };
 
 #define CRU_DDR_HIWORD(label, offset, mask, reset_value) \
@@ -744,11 +753,31 @@ static void rockchip_cru_reset_registers(RockchipCRUState *s)
     *rockchip_cru_storage(s, CRU_PMU1 + CRU_CLKSEL_CON(5)) = 2;
 }
 
+static void rockchip_cru_wdt_reset(void *opaque, int n, int level)
+{
+    RockchipCRUState *s = opaque;
+    uint32_t con = *rockchip_cru_storage(s, CRU_GLB_RST_CON);
+
+    if (!level || !(con & WDT_RST_ENABLE) || s->wdt_reset_status) {
+        return;
+    }
+
+    if (get_watchdog_action() == WATCHDOG_ACTION_RESET &&
+        reboot_action == REBOOT_ACTION_RESET) {
+        /* GLBRST_ST records WDT0, watchdog and the selected reset stage. */
+        s->wdt_reset_status = BIT(11) | BIT(6) |
+                              (con & WDT_RST_FIRST ? BIT(4) : BIT(5));
+    }
+    watchdog_perform_action();
+}
+
 static void rockchip_cru_reset(DeviceState *dev)
 {
     RockchipCRUState *s = ROCKCHIP_CRU(dev);
 
     rockchip_cru_reset_registers(s);
+    *rockchip_cru_storage(s, CRU_GLBRST_ST) = s->wdt_reset_status;
+    s->wdt_reset_status = 0;
     for (unsigned int i = 0; i < ARRAY_SIZE(s->rknpu_reset); i++) {
         qemu_set_irq(s->rknpu_reset[i], 0);
     }
@@ -804,6 +833,8 @@ static void rockchip_cru_init(Object *obj)
     memory_region_init_io(&s->iomem, obj, &rockchip_cru_ops, s,
                           TYPE_ROCKCHIP_CRU, ROCKCHIP_CRU_SIZE);
     sysbus_init_mmio(SYS_BUS_DEVICE(obj), &s->iomem);
+    qdev_init_gpio_in_named(DEVICE(obj), rockchip_cru_wdt_reset,
+                            "wdt-reset", 1);
     qdev_init_gpio_out_named(DEVICE(obj), s->rknpu_reset, "rknpu-reset",
                              ARRAY_SIZE(s->rknpu_reset));
     qdev_init_gpio_out_named(DEVICE(obj), s->peripheral_reset,

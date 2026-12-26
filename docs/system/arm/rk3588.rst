@@ -75,6 +75,7 @@ The ``rock-5b`` machine supports the following devices:
   (8 channels, 32 peripheral requests, 16 events, 0x4000 AMBA ID alias)
 * Clock and reset unit (CRU) with Rockchip high-word write masks and clock
   and reset connections to the modeled peripherals
+* Non-secure watchdog (WDT0) with interrupt and system reset support
 * OTP controller
 * Type-C USB port: DWC3 device-mode controller with a CDC ACM console bridge
 * PCIe2x1l2 host bridge with an RTL8125 2.5GbE endpoint (RX/TX, MSI and
@@ -102,8 +103,31 @@ UART, I2C and SPI combine the APB and functional gates while keeping
 registers accessible. SPI keeps in-flight progress. UART blocks new TX
 and drains queued data on gate closure so firmware can poll for idle.
 GPIO debounce and I2C wire timing use the existing functional models.
-The non-secure watchdog has independent APB and 24 MHz clocks and a
-soft-reset signal for its device model.
+
+Non-secure watchdog
+~~~~~~~~~~~~~~~~~~~
+
+WDT0 counts down at 24 MHz. Gating its APB clock blocks register accesses
+but leaves the countdown running. Gating its timer clock freezes the count.
+Once enabled, only a peripheral or system reset can disable the watchdog.
+
+The low four bits of ``WDT_TORR`` select a period of ``2^(16 + TOP)`` cycles
+on the next reload. Write ``0x76`` to ``WDT_CRR`` to reload and clear the IRQ.
+With ``WDT_CR.RMOD`` set, the first timeout asserts SPI 315. Reading
+``WDT_EOI`` clears the IRQ without reloading. A timeout with the IRQ still
+pending, or any timeout in reset mode, requests a global reset.
+
+For direct Linux boot the CRU starts with ``GLB_RST_CON`` set to ``0x840``,
+as configured by firmware for WDT0. Bit 6 enables the reset request.
+Bit 11 selects the first global reset when set and the second when clear.
+Both use QEMU's watchdog action. The default action reboots the machine
+and leaves ``0x850`` or ``0x860``, respectively, in ``GLBRST_ST`` at
+``0xfd7c0c04``. Write zero to clear the cause. With ``-action watchdog=none``
+QEMU emits a ``WATCHDOG`` event without rebooting or recording a reset.
+Redirecting reboots to shutdown with ``-action reboot=shutdown`` also
+leaves no watchdog cause for a subsequent manual reset.
+The CRU acts on the request edge, so the programmed pulse length is
+readable but does not delay the reset.
 
 Peripheral mapping
 ~~~~~~~~~~~~~~~~~~
@@ -533,7 +557,7 @@ leaves it deselected, and the receive FIFO returns zeros.
      - ``0xfeaf0000``
      - 315
      - not on the header
-     - unimplemented
+     - modeled
    * - TIMER (``timer-ns0``)
      - ``0xfeae0000``
      - 289–294
