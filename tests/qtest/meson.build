@@ -373,6 +373,8 @@ qtests_riscv64 = ['riscv-csr-test'] + \
    ['spacemit-k1-test'] : []) + \
   (config_all_devices.has_key('CONFIG_SPACEMIT_K3') ?
    ['spacemit-k3-test'] : []) + \
+  (config_all_devices.has_key('CONFIG_SPACEMIT_K3_PWM') ?
+   ['spacemit-k3-pwm-test'] : []) + \
   (config_all_devices.has_key('CONFIG_IOMMU_TESTDEV') and
    config_all_devices.has_key('CONFIG_RISCV_IOMMU') ?
    ['iommu-riscv-test'] : []) + \
@@ -516,6 +518,7 @@ qtests = {
   'qos-test': [chardev, io, qos_test_ss.apply({}).sources()],
   'rock5b-plus-test': [fdt],
   'spacemit-k1-test': [fdt],
+  'spacemit-k3-pwm-test': [],
   'spacemit-k3-test': [fdt],
   'tpm-crb-swtpm-test': [io, tpmemu_files],
   'tpm-crb-test': [io, tpmemu_files],
