@@ -53,6 +53,19 @@ const MemMapEntry spacemit_k3_memmap[] = {
     [K3_DEV_DRAM]         = { 0x102000000,           0 },
 };
 
+/*
+ * The controllers live in two blocks, PWM0-PWM7 and PWM8-PWM19, with a
+ * 0x400 stride inside each block.  The controllers have no interrupt
+ * output.
+ */
+static const hwaddr k3_pico_itx_pwm_base[K3_PICO_ITX_NUM_PWMS] = {
+    0xd401a000, 0xd401a400, 0xd401a800, 0xd401ac00,
+    0xd401b000, 0xd401b400, 0xd401b800, 0xd401bc00,
+    0xd4020000, 0xd4020400, 0xd4020800, 0xd4020c00,
+    0xd4021000, 0xd4021400, 0xd4021800, 0xd4021c00,
+    0xd4022000, 0xd4022400, 0xd4022800, 0xd4022c00,
+};
+
 #define TYPE_K3_PICO_ITX_DDR_MACHINE MACHINE_TYPE_NAME("k3-pico-itx-ddr")
 
 static hwaddr k3_pico_itx_dram_base(MachineState *machine)
@@ -214,6 +227,7 @@ static void spacemit_k3_soc_realize(DeviceState *dev, Error **errp)
     MachineState *ms = MACHINE(qdev_get_machine());
     MemoryRegion *system_memory = get_system_memory();
     unsigned int cluster;
+    unsigned int i;
 
     memory_region_init_ram(&s->sram, OBJECT(dev), "spacemit.k3.sram",
                            spacemit_k3_memmap[K3_DEV_SRAM].size, errp);
@@ -292,6 +306,15 @@ static void spacemit_k3_soc_realize(DeviceState *dev, Error **errp)
                        qdev_get_gpio_in(s->m_aplic,
                                        K3_PICO_ITX_SDHCI0_IRQ));
 
+    for (i = 0; i < K3_PICO_ITX_NUM_PWMS; i++) {
+        SysBusDevice *sbd = SYS_BUS_DEVICE(&s->pwm[i]);
+
+        if (!sysbus_realize(sbd, errp)) {
+            return;
+        }
+        sysbus_mmio_map(sbd, 0, k3_pico_itx_pwm_base[i]);
+    }
+
     memory_region_init(&s->uart0_mem, OBJECT(dev), "spacemit.k3.uart0",
                        spacemit_k3_memmap[K3_DEV_UART0].size);
     memory_region_add_subregion(system_memory,
@@ -309,6 +332,7 @@ static void spacemit_k3_soc_instance_init(Object *obj)
 {
     SpacemitK3SoCState *s = SPACEMIT_K3_SOC(obj);
     unsigned int cluster;
+    unsigned int i;
 
     object_initialize_child(obj, "cluster0", &s->clusters[0],
                             TYPE_CPU_CLUSTER);
@@ -332,6 +356,13 @@ static void spacemit_k3_soc_instance_init(Object *obj)
                             cluster * K3_PICO_ITX_HARTS_PER_CLUSTER);
         qdev_prop_set_uint64(DEVICE(&s->cpus[cluster]), "resetvec",
                             spacemit_k3_memmap[K3_DEV_SRAM].base);
+    }
+
+    for (i = 0; i < K3_PICO_ITX_NUM_PWMS; i++) {
+        g_autofree char *name = g_strdup_printf("pwm%u", i);
+
+        object_initialize_child(obj, name, &s->pwm[i],
+                                TYPE_SPACEMIT_K3_PWM);
     }
 }
 

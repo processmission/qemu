@@ -109,6 +109,7 @@ config SPACEMIT_K3
     select RISCV_IOMMU
     select SERIAL_MM
     select SPACEMIT_K3_CTRL
+    select SPACEMIT_K3_PWM
     select SPACEMIT_K3_SDHCI
 
 config SHAKTI_C
