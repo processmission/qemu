@@ -81,6 +81,7 @@ The ``rock-5b`` machine supports the following devices:
   PHY link state; attach a QEMU network backend with ``-nic``)
 * SD/MMC controller (dw_mmc) with an SD card on ``if=sd,index=2``
 * SDHCI eMMC controller with an optional eMMC on ``if=sd,index=0``
+* HYM8563 RTC on I2C6 at address 0x51, with its interrupt on ``GPIO0_B0``
 
 The machine always uses all eight CPUs and defaults to 2 GiB of RAM.
 
@@ -335,8 +336,8 @@ The IOC/board routing test can be run with::
      - 323
      - ``HYM8563`` RTC @0x51 (IRQ on ``GPIO0_B0``); also the MIPI DSI touch
        bus
-     - ``rk3x-i2c`` (``i2c6-bus``); no external device is attached by
-       ``rock-5b``
+     - ``rk3x-i2c`` (``i2c6-bus``); ``rock-5b`` attaches the HYM8563
+       at 0x51
    * - I2C7
      - ``0xfec90000``
      - 324
@@ -383,8 +384,28 @@ NAKs followed by recovery, and 33-byte AT24C transfers across both 32-byte
 FIFO boundaries.
 
 The table describes the physical board wiring.  The default ``rock-5b``
-machine creates the controller buses but does not automatically instantiate
-the regulators or other devices connected to them.
+machine creates the controller buses and attaches the HYM8563 RTC on I2C6,
+but does not automatically instantiate the regulators or other devices
+connected to them.
+
+The HYM8563 sits on I2C6 at address 0x51.  Its active-low interrupt is
+routed to ``GPIO0_B0`` and then to GIC SPI 277.  For reproducible time and
+alarm tests the RTC can be driven from the virtual clock with a fixed start
+date::
+
+  qemu-system-aarch64 -M rock-5b -m 256M \
+      -rtc base=2026-01-01T00:00:00,clock=vm \
+      -bios u-boot-dtb.bin
+
+The RTC qtests cover register access, time advancement, date rollover, the
+century bit, alarm generation through ``GPIO0_B0`` and GIC SPI 277, and
+system reset::
+
+  ninja -C build tests/qtest/rock-5b-test
+  cd build
+  QTEST_QEMU_BINARY=./qemu-system-aarch64 \
+      ./tests/qtest/rock-5b-test \
+      -p /aarch64/rock-5b/i2c6-rtc-alarm
 
 .. list-table:: PL330 DMAC
    :header-rows: 1
@@ -528,7 +549,7 @@ leaves it deselected, and the receive FIFO returns zeros.
      - I2C6 @0x51
      - ``GPIO0_B0``
      - not on the header
-     - unimplemented
+     - modeled
    * - Watchdog (``wdt-ns``)
      - ``0xfeaf0000``
      - 315

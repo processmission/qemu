@@ -25,8 +25,10 @@
 #include "hw/core/loader.h"
 #include "hw/core/qdev-properties.h"
 #include "hw/core/qdev-properties-system.h"
+#include "hw/i2c/i2c.h"
 #include "hw/net/rtl8125.h"
 #include "hw/pci-host/rockchip_pcie.h"
+#include "hw/rtc/hym8563.h"
 #include "hw/sd/sd.h"
 #include "hw/ssi/ssi.h"
 #include "net/net.h"
@@ -200,6 +202,21 @@ static void rock5b_attach_sd_card(Rock5BMachineState *s)
     qdev_prop_set_drive_err(card, "drive", blk_by_legacy_dinfo(di),
                             &error_fatal);
     qdev_realize_and_unref(card, bus, &error_fatal);
+}
+
+static void rock5b_attach_rtc(Rock5BMachineState *s)
+{
+    BusState *bus = qdev_get_child_bus(s->soc.i2c[6], "i2c6-bus");
+    DeviceState *rtc;
+
+    if (!bus) {
+        error_report("rock-5b: I2C6 controller has no i2c6-bus");
+        exit(EXIT_FAILURE);
+    }
+    rtc = DEVICE(i2c_slave_create_simple(I2C_BUS(bus), TYPE_HYM8563, 0x51));
+
+    qdev_connect_gpio_out_named(rtc, "irq", 0,
+        qdev_get_gpio_in_named(s->soc.pinmux, "pin-in", 8));
 }
 
 static void rock5b_attach_nic(Rock5BMachineState *s)
@@ -422,6 +439,7 @@ static void rock5b_init(MachineState *ms)
     rock5b_attach_nic(s);
     rock5b_attach_emmc_card(s);
     rock5b_attach_sd_card(s);
+    rock5b_attach_rtc(s);
 
     if (s->high_ram_base == 0) {
         s->high_ram_base = 0x100000000ULL;
