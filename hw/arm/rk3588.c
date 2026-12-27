@@ -50,6 +50,7 @@
 #include "hw/timer/rockchip_stimer.h"
 #include "hw/usb/dwc3-udc.h"
 #include "hw/usb/rk3588_usb2_host.h"
+#include "hw/watchdog/rk3588_wdt.h"
 #include "migration/vmstate.h"
 #include "net/net.h"
 #include "qobject/qlist.h"
@@ -94,6 +95,8 @@
 #define RK3588_TIMER_NS0_BASE        0xfeae0000
 #define RK3588_TIMER_NS1_BASE        0xfeae8000
 #define RK3588_TIMER_NS0_SPI         289
+#define RK3588_WDT_NS_BASE           0xfeaf0000
+#define RK3588_WDT_NS_SPI            315
 #define RK3588_GPIO0_SPI             277
 #define RK3588_I2C0_SPI              317
 #define RK3588_I2C1_SPI              318
@@ -355,7 +358,6 @@ static const UnimplementedDeviceConfig rk3588_unimpl_devices[] = {
     RK3588_UNIMPLEMENTED("can1", 0xfea60000, 64 * KiB),
     RK3588_UNIMPLEMENTED("can2", 0xfea70000, 64 * KiB),
     RK3588_UNIMPLEMENTED("decompress", 0xfea80000, 64 * KiB),
-    RK3588_UNIMPLEMENTED("wdt-ns", 0xfeaf0000, 64 * KiB),
     RK3588_UNIMPLEMENTED("spi2", 0xfeb20000, 64 * KiB),
     RK3588_UNIMPLEMENTED("tsadc", 0xfec00000, 64 * KiB),
     RK3588_UNIMPLEMENTED("mailbox0", 0xfec60000, 64 * KiB),
@@ -1254,6 +1256,26 @@ static bool rk3588_soc_create_bus_timers(RK3588SoCState *s, Error **errp)
     return true;
 }
 
+static bool rk3588_soc_create_wdt(RK3588SoCState *s, Error **errp)
+{
+    DeviceState *dev = qdev_new(TYPE_RK3588_WDT);
+    SysBusDevice *sbd = SYS_BUS_DEVICE(dev);
+
+    object_property_add_child(OBJECT(s), "wdt-ns", OBJECT(dev));
+    rk3588_soc_connect_cru(s, ROCKCHIP_CRU_WDT, dev, "tclk");
+    qdev_connect_clock_in(dev, "pclk",
+                          rockchip_cru_get_clock(s->cru, ROCKCHIP_CRU_WDT_BUS));
+    qdev_connect_gpio_out_named(dev, "reset-out", 0,
+                                qdev_get_gpio_in_named(s->cru, "wdt-reset", 0));
+    if (!sysbus_realize_and_unref(sbd, errp)) {
+        return false;
+    }
+    sysbus_mmio_map(sbd, 0, RK3588_WDT_NS_BASE);
+    sysbus_connect_irq(sbd, 0, qdev_get_gpio_in(DEVICE(&s->gic),
+                                                RK3588_WDT_NS_SPI));
+    return true;
+}
+
 static bool rk3588_soc_create_gpio(RK3588SoCState *s, Error **errp)
 {
     static const hwaddr gpio_bases[] = {
@@ -1556,6 +1578,7 @@ static void rk3588_soc_realize(DeviceState *dev, Error **errp)
         !rk3588_soc_create_dmacs(s, errp) ||
         !rk3588_soc_create_stimer(s, errp) ||
         !rk3588_soc_create_bus_timers(s, errp) ||
+        !rk3588_soc_create_wdt(s, errp) ||
         !rk3588_soc_create_gpio(s, errp) ||
         !rk3588_soc_create_pwm(s, errp) ||
         !rk3588_soc_create_i2cs(s, errp) ||
