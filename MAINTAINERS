@@ -2127,13 +2127,16 @@ M: Chao Liu <chao.liu@processmission.com>
 L: qemu-riscv@nongnu.org
 S: Maintained
 F: docs/system/riscv/spacemit-k3.rst
+F: hw/misc/spacemit-k3-pwm.c
 F: hw/misc/spacemit-k3.c
 F: hw/riscv/spacemit-k3.c
 F: hw/sd/spacemit-k3-sdhci.c
+F: include/hw/misc/spacemit-k3-pwm.h
 F: include/hw/misc/spacemit-k3.h
 F: include/hw/riscv/spacemit-k3.h
 F: include/hw/sd/spacemit-k3-sdhci.h
 F: tests/functional/riscv64/test_spacemit_k3.py
+F: tests/qtest/spacemit-k3-pwm-test.c
 F: tests/qtest/spacemit-k3-test.c
 
 SpacemiT MusePi Pro

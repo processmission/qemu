@@ -271,6 +271,9 @@ config ROCKCHIP_IOMMU
 config SPACEMIT_K3_CTRL
     bool
 
+config SPACEMIT_K3_PWM
+    bool
+
 config MAC_VIA
     bool
     select MOS6522

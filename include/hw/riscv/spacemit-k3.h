@@ -11,12 +11,14 @@
 #include "hw/core/boards.h"
 #include "hw/cpu/cluster.h"
 #include "hw/misc/spacemit-k3.h"
+#include "hw/misc/spacemit-k3-pwm.h"
 #include "hw/riscv/riscv_hart.h"
 #include "hw/sd/spacemit-k3-sdhci.h"
 
 #define K3_PICO_ITX_NUM_CLUSTERS       2
 #define K3_PICO_ITX_HARTS_PER_CLUSTER  4
 #define K3_PICO_ITX_NUM_HARTS          8
+#define K3_PICO_ITX_NUM_PWMS           20
 
 #define K3_PICO_ITX_TIMEBASE_FREQ      24000000
 #define K3_PICO_ITX_APLIC_NUM_SOURCES  512
@@ -60,6 +62,7 @@ struct SpacemitK3SoCState {
     SpacemitK3APMUState apmu;
     SpacemitK3CIUState ciu;
     SpacemitK3SDHCIState sdhci0;
+    SpacemitK3PWMState pwm[K3_PICO_ITX_NUM_PWMS];
     DeviceState *m_imsic[K3_PICO_ITX_NUM_HARTS];
     DeviceState *s_imsic[K3_PICO_ITX_NUM_HARTS];
     DeviceState *m_aplic;

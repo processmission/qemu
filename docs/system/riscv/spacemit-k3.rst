@@ -26,6 +26,11 @@ The ``k3-pico-itx`` machine supports:
 * machine- and supervisor-level APLIC and IMSIC interrupt controllers;
 * the 8250-compatible UART0 at ``0xd4017000``, using interrupt source 42;
 * the SDHCI0 controller at ``0xd4280000``, using interrupt source 99;
+* twenty SpacemiT K3 PWM controllers (``pwm0`` through ``pwm19``):
+  ``pwm0`` through ``pwm7`` at ``0xd401a000`` through ``0xd401bc00`` and
+  ``pwm8`` through ``pwm19`` at ``0xd4020000`` through ``0xd4022c00``, with a
+  ``0x400`` stride inside each block.  Each controller maps a ``0x14``-byte
+  register file at its base address and has no interrupt output;
 * the SD clock/reset and boot-mode registers used by U-Boot; and
 * the standard RISC-V register interface of the T100 IOMMU at ``0xc0f00000``,
   using interrupt source 234.
