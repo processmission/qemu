@@ -11,10 +11,13 @@
 #include "qemu/bswap.h"
 #include "qemu/cutils.h"
 #include "qemu/units.h"
+#include "qemu/timer.h"
 #include "qemu/sockets.h"
 #include "qobject/qdict.h"
 #include "qobject/qlist.h"
 #include "libqtest.h"
+#include <stddef.h>
+#include <stdint.h>
 
 #define ROCK5B_LOW_RAM_BASE     0x00000000ULL
 #define ROCK5B_FIRMWARE_BASE    0x00200000ULL
@@ -75,6 +78,24 @@
 
 #define RK3X_I2C_FIFO_SIZE      32
 #define TMP105_REG_CONFIG       0x01
+
+/* ROCK 5B HYM8563 RTC and its GPIO0_B0 interrupt route. */
+
+#define ROCK5B_IOC_PMU1_BASE    0xfd5f0000
+#define ROCK5B_IOC_GPIO0B_PULL  0x024
+#define ROCK5B_IOC_GPIO0B_IE    0x02c
+#define ROCK5B_GPIO0_SPI        277
+#define HYM8563_CTL2            0x01
+#define HYM8563_SEC             0x02
+#define HYM8563_ALARM_MIN       0x09
+#define ROCK5B_GPIO0_BASE       0xfd8a0000
+#define ROCK5B_GPIO_INT_EN_L          0x10
+#define ROCK5B_GPIO_INT_MASK_L        0x18
+#define ROCK5B_GPIO_INT_TYPE_L        0x20
+#define ROCK5B_GPIO_INT_POLARITY_L    0x28
+#define ROCK5B_GPIO_INT_STATUS_L      0x50
+#define ROCK5B_GPIO_PORT_EOI_L        0x60
+#define ROCK5B_GPIO_EXT_PORT_L        0x70
 
 /* RK3588 pcie2x1l2 APB vendor registers (PCIE_CLIENT_*). */
 #define RK_PCIE_CLIENT_GENERAL_CON      0x000
@@ -741,6 +762,390 @@ static uint8_t rock5b_i2c_read_config(QTestState *qts, uint32_t base,
     qtest_writel(qts, base + RK3X_I2C_IPD, 0xff);
 
     return value;
+}
+static void rock5b_rtc_write_regs(QTestState *qts, uint32_t base,
+                                  uint8_t reg, const uint8_t *data,
+                                  size_t len)
+{
+    uint8_t buf[10];
+    size_t i, j;
+
+    g_assert_cmpuint(len, <=, 8);
+    buf[0] = 0xa2;
+    buf[1] = reg;
+    memcpy(&buf[2], data, len);
+
+    for (i = 0; i < len + 2; i += 4) {
+        uint32_t word = 0;
+        for (j = 0; j < 4 && i + j < len + 2; j++) {
+            word |= (uint32_t)buf[i + j] << (8 * j);
+        }
+        qtest_writel(qts, base + RK3X_I2C_TXBUFFER + i, word);
+    }
+    qtest_writel(qts, base + RK3X_I2C_CON,
+             RK3X_I2C_CON_EN | RK3X_I2C_CON_START |
+             RK3X_I2C_CON_ACTACK);
+    qtest_writel(qts, base + RK3X_I2C_MTXCNT, len + 2);
+
+    g_assert_cmphex(qtest_readl(qts, base + RK3X_I2C_IPD) &
+                    RK3X_I2C_INT_MBTF, ==, RK3X_I2C_INT_MBTF);
+    g_assert_cmphex(qtest_readl(qts, base + RK3X_I2C_IPD) &
+                    RK3X_I2C_INT_NAKRCV, ==, 0);
+
+    qtest_writel(qts, base + RK3X_I2C_CON,
+            RK3X_I2C_CON_EN | RK3X_I2C_CON_STOP);
+    qtest_writel(qts, base + RK3X_I2C_IPD, 0xff);
+}
+
+static void rock5b_rtc_read_regs(QTestState *qts, uint32_t base,
+                                 uint8_t reg, uint8_t *data, size_t len)
+{
+    size_t i;
+
+    qtest_writel(qts, base + RK3X_I2C_MRXADDR, 0xa2);
+    qtest_writel(qts, base + RK3X_I2C_MRXRADDR, reg | (1u << 24));
+    qtest_writel(qts, base + RK3X_I2C_CON,
+                RK3X_I2C_CON_EN | RK3X_I2C_CON_MOD_REGISTER_TX |
+                RK3X_I2C_CON_START | RK3X_I2C_CON_ACTACK |
+                RK3X_I2C_CON_LASTACK);
+    qtest_writel(qts, base + RK3X_I2C_MRXCNT, len);
+
+    g_assert_cmphex(qtest_readl(qts, base + RK3X_I2C_IPD) &
+                    RK3X_I2C_INT_MBRF, ==, RK3X_I2C_INT_MBRF);
+    for (i = 0; i < len; i++) {
+        data[i] = (qtest_readl(qts, base + RK3X_I2C_RXBUFFER +
+                            4 * (i / 4)) >> (8 * (i % 4))) & 0xff;
+    }
+
+    qtest_writel(qts, base + RK3X_I2C_CON,
+        RK3X_I2C_CON_EN | RK3X_I2C_CON_STOP);
+    qtest_writel(qts, base + RK3X_I2C_IPD, 0xff);
+}
+
+/*
+ * Route the HYM8563 active-low IRQ through GPIO0_B0 as a level interrupt.
+ * The IOC and GPIO registers are reset by qtest_system_reset(), so this
+ * helper must be called again after a system reset if the GPIO/GIC path is
+ * to be observed.
+ */
+static void rock5b_rtc_irq_setup(QTestState *qts)
+{
+    const uint32_t gpio_b0 = BIT(8);
+
+    /* IOC: enable the GPIO0_B0 pad input and its pull-up. */
+    qtest_writel(qts, ROCK5B_IOC_PMU1_BASE + ROCK5B_IOC_GPIO0B_IE,
+                 ((uint32_t)BIT(0) << 16) | BIT(0));
+    qtest_writel(qts, ROCK5B_IOC_PMU1_BASE + ROCK5B_IOC_GPIO0B_PULL,
+                 ((uint32_t)3 << 16) | 3);
+
+    /* GPIO0_B0: level-sensitive, active-low, unmasked and enabled. */
+    qtest_writel(qts, ROCK5B_GPIO0_BASE + ROCK5B_GPIO_INT_TYPE_L,
+                 ((uint32_t)gpio_b0 << 16) | 0);
+    qtest_writel(qts, ROCK5B_GPIO0_BASE + ROCK5B_GPIO_INT_POLARITY_L,
+                 ((uint32_t)gpio_b0 << 16) | 0);
+    qtest_writel(qts, ROCK5B_GPIO0_BASE + ROCK5B_GPIO_INT_MASK_L,
+                 ((uint32_t)gpio_b0 << 16) | 0);
+    qtest_writel(qts, ROCK5B_GPIO0_BASE + ROCK5B_GPIO_INT_EN_L,
+                 ((uint32_t)gpio_b0 << 16) | gpio_b0);
+}
+
+static void test_i2c6_rtc_write(void)
+{
+    if (!rock5b_qtest_require_device("hym8563")) {
+        return;
+    }
+    QTestState *qts = qtest_init(
+        "-machine rock-5b -m 128M -smp 8 "
+        "-serial null -display none"
+    );
+    const uint32_t base = rock5b_i2c_bases[6];
+
+    qtest_writel(qts, base + RK3X_I2C_TXBUFFER, 0xa2 | (0x00 << 8));
+    qtest_writel(qts, base + RK3X_I2C_CON,
+            RK3X_I2C_CON_EN | RK3X_I2C_CON_START |
+                 RK3X_I2C_CON_ACTACK);
+    qtest_writel(qts, base + RK3X_I2C_MTXCNT, 2);
+
+    g_assert_cmphex(qtest_readl(qts, base + RK3X_I2C_IPD) &
+                    RK3X_I2C_INT_MBTF, ==, RK3X_I2C_INT_MBTF);
+    g_assert_cmphex(qtest_readl(qts, base + RK3X_I2C_IPD) &
+                    RK3X_I2C_INT_NAKRCV, ==, 0);
+    g_assert_cmphex(qtest_readl(qts, base + RK3X_I2C_FCNT), ==, 2);
+
+    qtest_writel(qts, base + RK3X_I2C_CON, RK3X_I2C_CON_EN | RK3X_I2C_CON_STOP);
+    g_assert_cmphex(qtest_readl(qts, base + RK3X_I2C_IPD) &
+                    RK3X_I2C_INT_STOP, ==, RK3X_I2C_INT_STOP);
+
+    qtest_writel(qts, base + RK3X_I2C_IPD, 0xff);
+    qtest_quit(qts);
+}
+
+static void test_i2c6_rtc_irq(void)
+{
+    QTestState *qts = qtest_init("-machine rock-5b -m 128M -smp 8 "
+                                            "-serial null -display none");
+    const uint32_t base = rock5b_i2c_bases[6];
+    const uint32_t gpio_b0 = BIT(8);
+    qtest_writel(qts, ROCK5B_IOC_PMU1_BASE + ROCK5B_IOC_GPIO0B_IE,
+            BIT(0) << 16 | BIT(0));
+    qtest_writel(qts, ROCK5B_IOC_PMU1_BASE + ROCK5B_IOC_GPIO0B_PULL,
+            (3 << 16) | 3);
+
+    g_assert_true(qtest_readl(qts, ROCK5B_GPIO0_BASE +
+                ROCK5B_GPIO_EXT_PORT_L) & gpio_b0);
+
+    qtest_writel(qts, base + RK3X_I2C_TXBUFFER,
+            0xa2 | (0x01 << 8) | (0x0a << 16));
+    qtest_writel(qts, base + RK3X_I2C_CON,
+            RK3X_I2C_CON_EN | RK3X_I2C_CON_START | RK3X_I2C_CON_ACTACK);
+    qtest_writel(qts, base + RK3X_I2C_MTXCNT, 3);
+
+    g_assert_cmphex(qtest_readl(qts, base + RK3X_I2C_IPD) &
+                    RK3X_I2C_INT_MBTF, ==, RK3X_I2C_INT_MBTF);
+    g_assert_false(qtest_readl(qts, ROCK5B_GPIO0_BASE +
+                                ROCK5B_GPIO_EXT_PORT_L) & gpio_b0);
+
+    qtest_writel(qts, base + RK3X_I2C_IPD, 0xff);
+    qtest_quit(qts);
+}
+
+static void test_i2c6_rtc_read(void)
+{
+    QTestState *qts = qtest_init("-machine rock-5b"
+                                  " -smp 8 -m 128M");
+    const uint32_t base = rock5b_i2c_bases[6];
+    static const uint8_t date[8] = {
+        0x02, 0x45, 0x30, 0x11, 0x07, 0x06, 0x03, 0x26,
+    };
+    uint32_t i;
+
+    qtest_writel(qts, base + RK3X_I2C_TXBUFFER,
+                 0xa2 | (date[0] << 8) | (date[1] << 16) |
+                 (date[2] << 24));
+    qtest_writel(qts, base + RK3X_I2C_TXBUFFER + 4,
+                 date[3] | (date[4] << 8) | (date[5] << 16) | (date[6] << 24));
+    qtest_writel(qts, base + RK3X_I2C_TXBUFFER + 8, date[7]);
+    qtest_writel(qts, base + RK3X_I2C_CON,
+                 RK3X_I2C_CON_EN | RK3X_I2C_CON_START | RK3X_I2C_CON_ACTACK);
+    qtest_writel(qts, base + RK3X_I2C_MTXCNT, 9);
+
+    g_assert_cmphex(qtest_readl(qts, base + RK3X_I2C_IPD) & RK3X_I2C_INT_MBTF,
+                    ==, RK3X_I2C_INT_MBTF);
+    qtest_writel(qts, base + RK3X_I2C_CON, RK3X_I2C_CON_EN | RK3X_I2C_CON_STOP);
+    qtest_writel(qts, base + RK3X_I2C_IPD, 0xff);
+
+    qtest_writel(qts, base + RK3X_I2C_MRXADDR, 0xa2);
+    qtest_writel(qts, base + RK3X_I2C_MRXRADDR, HYM8563_SEC | (1u << 24));
+    qtest_writel(qts, base + RK3X_I2C_CON1,
+                 RK3X_I2C_CON1_AUTO_STOP |
+                 RK3X_I2C_CON1_NACK_AUTO_STOP);
+    qtest_writel(qts, base + RK3X_I2C_CON,
+                 RK3X_I2C_CON_EN | RK3X_I2C_CON_MOD_REGISTER_TX |
+                 RK3X_I2C_CON_START | RK3X_I2C_CON_LASTACK |
+                 RK3X_I2C_CON_ACTACK);
+    qtest_writel(qts, base + RK3X_I2C_MRXCNT, 7);
+
+    g_assert_cmphex(qtest_readl(qts, base + RK3X_I2C_IPD) & RK3X_I2C_INT_MBRF,
+                    ==, RK3X_I2C_INT_MBRF);
+    g_assert_cmphex(qtest_readl(qts, base + RK3X_I2C_IPD) & RK3X_I2C_INT_STOP,
+                    ==, 0);
+    g_assert_cmphex(qtest_readl(qts, base + RK3X_I2C_IPD) & RK3X_I2C_INT_NAKRCV,
+                    ==, 0);
+    for (i = 0; i < 7; i++) {
+        uint8_t byte = (qtest_readl(qts, base + RK3X_I2C_RXBUFFER + 4 * (i / 4))
+                        >> (8 * (i % 4))) & 0xff;
+
+        g_assert_cmphex(byte, ==, date[i + 1]);
+    }
+
+    qtest_writel(qts, base + RK3X_I2C_CON,
+                 RK3X_I2C_CON_EN | RK3X_I2C_CON_STOP);
+    g_assert_cmphex(qtest_readl(qts, base + RK3X_I2C_IPD) & RK3X_I2C_INT_STOP,
+                    ==, RK3X_I2C_INT_STOP);
+
+    qtest_writel(qts, base + RK3X_I2C_IPD, 0xff);
+    qtest_quit(qts);
+}
+
+static void test_i2c6_rtc_time_advance(void)
+{
+    QTestState *qts = qtest_init(
+        "-machine rock-5b -m 128M -smp 8 "
+                    "-serial null -display none "
+                    "-rtc base=2026-01-01T00:00:00,clock=vm");
+    const uint32_t base = rock5b_i2c_bases[6];
+
+    uint8_t rtc_time[7];
+
+    rock5b_rtc_read_regs(qts, base, HYM8563_SEC, rtc_time, sizeof(rtc_time));
+    g_assert_cmphex(rtc_time[0], ==, 0x00);
+
+    qtest_clock_step(qts, NANOSECONDS_PER_SECOND);
+
+    rock5b_rtc_read_regs(qts, base, HYM8563_SEC, rtc_time, sizeof(rtc_time));
+    g_assert_cmphex(rtc_time[0], ==, 0x01);
+
+    qtest_quit(qts);
+}
+
+static void test_i2c6_rtc_date_rollover(void)
+{
+    QTestState *qts = qtest_init(
+        "-machine rock-5b -m 128M -smp 8 "
+        "-serial null -display none "
+        "-rtc base=2026-12-31T23:59:59,clock=vm");
+
+        const uint32_t base = rock5b_i2c_bases[6];
+        uint8_t rtc_time[7];
+
+        rock5b_rtc_read_regs(qts, base, HYM8563_SEC, rtc_time,
+                        sizeof(rtc_time));
+        g_assert_cmphex(rtc_time[0], ==, 0x59);
+        g_assert_cmphex(rtc_time[1], ==, 0x59);
+        g_assert_cmphex(rtc_time[2], ==, 0x23);
+        g_assert_cmphex(rtc_time[3], ==, 0x31);
+        g_assert_cmphex(rtc_time[5], ==, 0x12);
+        g_assert_cmphex(rtc_time[6], ==, 0x26);
+
+        qtest_clock_step(qts, NANOSECONDS_PER_SECOND);
+        rock5b_rtc_read_regs(qts, base, HYM8563_SEC, rtc_time,
+                        sizeof(rtc_time));
+
+        g_assert_cmphex(rtc_time[0], ==, 0x00);
+        g_assert_cmphex(rtc_time[1], ==, 0x00);
+        g_assert_cmphex(rtc_time[2], ==, 0x00);
+        g_assert_cmphex(rtc_time[3], ==, 0x01);
+        g_assert_cmphex(rtc_time[5], ==, 0x01);
+        g_assert_cmphex(rtc_time[6], ==, 0x27);
+
+        qtest_quit(qts);
+}
+
+static void test_i2c6_rtc_century_rollover(void)
+{
+    QTestState *qts = qtest_init(
+        "-machine rock-5b -m 128M -smp 8 "
+        "-serial null -display none "
+        "-rtc base=2099-12-31T23:59:59,clock=vm");
+    const uint32_t base = rock5b_i2c_bases[6];
+    uint8_t rtc_time[7];
+
+    rock5b_rtc_read_regs(qts, base, HYM8563_SEC, rtc_time,
+                         sizeof(rtc_time));
+    g_assert_cmphex(rtc_time[0], ==, 0x59);
+    g_assert_cmphex(rtc_time[1], ==, 0x59);
+    g_assert_cmphex(rtc_time[2], ==, 0x23);
+    g_assert_cmphex(rtc_time[3], ==, 0x31);
+    g_assert_cmphex(rtc_time[5], ==, 0x12);
+    g_assert_cmphex(rtc_time[6], ==, 0x99);
+
+    qtest_clock_step(qts, NANOSECONDS_PER_SECOND);
+
+    rock5b_rtc_read_regs(qts, base, HYM8563_SEC, rtc_time,
+                         sizeof(rtc_time));
+    g_assert_cmphex(rtc_time[0], ==, 0x00);
+    g_assert_cmphex(rtc_time[1], ==, 0x00);
+    g_assert_cmphex(rtc_time[2], ==, 0x00);
+    g_assert_cmphex(rtc_time[3], ==, 0x01);
+    g_assert_cmphex(rtc_time[5], ==, 0x81); /* CENT | January */
+    g_assert_cmphex(rtc_time[6], ==, 0x00);
+
+    qtest_quit(qts);
+}
+
+static void test_i2c6_rtc_alarm(void)
+{
+    QTestState *qts = qtest_init(
+        "-machine rock-5b -m 128M -smp 8 "
+        "-serial null -display none "
+        "-rtc base=2026-12-31T23:34:00,clock=vm");
+    const uint32_t base = rock5b_i2c_bases[6];
+    const uint32_t gpio_b0 = BIT(8);
+
+
+    rock5b_rtc_irq_setup(qts);
+
+    qtest_irq_intercept_in(qts, "/machine/soc/gic");
+    g_assert_false(qtest_get_irq(qts, ROCK5B_GPIO0_SPI));
+
+    uint8_t alarm[4] = {
+        0x34,
+        0x80,
+        0x80,
+        0x80,
+    };
+
+    rock5b_rtc_write_regs(qts, base, HYM8563_ALARM_MIN,
+                    alarm, sizeof(alarm));
+    rock5b_rtc_write_regs(qts, base, HYM8563_CTL2,
+                    (uint8_t[]){ 0x02 }, 1);
+
+    qtest_clock_step(qts, NANOSECONDS_PER_SECOND);
+    g_assert_false(qtest_readl(qts, ROCK5B_GPIO0_BASE +
+                           ROCK5B_GPIO_EXT_PORT_L) & gpio_b0);
+    g_assert_true(qtest_readl(qts, ROCK5B_GPIO0_BASE +
+                          ROCK5B_GPIO_INT_STATUS_L) & gpio_b0);
+    g_assert_true(qtest_get_irq(qts, ROCK5B_GPIO0_SPI));
+
+    uint8_t disable = 0x80;
+    rock5b_rtc_write_regs(qts, base, HYM8563_ALARM_MIN,
+                    &disable, 1);
+
+    rock5b_rtc_write_regs(qts, base, HYM8563_CTL2,
+                    (uint8_t[]){ 0x00 }, 1);
+
+    g_assert_true(qtest_readl(qts, ROCK5B_GPIO0_BASE +
+                          ROCK5B_GPIO_EXT_PORT_L) & gpio_b0);
+    g_assert_false(qtest_readl(qts, ROCK5B_GPIO0_BASE +
+                           ROCK5B_GPIO_INT_STATUS_L) & gpio_b0);
+    g_assert_false(qtest_get_irq(qts, ROCK5B_GPIO0_SPI));
+
+    qtest_quit(qts);
+}
+
+static void test_i2c6_rtc_reset(void)
+{
+    QTestState *qts = qtest_init(
+        "-machine rock-5b -m 128M -smp 8 "
+        "-serial null -display none "
+        "-rtc base=2026-01-01T00:34:00,clock=vm");
+    const uint32_t base = rock5b_i2c_bases[6];
+    const uint32_t gpio_b0 = BIT(8);
+    uint8_t ctl2;
+    rock5b_rtc_irq_setup(qts);
+
+    qtest_irq_intercept_in(qts, "/machine/soc/gic");
+    g_assert_false(qtest_get_irq(qts, ROCK5B_GPIO0_SPI));
+
+    uint8_t alarm[4] = {
+    0x34,
+    0x80,
+    0x80,
+    0x80,
+    };
+
+    rock5b_rtc_write_regs(qts, base, HYM8563_ALARM_MIN, alarm, sizeof(alarm));
+    rock5b_rtc_write_regs(qts, base, HYM8563_CTL2, (uint8_t[]){ 0x02 }, 1);
+
+    qtest_clock_step(qts, NANOSECONDS_PER_SECOND);
+    g_assert_false(qtest_readl(qts, ROCK5B_GPIO0_BASE +
+                           ROCK5B_GPIO_EXT_PORT_L) & gpio_b0);
+    g_assert_true(qtest_readl(qts, ROCK5B_GPIO0_BASE +
+                          ROCK5B_GPIO_INT_STATUS_L) & gpio_b0);
+    g_assert_true(qtest_get_irq(qts, ROCK5B_GPIO0_SPI));
+
+    qtest_system_reset(qts);
+
+    rock5b_rtc_read_regs(qts, base, HYM8563_CTL2, &ctl2, 1);
+    g_assert_cmphex(ctl2 & (BIT(3) | BIT(1)), ==, 0);
+
+    rock5b_rtc_irq_setup(qts);
+    g_assert_true(qtest_readl(qts, ROCK5B_GPIO0_BASE +
+                              ROCK5B_GPIO_EXT_PORT_L) & gpio_b0);
+    g_assert_false(qtest_readl(qts, ROCK5B_GPIO0_BASE +
+                               ROCK5B_GPIO_INT_STATUS_L) & gpio_b0);
+    g_assert_false(qtest_get_irq(qts, ROCK5B_GPIO0_SPI));
+    qtest_quit(qts);
 }
 
 static void test_i2c_real_devices(void)
@@ -1811,6 +2216,7 @@ int main(int argc, char **argv)
     qtest_add_func("/rock-5b/i2c-register-semantics",
                    test_i2c_register_semantics);
     qtest_add_func("/rock-5b/i2c-real-devices", test_i2c_real_devices);
+    qtest_add_func("/rock-5b/i2c6-rtc-write", test_i2c6_rtc_write);
     qtest_add_func("/rock-5b/i2c-nack-recovery", test_i2c_nack_recovery);
     qtest_add_func("/rock-5b/i2c-con1-auto-stop",
                    test_i2c_con1_auto_stop);
@@ -1837,6 +2243,16 @@ int main(int argc, char **argv)
     qtest_add_func("/rock-5b/uart2-rx-fifo-irq", test_uart2_rx_fifo_irq);
     qtest_add_func("/rock-5b/uart3-isolation", test_uart3_isolation);
     qtest_add_func("/rock-5b/uart2-cru", test_uart2_cru);
+    qtest_add_func("/rock-5b/i2c6-rtc-irq", test_i2c6_rtc_irq);
+    qtest_add_func("/rock-5b/i2c6-rtc-read", test_i2c6_rtc_read);
+    qtest_add_func("/rock-5b/i2c6-rtc-time-advance",
+                   test_i2c6_rtc_time_advance);
+    qtest_add_func("/rock-5b/i2c6-rtc-date-rollover",
+                   test_i2c6_rtc_date_rollover);
+    qtest_add_func("/rock-5b/i2c6-rtc-century-rollover",
+                   test_i2c6_rtc_century_rollover);
+    qtest_add_func("/rock-5b/i2c6-rtc-alarm", test_i2c6_rtc_alarm);
+    qtest_add_func("/rock-5b/i2c6-rtc-reset", test_i2c6_rtc_reset);
 
     return g_test_run();
 }

@@ -62,6 +62,8 @@ struct Hym8563State {
     QEMUTimer *tick_timer;
 };
 
+static void hym8563_capture_current_time(Hym8563State *s);
+
 static void hym8563_update_irq(Hym8563State *s)
 {
     bool pending = false;
@@ -87,7 +89,9 @@ static void hym8563_tick(void *opaque)
     uint8_t ctl2 = s->regs[HYM8563_CTL2];
     uint8_t *alarm = &s->regs[0x09];
     bool match = true;
+    bool any_enabled = false;
     unsigned int i;
+    hym8563_capture_current_time(s);
 
     if ((s->regs[0x0e] & BIT(7)) && s->regs[0x0f] > 0) {
         s->regs[0x0f]--;
@@ -102,14 +106,17 @@ static void hym8563_tick(void *opaque)
      */
     for (i = 0; i < 4; i++) {
         uint8_t mask = i == 0 ? 0x7f : 0x3f;
+        if (alarm[i] & BIT(7)) {
+            continue;
+        }
+        any_enabled = true;
 
-        if (!(alarm[i] & BIT(7)) &&
-            (s->regs[HYM8563_SEC + 1 + i] & mask) != (alarm[i] & mask)) {
+        if ((s->regs[HYM8563_SEC + 1 + i] & mask) != (alarm[i] & mask)) {
             match = false;
             break;
         }
     }
-    if (match) {
+    if (any_enabled && match) {
         ctl2 |= HYM8563_CTL2_AF;
     }
 
@@ -219,16 +226,10 @@ static void hym8563_reset(DeviceState *dev)
     s->addr_byte = true;
     hym8563_capture_current_time(s);
     hym8563_update_irq(s);
-    /*
-     * The one-second tick drives the alarm/countdown IRQ through GPIO0,
-     * whose GIC input the qtest intercepts (any raise above MAX_IRQ 256
-     * aborts the test), so leave the timer disarmed under qtest.
-     */
-    if (!qtest_enabled()) {
-        timer_mod(s->tick_timer,
-                  qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) +
-                  NANOSECONDS_PER_SECOND);
-    }
+
+    timer_mod(s->tick_timer,
+              qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) +
+              NANOSECONDS_PER_SECOND);
 }
 
 static void hym8563_init(Object *obj)
