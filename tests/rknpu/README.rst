@@ -21,8 +21,9 @@ samples from the QEMU source directory::
   ninja -C build qemu-system-aarch64 tests/qtest/rknpu-difftest-test
   meson test -C build qtest-aarch64/rknpu-difftest-test --print-errorlogs
 
-The samples cover FP16 matrix multiplication (``D = A * B``) and fused DPU
-addition (``D = A * B + C``). They compare tensors and completion registers
+The samples cover FP16 matrix multiplication (``D = A * B``), fused DPU
+addition (``D = A * B + C``), W4A4/W4A8 Split-K partials, and BF16/TF32
+matrix multiplication. They compare tensors and completion registers
 against recordings from an Orange Pi 5 Plus using vendor rknpu 0.9.6.
 These tests run on the host without a board or guest image.
 
@@ -166,6 +167,52 @@ Use ``add`` instead of ``matmul`` for fused addition, ``D = A * B + C``.
 and ``SAMPLE_MULTICORE`` select dimensions, cores and submission sequences.
 Pass variables after ``--``, as ``env NAME=value ./rknpu2-matmul ...``.
 
+Low-bit matmul
+~~~~~~~~~~~~~~
+
+``rknpu2-lowbit.c`` uses the same library revision. Build it with the include
+and library paths above, omitting the FP16 compiler option. Its arguments
+are ``a4|a8 M N K K_TILE``. It checks CPU-reduced results and writes
+``checks.json`` to compare synchronized NPU outputs byte for byte. The
+model uses zero-padded K32/N64 storage. The following reproduce the low-bit
+fixtures::
+
+  sudo python3 capture.py --output /path/to/w4a4 \
+      --preload ./capture-rknpu.so -- ./rknpu2-lowbit a4 5 65 65 32
+  sudo python3 capture.py --output /path/to/w4a8 \
+      --preload ./capture-rknpu.so -- \
+      env PANEL8=1 ./rknpu2-lowbit a8 9 65 65 32
+
+BF16 and TF32 matmul
+~~~~~~~~~~~~~~~~~~~
+
+``rknpu2-float.c`` uses the same library and revision as the low-bit workload.
+Build from ``board/``::
+
+  cc -std=gnu11 -O2 -I/path/to/rknpu2_matmul_open/include \
+      workloads/rknpu2-float.c -L/path/to/rknpu2_matmul_open/build \
+      -Wl,-rpath,/path/to/rknpu2_matmul_open/build \
+      -lrk_npu_matmul -o rknpu2-float
+
+The arguments are ``bf16|tf32 DIRECTORY M N K LAYOUT``. Layout 0 selects
+ordinary rows and layout 1 selects native atoms. These commands reproduce
+the checked-in fixtures and write ``checks.json`` for export::
+
+  sudo python3 capture.py --output /path/to/bf16 \
+      --preload ./capture-rknpu.so -- \
+      ./rknpu2-float bf16 /path/to/bf16 5 33 65 0
+  sudo python3 capture.py --output /path/to/tf32 \
+      --preload ./capture-rknpu.so -- \
+      ./rknpu2-float tf32 /path/to/tf32 3 17 33 1
+
+The inputs use exact binary fractions and the samples compare output bits
+exactly. For boundary probes, use M=16, N=32, K=32, layout 1 and pass
+``env PROBE=1`` before the program for signed zero, subnormal, extreme and
+special values; ``PROBE=2`` checks half-way rounding and ``PROBE=3`` checks
+overflow.
+CBUF reuse and NaN probes must capture the preceding submissions that
+initialize their state; a device reset retains CBUF contents.
+
 RKNN Runtime
 ~~~~~~~~~~~~
 
@@ -253,6 +300,11 @@ instead. Each span is an allocation-relative ``[offset, length]`` pair.
 Spans are concatenated in the specified order. Optional ``label`` and
 ``tensor`` fields describe the output. References are extracted from the
 recorded hardware output.
+
+For vendor rknpu workloads, ``"sync_outputs": true`` selects all output
+ranges recorded by ``MEM_SYNC_FROM_DEVICE`` after each completed submission
+for exact byte comparison. Use this when the runtime owns the output buffers
+and every synchronized range is suitable for comparison.
 
 For Rocket, ``job`` and ``output`` select an entry in a submission's job
 output list instead of using ``iova`` or ``buffer``. Both indices start at

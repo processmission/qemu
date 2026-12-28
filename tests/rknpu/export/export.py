@@ -27,13 +27,26 @@ def integer(value, low, high, name):
     return value
 
 
-def save_data(root, data):
+def slug(text):
+    value = re.sub(r"[^a-z0-9._-]+", "-", text.lower()).strip("-.")
+    return value or "data"
+
+
+def save_data(root, data, name, dedup_zero=False):
     digest = hashlib.sha256(data).hexdigest()
-    path = Path("data") / (digest + ".bin")
+    stem = f"zero-{len(data)}" if dedup_zero and not any(data) else slug(name)
     (root / "data").mkdir(exist_ok=True)
-    destination = root / path
-    if not destination.exists():
-        destination.write_bytes(data)
+    index = 1
+    while True:
+        filename = f"{stem}.bin" if index == 1 else f"{stem}-{index}.bin"
+        path = Path("data") / filename
+        destination = root / path
+        if not destination.exists():
+            destination.write_bytes(data)
+            break
+        if destination.read_bytes() == data:
+            break
+        index += 1
     return {"file": str(path), "size": len(data), "sha256": digest}
 
 
@@ -49,15 +62,14 @@ def spans(entry, size):
 def memory_check(destination, check, identifier, snapshot):
     ranges = spans(check, len(snapshot))
     data = b"".join(snapshot[offset : offset + size] for offset, size in ranges)
+    label = check.get("label", f"submit-{check['submit']}-buffer-{identifier}")
     op = {
         "op": "check-memory",
         "buffer": identifier,
         "spans": ranges,
-        "data": save_data(destination, data),
+        "data": save_data(destination, data, f"expected-{label}"),
         "compare": check.get("compare", {}),
-        "label": check.get(
-            "label", f"submit-{check['submit']}-buffer-{identifier}"
-        ),
+        "label": label,
     }
     if "tensor" in check:
         op["tensor"] = check["tensor"]
