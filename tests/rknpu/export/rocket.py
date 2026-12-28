@@ -104,7 +104,10 @@ def operations(source, destination, description, session):
                 "op": "write-memory",
                 "buffer": identifier,
                 "offset": offset,
-                "data": save_data(destination, data),
+                "data": save_data(
+                    destination, data, f"write-buf{identifier}",
+                    dedup_zero=True,
+                ),
             }
         )
 

@@ -424,7 +424,10 @@ def operations(source, destination, description, session):
                             "op": "write-memory",
                             "buffer": identifier,
                             "offset": 0,
-                            "data": save_data(destination, data),
+                            "data": save_data(
+                                destination, data, f"write-buf{identifier}",
+                                dedup_zero=True,
+                            ),
                         },
                     ]
                 )
@@ -442,7 +445,9 @@ def operations(source, destination, description, session):
                                 "buffer": identifier,
                                 "offset": offset,
                                 "data": save_data(
-                                    destination, data[offset : offset + size]
+                                    destination, data[offset : offset + size],
+                                    f"write-buf{identifier}",
+                                    dedup_zero=True,
                                 ),
                             }
                         )
@@ -464,7 +469,10 @@ def operations(source, destination, description, session):
                         "op": "write-memory",
                         "buffer": identifier,
                         "offset": offset,
-                        "data": save_data(destination, data),
+                        "data": save_data(
+                            destination, data, f"write-buf{identifier}",
+                            dedup_zero=True,
+                        ),
                     }
                 )
         mapped = (mapped & submit["all_live"]) | live
